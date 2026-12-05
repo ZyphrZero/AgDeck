@@ -108,18 +108,16 @@ pub fn is_valid_antigravity_app_exe(exe: &Path) -> bool {
 }
 
 fn is_exe_file(p: &Path) -> bool {
-    if !p.is_file() {
-        return false;
-    }
     #[cfg(windows)]
     {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+        p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
     }
     #[cfg(not(windows))]
     {
-        true
+        p.is_file()
     }
 }
 

@@ -23,6 +23,7 @@ pub enum TrayHealth {
 }
 
 impl TrayHealth {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn index(self) -> usize {
         match self {
             Self::Green => 0,
@@ -70,7 +71,7 @@ pub enum TrayAction {
 }
 
 impl TrayAction {
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn to_menu_id(self) -> String {
         match self {
             Self::OpenTui => "open_tui".into(),
@@ -89,7 +90,7 @@ impl TrayAction {
         }
     }
 
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn from_menu_id(id: &str) -> Option<Self> {
         match id {
             "open_tui" => Some(Self::OpenTui),

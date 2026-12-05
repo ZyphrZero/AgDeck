@@ -788,6 +788,7 @@ pub fn inspect_tray_status(paths: &AppPaths) -> TrayStatus {
 }
 
 /// Build a properly escaped Windows command line string for `CreateProcessW`.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn build_windows_command_line(exe: &Path, args: &[String]) -> String {
     let mut parts = Vec::with_capacity(args.len() + 1);
     parts.push(quote_windows_arg(&exe.to_string_lossy()));
