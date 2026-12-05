@@ -1,6 +1,7 @@
 pub mod discovery;
 pub mod error;
 pub mod launcher;
+pub mod oauth_discovery;
 pub mod orchestrator;
 pub mod powertools;
 pub mod process;
@@ -16,6 +17,10 @@ pub use launcher::{
     BYPASS_CHROMIUM, BYPASS_CSV, LaunchOptions, LaunchPlan, LaunchReport, LaunchTarget,
     build_clean_env, build_launch_plan, format_shell_proxy_env, format_shell_proxy_env_strict,
     launch_gui_target, run_agy_with_proxy, verify_fail_closed_gate,
+};
+pub use oauth_discovery::{
+    DiscoveredOAuthClients, discover_local_antigravity_oauth_clients,
+    ensure_oauth_clients_available, extract_oauth_clients_from_bytes,
 };
 pub use orchestrator::{
     RestoreBackupReport, SwitchOptions, SwitchReport, restore_keyring_backup_safe,

@@ -9,6 +9,7 @@ license.workspace = true
 account-core.workspace = true
 app-core.workspace = true
 chrono.workspace = true
+memchr.workspace = true
 patcher-core.workspace = true
 proxy-core.workspace = true
 semver.workspace = true

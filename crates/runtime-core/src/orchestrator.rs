@@ -378,7 +378,20 @@ pub fn switch_account_fail_closed(
     };
 
     if let Some(ref proxy_url) = active_proxy_url {
-        match ensure_fresh_token_via_proxy(&mut target_acc, &fresh_secrets, proxy_url) {
+        let mut effective_secrets = fresh_secrets.clone();
+        let auto_oauth = crate::oauth_discovery::ensure_oauth_clients_available(
+            paths,
+            config,
+            &mut effective_secrets,
+            Some(target_acc.client_kind),
+        );
+        if !auto_oauth.is_empty() {
+            logs.push(
+                "Auto-discovered OAuth client credentials from local Antigravity installation"
+                    .into(),
+            );
+        }
+        match ensure_fresh_token_via_proxy(&mut target_acc, &effective_secrets, proxy_url) {
             Ok(true) => {
                 token_refreshed = true;
                 logs.push("Pre-switch token refreshed via Fail-Closed proxy".into());

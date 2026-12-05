@@ -296,10 +296,19 @@ pub fn refresh_single_account_quota(
     let existing = cache.get(&acc.email).cloned();
     let now_ms = chrono::Utc::now().timestamp_millis();
 
-    let (snap, mutated) = match resolve_account_proxy_route(paths, config, secrets, &acc) {
+    let mut effective_secrets = secrets.clone();
+    crate::oauth_discovery::ensure_oauth_clients_available(
+        paths,
+        config,
+        &mut effective_secrets,
+        Some(acc.client_kind),
+    );
+
+    let (snap, mutated) = match resolve_account_proxy_route(paths, config, &effective_secrets, &acc)
+    {
         AccountProxyRoute::Proxy { url, .. } => fetch_account_quota_via_proxy(
             &mut acc,
-            secrets,
+            &effective_secrets,
             &url,
             &config.quota.hub_user_agent_override,
             existing.as_ref(),
@@ -366,12 +375,21 @@ pub fn refresh_all_accounts_quota(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
 
+    let mut effective_secrets = secrets.clone();
+    crate::oauth_discovery::ensure_oauth_clients_available(
+        paths,
+        config,
+        &mut effective_secrets,
+        None,
+    );
+    let effective_secrets_ref = &effective_secrets;
+
     let jobs: Vec<(usize, AccountRecord, AccountProxyRoute)> = store
         .accounts
         .iter()
         .enumerate()
         .map(|(idx, acc)| {
-            let route = resolve_account_proxy_route(paths, config, secrets, acc);
+            let route = resolve_account_proxy_route(paths, config, effective_secrets_ref, acc);
             (idx, acc.clone(), route)
         })
         .collect();
@@ -436,7 +454,7 @@ pub fn refresh_all_accounts_quota(
                         AccountProxyRoute::Proxy { url, via_label } => {
                             let (snap, m) = fetch_account_quota_via_proxy(
                                 &mut acc,
-                                secrets,
+                                effective_secrets_ref,
                                 &url,
                                 ua_override,
                                 prev,
@@ -593,9 +611,17 @@ pub fn probe_single_account_ban(
         }
     };
 
+    let mut effective_secrets = secrets.clone();
+    crate::oauth_discovery::ensure_oauth_clients_available(
+        paths,
+        config,
+        &mut effective_secrets,
+        Some(acc.client_kind),
+    );
+
     let (outcome, mutated) = probe_account_ban_via_proxy(
         &mut acc,
-        secrets,
+        &effective_secrets,
         &proxy_url,
         &config.quota.hub_user_agent_override,
     )?;

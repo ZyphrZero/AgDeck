@@ -2497,12 +2497,51 @@ fn start_interactive_oauth_login(st: &mut TuiState, kind: OAuthClientKind, tx: &
             return;
         }
     };
+    let auto_discovered = runtime_core::ensure_oauth_clients_available(
+        &st.paths,
+        &st.config,
+        &mut st.secrets,
+        Some(kind),
+    );
+    if !auto_discovered.is_empty() {
+        let names = auto_discovered
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        st.push_log(if is_zh {
+            format!("[OK] 已从本机 Antigravity 客户端自动发现 OAuth 配置 ({names}) 并加密保存")
+        } else {
+            format!(
+                "[OK] Auto-discovered local Antigravity OAuth client(s) ({names}) and saved to encrypted vault"
+            )
+        });
+    }
     let creds = match account_core::resolve_oauth_client(kind, &st.secrets) {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("[ERR] {e}");
             st.push_log(msg.clone());
-            st.status_banner = msg;
+            st.status_banner = if is_zh {
+                format!(
+                    "[WARN] 未找到 {} OAuth 客户端凭据（本机未检测到 Antigravity 客户端），已打开配置表单",
+                    kind.as_str()
+                )
+            } else {
+                format!(
+                    "[WARN] OAuth client credentials for '{}' not found locally; opened configuration form",
+                    kind.as_str()
+                )
+            };
+            let (k_id, _) = account_core::oauth::oauth_id_secret_keys(kind);
+            let existing = st.secrets.get(k_id).unwrap_or("").to_string();
+            let mut form = OAuthFormState::new(kind, existing);
+            form.error = Some(if is_zh {
+                "本机未自动发现 Antigravity OAuth 配置；请手动填入 Client ID 与 Client Secret，或先安装 Antigravity APP 后重试。".into()
+            } else {
+                "Could not auto-discover OAuth credentials from a local Antigravity install; enter Client ID & Secret below or install Antigravity APP.".into()
+            });
+            st.overlay = Overlay::OAuthForm(form);
             return;
         }
     };
@@ -2827,7 +2866,7 @@ fn submit_input_modal(
             let rt = val.to_string();
             let paths = st.paths.clone();
             let cfg_snapshot = st.config.clone();
-            let sec_snapshot = st.secrets.clone();
+            let mut sec_snapshot = st.secrets.clone();
             let is_zh = st.is_zh();
             let tx_bg = tx.clone();
             st.busy = true;
@@ -2837,6 +2876,18 @@ fn submit_input_modal(
                 let tx_panic = tx_bg.clone();
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     let mut logs = Vec::new();
+                    let auto_oauth = runtime_core::ensure_oauth_clients_available(
+                        &paths,
+                        &cfg_snapshot,
+                        &mut sec_snapshot,
+                        None,
+                    );
+                    if !auto_oauth.is_empty() {
+                        logs.push(
+                            "[OK] Auto-discovered local Antigravity OAuth client credentials"
+                                .into(),
+                        );
+                    }
                     let proxy_url = format!("http://127.0.0.1:{verified_port}");
                     let banner = match account_core::import_account_from_refresh_token(
                         &rt,

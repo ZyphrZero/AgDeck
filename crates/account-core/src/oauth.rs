@@ -189,7 +189,7 @@ pub fn resolve_oauth_client(
     }
     let (env_id, env_sec) = oauth_runtime_env_names(kind);
     Err(AccountError::OAuth(format!(
-        "OAuth client credentials for '{}' are not configured. Run `agdeck account oauth-set --client {}` (saved encrypted in DPAPI secrets.dpapi), or set {env_id} & {env_sec} (or compile-time AGDECK_BUILTIN_* env vars).",
+        "OAuth client credentials for '{}' are not configured (and could not be auto-discovered from a local Antigravity installation). Run `agdeck account oauth-set --client {}` (saved in the encrypted local vault), or set {env_id} & {env_sec}.",
         kind.as_str(),
         kind.as_str()
     )))

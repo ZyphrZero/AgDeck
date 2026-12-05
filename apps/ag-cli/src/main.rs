@@ -1292,6 +1292,17 @@ fn main() -> Result<()> {
                 let mixed_port = verify_fail_closed_gate(&paths, &config)?;
                 let kind =
                     OAuthClientKind::parse_strict(&client).map_err(|e| anyhow::anyhow!(e))?;
+                let auto_found = runtime_core::ensure_oauth_clients_available(
+                    &paths,
+                    &config,
+                    &mut secrets,
+                    Some(kind),
+                );
+                if !auto_found.is_empty() && !cli.json {
+                    println!(
+                        "[OK] Auto-discovered OAuth client credentials from local Antigravity installation."
+                    );
+                }
                 let creds = account_core::resolve_oauth_client(kind, &secrets)?;
                 let rec = if manual {
                     let session = account_core::PreparedOAuthSession::start(kind, creds)?;
@@ -1350,7 +1361,7 @@ fn main() -> Result<()> {
                 let view = AccountPublicView::from_record(&saved);
                 emit(&view, cli.json, |r| {
                     println!(
-                        "[OK] Saved account #{} {} into DPAPI vault",
+                        "[OK] Saved account #{} {} into encrypted local vault",
                         r.index, r.email
                     );
                     if let Some(q) = &quota_snap {
@@ -1389,6 +1400,12 @@ fn main() -> Result<()> {
                     )?
                 };
                 let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+                let _ = runtime_core::ensure_oauth_clients_available(
+                    &paths,
+                    &config,
+                    &mut secrets,
+                    Some(kind),
+                );
                 let mut rec = account_core::import_account_from_refresh_token(
                     &raw_rt, kind, &secrets, &proxy_url,
                 )?;
@@ -1411,7 +1428,7 @@ fn main() -> Result<()> {
                 let view = AccountPublicView::from_record(&saved);
                 emit(&view, cli.json, |r| {
                     println!(
-                        "[OK] Imported account #{} {} ({}) into DPAPI vault",
+                        "[OK] Imported account #{} {} ({}) into encrypted local vault",
                         r.index,
                         r.email,
                         r.client_kind.as_str()
