@@ -40,6 +40,25 @@ impl OAuthClientKind {
     }
 }
 
+/// Per-account isolated device fingerprint written to `storage.json` and `state.vscdb`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProfile {
+    pub machine_id: String,
+    pub mac_machine_id: String,
+    pub dev_device_id: String,
+    pub sqm_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceProfileVersion {
+    pub id: String,
+    pub created_at: i64,
+    pub label: String,
+    pub profile: DeviceProfile,
+    #[serde(default)]
+    pub is_current: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub index: u32,
@@ -59,7 +78,15 @@ pub struct AccountRecord {
     #[serde(default)]
     pub client_kind: OAuthClientKind,
     #[serde(default)]
+    pub oauth_client_key: Option<String>,
+    #[serde(default)]
+    pub is_gcp_tos: bool,
+    #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default)]
+    pub device_profile: Option<DeviceProfile>,
+    #[serde(default)]
+    pub device_history: Vec<DeviceProfileVersion>,
     #[serde(default)]
     pub created_at: String,
     #[serde(default)]
@@ -95,7 +122,11 @@ impl std::fmt::Debug for AccountRecord {
                     .map(|_| "<redacted>"),
             )
             .field("client_kind", &self.client_kind)
+            .field("oauth_client_key", &self.oauth_client_key)
+            .field("is_gcp_tos", &self.is_gcp_tos)
             .field("project_id", &self.project_id)
+            .field("has_device_profile", &self.device_profile.is_some())
+            .field("device_history_len", &self.device_history.len())
             .field("created_at", &self.created_at)
             .field("last_used_at", &self.last_used_at)
             .finish()
@@ -203,6 +234,9 @@ impl AccountStore {
         rec.project_id = rec
             .project_id
             .and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
+        rec.oauth_client_key = rec
+            .oauth_client_key
+            .and_then(|s| (!s.trim().is_empty()).then(|| s.trim().to_string()));
 
         if let Some(existing) = self
             .accounts
@@ -228,8 +262,20 @@ impl AccountStore {
             if rec.id_token.is_none() {
                 rec.id_token = existing.id_token.clone();
             }
+            if rec.oauth_client_key.is_none() {
+                rec.oauth_client_key = existing.oauth_client_key.clone();
+            }
+            if !rec.is_gcp_tos && existing.is_gcp_tos && rec.client_kind == OAuthClientKind::Gcp {
+                rec.is_gcp_tos = true;
+            }
             if rec.project_id.is_none() {
                 rec.project_id = existing.project_id.clone();
+            }
+            if rec.device_profile.is_none() {
+                rec.device_profile = existing.device_profile.clone();
+            }
+            if rec.device_history.is_empty() {
+                rec.device_history = existing.device_history.clone();
             }
             if !existing.created_at.is_empty() {
                 rec.created_at = existing.created_at.clone();
@@ -273,7 +319,11 @@ pub struct AccountPublicView {
     pub expires_at_ms: i64,
     pub token_status: String,
     pub client_kind: OAuthClientKind,
+    pub oauth_client_key: Option<String>,
+    pub is_gcp_tos: bool,
     pub project_id: Option<String>,
+    pub has_device_profile: bool,
+    pub dev_device_id_prefix: Option<String>,
     pub created_at: String,
     pub last_used_at: Option<String>,
 }
@@ -293,6 +343,10 @@ impl AccountPublicView {
         } else {
             "expired_auto_refresh".to_string()
         };
+        let dev_device_id_prefix = rec.device_profile.as_ref().map(|d| {
+            let p: String = d.dev_device_id.chars().take(8).collect();
+            format!("{p}...")
+        });
         Self {
             index: rec.index,
             email: rec.email.clone(),
@@ -302,7 +356,11 @@ impl AccountPublicView {
             expires_at_ms: rec.expires_at_ms,
             token_status,
             client_kind: rec.client_kind,
+            oauth_client_key: rec.oauth_client_key.clone(),
+            is_gcp_tos: rec.is_gcp_tos,
             project_id: rec.project_id.clone(),
+            has_device_profile: rec.device_profile.is_some(),
+            dev_device_id_prefix,
             created_at: rec.created_at.clone(),
             last_used_at: rec.last_used_at.clone(),
         }

@@ -5,7 +5,7 @@
 //   - 单节点 LA-EXIT（udp: false）+ 单成员 select 组 LA-VPS-ONLY（无 fallback / url-test）
 //   - 所有受管域名、进程与 ASN 均同步前置拦截 UDP/QUIC，杜绝 WebRTC / HTTP3 旁路漏流
 //
-// 以下常量由 la-console.ps1 按 settings.ini 自动覆盖；手动导入 FlClash / Clash Verge Rev 时也可直接修改：
+// 以下常量由 AgDeck 自动覆盖；手动导入 FlClash / Clash Verge Rev 时也可直接修改：
 const EXIT_MODE = "ssh";        // "ssh" = 本机隧道 127.0.0.1:LOCAL_PORT；"socks5" = 外部/本机 socks5
 const EXIT_HOST = "127.0.0.1";  // socks5 模式的地址（家宽 / 独享节点 / 另一台机器）
 const EXIT_PORT = 1080;         // socks5 模式的端口

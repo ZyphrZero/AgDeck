@@ -2,13 +2,17 @@ use crate::target_patch_overrides;
 use crate::theme::{ResolvedTheme, THEME_IDS, UiStyle};
 use anyhow::Result;
 use app_core::{
-    AccountStore, AppConfig, AppPaths, ExitMode, ExitProfile, I18n, OAuthClientKind, SecretStore,
+    AccountQuotaSnapshot, AccountSortMode, AccountStore, AppConfig, AppPaths, ExitMode,
+    ExitProfile, I18n, OAuthClientKind, QuotaCacheFile, SecretStore,
 };
 use patcher_core::{PatchCache, TargetInspection, TargetKind};
 use proxy_core::{ExitLinkState, ProxyLiveSnapshot, RouteState, sample_live_status};
 use ratatui::layout::Rect;
 use runtime_core::{PowertoolsStatus, ShortcutStatus, TrayStatus};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -70,7 +74,19 @@ impl Section {
 pub enum InputKind {
     RenameAccount { email: String },
     BindAccountExit { email: String },
+    ImportRefreshToken,
     SetMixedPort,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OAuthLoginWaitState {
+    pub kind: OAuthClientKind,
+    pub auth_url: String,
+    pub redirect_uri: String,
+    pub expected_state: String,
+    pub manual_input: String,
+    pub submitting: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -231,6 +247,7 @@ pub enum Overlay {
     },
     ExitForm(ExitFormState),
     OAuthForm(OAuthFormState),
+    OAuthLoginWait(OAuthLoginWaitState),
     ReportView {
         title: String,
         lines: Vec<String>,
@@ -265,6 +282,8 @@ pub enum HitAction {
     FormToggleClearPass,
     FormToggleOAuthKind,
     FormSubmit,
+    OAuthCopyUrl,
+    OAuthOpenBrowser,
     ReportCopy,
     PaletteSelect(usize),
     ThemeSelectPalette(usize),
@@ -334,6 +353,9 @@ pub enum ExitsItem {
 pub enum AccountsItem {
     Account(usize),
     HotSwitchToggle,
+    AutoRefreshCycle,
+    SortModeCycle,
+    DeviceRestoreBaseline,
 }
 
 /// Selectable rows inside Antigravity-exclusive `[4] 免 TUN 启动`.
@@ -538,6 +560,26 @@ pub fn builtin_commands() -> Vec<PaletteCommand> {
             section: Section::Accounts,
         },
         PaletteCommand {
+            id: "account.switch_offline",
+            label_key: "action.account.switch_offline",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
+            id: "account.refresh_quota",
+            label_key: "action.account.refresh_quota",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
+            id: "account.refresh_all_quota",
+            label_key: "action.account.refresh_all_quota",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
+            id: "account.probe_ban",
+            label_key: "action.account.probe_ban",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
             id: "account.capture",
             label_key: "action.account.capture",
             section: Section::Accounts,
@@ -550,6 +592,31 @@ pub fn builtin_commands() -> Vec<PaletteCommand> {
         PaletteCommand {
             id: "account.login.gcp",
             label_key: "action.account.login_gcp",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
+            id: "account.import_token",
+            label_key: "action.account.import_token",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
+            id: "account.device.regen",
+            label_key: "action.account.device_regen",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
+            id: "account.device.capture",
+            label_key: "action.account.device_capture",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
+            id: "account.device.restore",
+            label_key: "action.account.device_restore",
+            section: Section::Accounts,
+        },
+        PaletteCommand {
+            id: "account.copy_action_url",
+            label_key: "action.account.copy_action_url",
             section: Section::Accounts,
         },
         PaletteCommand {
@@ -693,6 +760,10 @@ pub struct TuiState {
     pub config: AppConfig,
     pub secrets: SecretStore,
     pub accounts: AccountStore,
+    pub quotas: QuotaCacheFile,
+    pub device_baseline_exists: bool,
+    pub oauth_manual_tx: Option<Sender<String>>,
+    pub oauth_cancel: Option<Arc<AtomicBool>>,
     pub i18n: I18n,
     pub theme: ResolvedTheme,
     pub section: Section,
@@ -758,6 +829,8 @@ impl TuiState {
         style_override: Option<&str>,
     ) -> Self {
         let accounts = account_core::load_vault(&paths).unwrap_or_default();
+        let quotas = QuotaCacheFile::load_or_default(&paths);
+        let device_baseline_exists = account_core::load_device_baseline(&paths).is_some();
         let theme_id = theme_override.unwrap_or(&config.ui.theme);
         let style_id = style_override.unwrap_or(&config.ui.style);
         let theme = ResolvedTheme::resolve(theme_id, style_id, config.ui.transparent_bg);
@@ -797,6 +870,10 @@ impl TuiState {
             config,
             secrets,
             accounts,
+            quotas,
+            device_baseline_exists,
+            oauth_manual_tx: None,
+            oauth_cancel: None,
             i18n,
             theme,
             section: Section::Overview,
@@ -1011,96 +1088,160 @@ impl TuiState {
                     },
                 ]
             }
-            Section::Accounts => vec![
-                ActionButtonSpec {
-                    shortcut: Some("Enter"),
-                    label: if is_zh {
-                        "离线切换账号"
-                    } else {
-                        "Switch Account"
-                    }
-                    .into(),
-                    cmd_id: "account.switch".into(),
-                    accent: BtnTone::Primary,
-                },
-                ActionButtonSpec {
-                    shortcut: Some("C"),
-                    label: if is_zh {
-                        "捕获当前账号"
-                    } else {
-                        "Capture Active"
-                    }
-                    .into(),
-                    cmd_id: "account.capture".into(),
-                    accent: if self.active_account_is_uncaptured() {
-                        BtnTone::Warn
-                    } else {
-                        BtnTone::Normal
+            Section::Accounts => {
+                let mut btns = vec![
+                    ActionButtonSpec {
+                        shortcut: Some("Enter"),
+                        label: if is_zh { "切换账号" } else { "Switch" }.into(),
+                        cmd_id: "account.switch".into(),
+                        accent: BtnTone::Primary,
                     },
-                },
-                ActionButtonSpec {
-                    shortcut: Some("a"),
-                    label: if is_zh {
-                        "登录个人版"
-                    } else {
-                        "Login Personal"
-                    }
-                    .into(),
-                    cmd_id: "account.login.personal".into(),
-                    accent: BtnTone::Normal,
-                },
-                ActionButtonSpec {
-                    shortcut: Some("A"),
-                    label: if is_zh {
-                        "登录企业版GCP"
-                    } else {
-                        "Login GCP"
-                    }
-                    .into(),
-                    cmd_id: "account.login.gcp".into(),
-                    accent: BtnTone::Normal,
-                },
-                ActionButtonSpec {
-                    shortcut: Some("N"),
-                    label: if is_zh { "设置别名" } else { "Rename" }.into(),
-                    cmd_id: "account.rename".into(),
-                    accent: BtnTone::Normal,
-                },
-                ActionButtonSpec {
-                    shortcut: Some("B"),
-                    label: if is_zh { "绑定出口" } else { "Bind Exit" }.into(),
-                    cmd_id: "account.bind_exit".into(),
-                    accent: BtnTone::Normal,
-                },
-                ActionButtonSpec {
-                    shortcut: Some("O"),
-                    label: if is_zh {
-                        "配置OAuth凭据"
-                    } else {
-                        "OAuth Creds"
-                    }
-                    .into(),
-                    cmd_id: "account.oauth_set".into(),
-                    accent: BtnTone::Normal,
-                },
-                ActionButtonSpec {
-                    shortcut: Some("U"),
-                    label: if is_zh {
-                        "恢复凭据备份"
-                    } else {
-                        "Restore Backup"
-                    }
-                    .into(),
-                    cmd_id: "account.restore".into(),
-                    accent: BtnTone::Normal,
-                },
-                ActionButtonSpec {
-                    shortcut: Some("Del"),
-                    label: if is_zh { "移除账号" } else { "Remove" }.into(),
-                    cmd_id: "account.delete".into(),
-                    accent: BtnTone::Danger,
-                },
-            ],
+                    ActionButtonSpec {
+                        shortcut: Some("f"),
+                        label: if is_zh {
+                            "刷新额度"
+                        } else {
+                            "Refresh Quota"
+                        }
+                        .into(),
+                        cmd_id: "account.refresh_quota".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("F"),
+                        label: if is_zh { "全部额度" } else { "Refresh All" }.into(),
+                        cmd_id: "account.refresh_all_quota".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("P"),
+                        label: if is_zh { "封禁检测" } else { "Probe Ban" }.into(),
+                        cmd_id: "account.probe_ban".into(),
+                        accent: BtnTone::Normal,
+                    },
+                ];
+                if self
+                    .selected_account_quota()
+                    .and_then(|q| q.action_url())
+                    .is_some()
+                {
+                    btns.push(ActionButtonSpec {
+                        shortcut: Some("W"),
+                        label: if is_zh {
+                            "复制验证/申诉链"
+                        } else {
+                            "Copy Action URL"
+                        }
+                        .into(),
+                        cmd_id: "account.copy_action_url".into(),
+                        accent: BtnTone::Warn,
+                    });
+                }
+                btns.extend([
+                    ActionButtonSpec {
+                        shortcut: Some("C"),
+                        label: if is_zh { "捕获当前" } else { "Capture" }.into(),
+                        cmd_id: "account.capture".into(),
+                        accent: if self.active_account_is_uncaptured() {
+                            BtnTone::Warn
+                        } else {
+                            BtnTone::Normal
+                        },
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("a"),
+                        label: if is_zh {
+                            "登录个人"
+                        } else {
+                            "Login Personal"
+                        }
+                        .into(),
+                        cmd_id: "account.login.personal".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("A"),
+                        label: if is_zh { "登录GCP" } else { "Login GCP" }.into(),
+                        cmd_id: "account.login.gcp".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("i"),
+                        label: if is_zh { "导入Token" } else { "Import Token" }.into(),
+                        cmd_id: "account.import_token".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("d"),
+                        label: if is_zh {
+                            "重生指纹"
+                        } else {
+                            "Regen Device"
+                        }
+                        .into(),
+                        cmd_id: "account.device.regen".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("D"),
+                        label: if is_zh {
+                            "捕获指纹"
+                        } else {
+                            "Capture Device"
+                        }
+                        .into(),
+                        cmd_id: "account.device.capture".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("N"),
+                        label: if is_zh { "别名" } else { "Rename" }.into(),
+                        cmd_id: "account.rename".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("B"),
+                        label: if is_zh { "绑定出口" } else { "Bind Exit" }.into(),
+                        cmd_id: "account.bind_exit".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("X"),
+                        label: if is_zh {
+                            "离线切号"
+                        } else {
+                            "Offline Switch"
+                        }
+                        .into(),
+                        cmd_id: "account.switch_offline".into(),
+                        accent: BtnTone::Warn,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("O"),
+                        label: if is_zh { "OAuth配置" } else { "OAuth Creds" }.into(),
+                        cmd_id: "account.oauth_set".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("U"),
+                        label: if is_zh {
+                            "恢复备份"
+                        } else {
+                            "Restore Backup"
+                        }
+                        .into(),
+                        cmd_id: "account.restore".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
+                        shortcut: Some("Del"),
+                        label: if is_zh { "移除" } else { "Remove" }.into(),
+                        cmd_id: "account.delete".into(),
+                        accent: BtnTone::Danger,
+                    },
+                ]);
+                btns
+            }
             Section::Patcher => vec![
                 ActionButtonSpec {
                     shortcut: Some("Enter"),
@@ -1171,7 +1312,19 @@ impl TuiState {
                 }]
             }
             Section::Settings => vec![
-                if self.tray_status.running {
+                if self.tray_status.running && self.tray_status.running_outdated {
+                    ActionButtonSpec {
+                        shortcut: Some("E"),
+                        label: if is_zh {
+                            "更新重启托盘"
+                        } else {
+                            "Update & Restart Tray"
+                        }
+                        .into(),
+                        cmd_id: "tray.start".into(),
+                        accent: BtnTone::Primary,
+                    }
+                } else if self.tray_status.running {
                     ActionButtonSpec {
                         shortcut: Some("E"),
                         label: if is_zh {
@@ -1374,12 +1527,60 @@ impl TuiState {
             .or_else(|| self.config.exits.first())
     }
 
+    /// Indices into `self.accounts.accounts` sorted by the user's configured `AccountSortMode`.
+    pub fn sorted_account_indices(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.accounts.accounts.len()).collect();
+        let now_ts = chrono::Utc::now().timestamp();
+        match self.config.quota.account_sort {
+            AccountSortMode::Index => {
+                order.sort_by_key(|&i| self.accounts.accounts[i].index);
+            }
+            AccountSortMode::Quota => {
+                order.sort_by(|&a, &b| {
+                    let ra = &self.accounts.accounts[a];
+                    let rb = &self.accounts.accounts[b];
+                    let qa = self.quotas.get(&ra.email);
+                    let qb = self.quotas.get(&rb.email);
+                    let ab_a = qa.is_some_and(AccountQuotaSnapshot::is_abnormal)
+                        || ra.refresh_token.is_none();
+                    let ab_b = qb.is_some_and(AccountQuotaSnapshot::is_abnormal)
+                        || rb.refresh_token.is_none();
+                    let pct_a = qa.and_then(|q| q.min_effective_pct(now_ts)).unwrap_or(-1);
+                    let pct_b = qb.and_then(|q| q.min_effective_pct(now_ts)).unwrap_or(-1);
+                    ab_a.cmp(&ab_b)
+                        .then_with(|| pct_b.cmp(&pct_a))
+                        .then_with(|| ra.index.cmp(&rb.index))
+                });
+            }
+            AccountSortMode::Tier => {
+                order.sort_by(|&a, &b| {
+                    let ra = &self.accounts.accounts[a];
+                    let rb = &self.accounts.accounts[b];
+                    let qa = self.quotas.get(&ra.email);
+                    let qb = self.quotas.get(&rb.email);
+                    let tier_a = qa.map(AccountQuotaSnapshot::tier_rank).unwrap_or(4);
+                    let tier_b = qb.map(AccountQuotaSnapshot::tier_rank).unwrap_or(4);
+                    let pct_a = qa.and_then(|q| q.min_effective_pct(now_ts)).unwrap_or(-1);
+                    let pct_b = qb.and_then(|q| q.min_effective_pct(now_ts)).unwrap_or(-1);
+                    tier_a
+                        .cmp(&tier_b)
+                        .then_with(|| pct_b.cmp(&pct_a))
+                        .then_with(|| ra.index.cmp(&rb.index))
+                });
+            }
+        }
+        order
+    }
+
     pub fn accounts_items(&self) -> Vec<AccountsItem> {
         let mut items = Vec::new();
-        for i in 0..self.accounts.accounts.len() {
+        for i in self.sorted_account_indices() {
             items.push(AccountsItem::Account(i));
         }
         items.push(AccountsItem::HotSwitchToggle);
+        items.push(AccountsItem::AutoRefreshCycle);
+        items.push(AccountsItem::SortModeCycle);
+        items.push(AccountsItem::DeviceRestoreBaseline);
         items
     }
 
@@ -1392,6 +1593,47 @@ impl TuiState {
             .accounts
             .get(self.focused_account_idx)
             .or_else(|| self.accounts.accounts.first())
+    }
+
+    pub fn selected_account_quota(&self) -> Option<&AccountQuotaSnapshot> {
+        self.selected_account_record()
+            .and_then(|a| self.quotas.get(&a.email))
+    }
+
+    pub fn active_account_quota(&self) -> Option<&AccountQuotaSnapshot> {
+        self.active_keyring_email
+            .as_deref()
+            .and_then(|em| self.quotas.get(em))
+    }
+
+    /// Summary health counts `(ok, low_quota, abnormal)` across all accounts in the vault.
+    pub fn account_pool_health_counts(&self) -> (usize, usize, usize) {
+        let now_ts = chrono::Utc::now().timestamp();
+        let mut ok = 0usize;
+        let mut low = 0usize;
+        let mut abnormal = 0usize;
+        for acc in &self.accounts.accounts {
+            let has_rt = acc
+                .refresh_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty());
+            if !has_rt {
+                abnormal += 1;
+                continue;
+            }
+            if let Some(q) = self.quotas.get(&acc.email) {
+                if q.is_abnormal() {
+                    abnormal += 1;
+                } else if q.min_effective_pct(now_ts).is_some_and(|p| p < 20) {
+                    low += 1;
+                } else {
+                    ok += 1;
+                }
+            } else {
+                ok += 1;
+            }
+        }
+        (ok, low, abnormal)
     }
 
     pub fn active_account_is_uncaptured(&self) -> bool {
@@ -1526,11 +1768,9 @@ impl TuiState {
             return DiagnosticBanner {
                 severity: BannerSeverity::Warning,
                 message: if is_zh {
-                    format!("端口 {active_port} 正被外部 {who} 占用（很可能是旧脚本开的隧道）")
+                    format!("端口 {active_port} 正被外部 {who} 占用（非 AgDeck 托管的 SSH 隧道）")
                 } else {
-                    format!(
-                        "Port {active_port} is held by external {who} (likely a legacy script tunnel)"
-                    )
+                    format!("Port {active_port} is held by an unmanaged external {who} tunnel")
                 },
                 action_label: Some(if is_zh {
                     "一键接管并重建隧道".into()

@@ -3,22 +3,29 @@ pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod i18n;
-pub mod migrate;
 pub mod models;
 pub mod paths;
+pub mod quota;
 
 pub use config::{
-    AppConfig, ClientType, ExitMode, ExitProfile, ProxyConfig, TargetsConfig, UiConfig,
+    AccountSortMode, AppConfig, ClientType, ExitMode, ExitProfile, ProxyConfig, QuotaConfig,
+    TargetsConfig, UiConfig,
 };
 pub use crypto::SecretStore;
 pub use error::{AppError, Result};
 pub use i18n::I18n;
 pub use models::{
-    AccountPublicView, AccountRecord, AccountStore, AccountStorePublicView, ExportBundle,
-    OAuthClientKind,
+    AccountPublicView, AccountRecord, AccountStore, AccountStorePublicView, DeviceProfile,
+    DeviceProfileVersion, ExportBundle, OAuthClientKind,
 };
 pub use paths::{
     AppPaths, ProcessLock, acquire_process_lock, append_runtime_log, try_acquire_process_lock,
+};
+pub use quota::{
+    AccountQuotaSnapshot, KeyModelQuotas, ModelQuotaEntry, PoolWindowSummary, QuotaAccountStatus,
+    QuotaBucket, QuotaCacheFile, QuotaGroup, extract_gemini4_codename, format_relative_age,
+    format_reset_countdown, is_known_tier, normalize_subscription_tier, resolve_subscription_tier,
+    tier_priority,
 };
 
 #[cfg(test)]
@@ -27,7 +34,6 @@ mod tests {
     use crate::crypto::{
         dpapi_protect, dpapi_unprotect, exit_socks_pass_key, open_bundle, seal_bundle,
     };
-    use crate::migrate::{import_legacy_settings_ini, import_legacy_switch_accounts};
     use tempfile::TempDir;
 
     #[test]
@@ -93,7 +99,11 @@ mod tests {
             expires_at_ms: 1_900_000_000_000,
             id_token: None,
             client_kind: OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
             project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
             created_at: "2026-12-04T00:00:00Z".into(),
             last_used_at: None,
         });
@@ -116,68 +126,6 @@ mod tests {
     }
 
     #[test]
-    fn migrate_legacy_ini_and_accounts_json() {
-        let tmp = TempDir::new().unwrap();
-        let ini_path = tmp.path().join("settings.ini");
-        std::fs::write(
-            &ini_path,
-            "\
-CLIENT_TYPE=clash-verge
-EXIT_MODE=socks5
-VPS_HOST=vps.example.com
-VPS_PORT=2222
-VPS_USER=ubuntu
-SOCKS_HOST=198.51.100.7
-SOCKS_PORT=1080
-SOCKS_USER=u1
-SOCKS_PASS=p1
-MIXED_PORT=7897
-PIN_GOOGLE=1
-PIN_CLAUDE=0
-ANTIGRAVITY_FORCE_HTTP1=1
-",
-        )
-        .unwrap();
-
-        let mut cfg = AppConfig::default();
-        let mut secrets = SecretStore::default();
-        let r1 = import_legacy_settings_ini(&ini_path, &mut cfg, &mut secrets).unwrap();
-        assert_eq!(r1.exits_imported, 2);
-        assert_eq!(cfg.proxy.client_type, ClientType::ClashVerge);
-        assert_eq!(cfg.proxy.active_exit_id.as_deref(), Some("legacy-socks5"));
-        assert!(!cfg.proxy.pin_claude);
-        assert!(cfg.targets.force_http1);
-        assert_eq!(
-            secrets.get(&exit_socks_pass_key("legacy-socks5")),
-            Some("p1")
-        );
-
-        let acc_path = tmp.path().join("accounts.json");
-        std::fs::write(
-            &acc_path,
-            r#"{
-              "version": 1,
-              "nextIndex": 2,
-              "accounts": [{
-                "index": 1,
-                "email": "user@example.com",
-                "name": "work",
-                "refreshToken": "1//abc",
-                "accessToken": "ya29.xyz",
-                "expiresAt": 1900000000000,
-                "clientKey": "gcp"
-              }]
-            }"#,
-        )
-        .unwrap();
-        let mut store = AccountStore::default();
-        let r2 = import_legacy_switch_accounts(&acc_path, &mut store).unwrap();
-        assert_eq!(r2.accounts_imported, 1);
-        assert_eq!(store.accounts[0].alias.as_deref(), Some("work"));
-        assert_eq!(store.accounts[0].client_kind, OAuthClientKind::Gcp);
-    }
-
-    #[test]
     fn upsert_preserves_refresh_token_and_sparse_index_and_redacts_public_view() {
         let mut store = AccountStore::default();
         let idx = store.upsert(AccountRecord {
@@ -190,7 +138,11 @@ ANTIGRAVITY_FORCE_HTTP1=1
             expires_at_ms: chrono::Utc::now().timestamp_millis() + 1_800_000,
             id_token: Some("eyJ.secret-id".into()),
             client_kind: OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
             project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
             last_used_at: Some("2026-01-02T00:00:00Z".into()),
         });
@@ -208,7 +160,11 @@ ANTIGRAVITY_FORCE_HTTP1=1
             expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
             id_token: None,
             client_kind: OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
             project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
             created_at: "2026-12-04T00:00:00Z".into(),
             last_used_at: None,
         });
@@ -233,39 +189,7 @@ ANTIGRAVITY_FORCE_HTTP1=1
     }
 
     #[test]
-    fn migrate_handles_bom_nulls_floats_gcp_key_and_cleared_socks_pass() {
-        let tmp = TempDir::new().unwrap();
-        let acc_path = tmp.path().join("accounts_nulls.json");
-        std::fs::write(
-            &acc_path,
-            "\u{FEFF}{\"version\":1,\"nextIndex\":7,\"accounts\":[{\"index\":5,\"email\":\"b@example.com\",\"refreshToken\":null,\"accessToken\":null,\"expiresAt\":1900000000000.0,\"idToken\":\"\",\"clientKey\":\"antigravity_gcp\"}]}",
-        )
-        .unwrap();
-        let mut store = AccountStore::default();
-        let rep = import_legacy_switch_accounts(&acc_path, &mut store).unwrap();
-        assert_eq!(rep.accounts_imported, 1);
-        assert_eq!(rep.warnings.len(), 1);
-        assert_eq!(store.accounts[0].index, 5);
-        assert_eq!(store.next_index, 7);
-        assert_eq!(store.accounts[0].client_kind, OAuthClientKind::Gcp);
-        assert_eq!(store.accounts[0].id_token, None);
-        assert_eq!(store.accounts[0].expires_at_ms, 1_900_000_000_000);
-
-        let ini_path = tmp.path().join("clear_pass.ini");
-        std::fs::write(
-            &ini_path,
-            "EXIT_MODE=socks5\nSOCKS_HOST=198.51.100.9\nSOCKS_PORT=1080\nSOCKS_USER=u\nSOCKS_PASS=\n",
-        )
-        .unwrap();
-        let mut cfg = AppConfig::default();
-        let mut secrets = SecretStore::default();
-        secrets.set(exit_socks_pass_key("legacy-socks5"), "stale-pass");
-        import_legacy_settings_ini(&ini_path, &mut cfg, &mut secrets).unwrap();
-        assert_eq!(secrets.get(&exit_socks_pass_key("legacy-socks5")), None);
-    }
-
-    #[test]
-    fn reentrant_process_lock_strict_parsing_redaction_and_migrate_aliases() {
+    fn reentrant_process_lock_strict_parsing_and_redaction() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths::from_root(tmp.path().join("lock-data"));
         paths.ensure_dirs().unwrap();
@@ -296,34 +220,25 @@ ANTIGRAVITY_FORCE_HTTP1=1
         sec.set("oauth_secret", "super-secret-value-123");
         assert!(!format!("{sec:?}").contains("super-secret-value-123"));
 
-        // Legacy migrate supports `alias`, `clientType`, `accounts: null`, BOM + quotes, and `MODE`.
-        let acc_path = tmp.path().join("alias_accounts.json");
-        std::fs::write(
-            &acc_path,
-            r#"{"version":1,"accounts":[{"index":1,"email":"alias@example.com","alias":"主力号","clientType":"antigravity_gcp","refreshToken":"1//ref","accessToken":"ya29.tok","expiresAt":"2029-01-01T00:00:00Z"}]}"#,
-        )
-        .unwrap();
-        let mut store = AccountStore::default();
-        let rep = import_legacy_switch_accounts(&acc_path, &mut store).unwrap();
-        assert_eq!(rep.accounts_imported, 1);
-        assert_eq!(store.accounts[0].alias.as_deref(), Some("主力号"));
-        assert_eq!(store.accounts[0].client_kind, OAuthClientKind::Gcp);
-        assert!(!format!("{:?}", store.accounts[0]).contains("1//ref"));
-
-        let null_acc = tmp.path().join("null_accounts.json");
-        std::fs::write(&null_acc, r#"{"version":1,"accounts":null}"#).unwrap();
-        let rep_null = import_legacy_switch_accounts(&null_acc, &mut store).unwrap();
-        assert_eq!(rep_null.accounts_imported, 0);
-
-        let quoted_ini = tmp.path().join("quoted.ini");
-        std::fs::write(
-            &quoted_ini,
-            "\u{FEFF}MODE=\"ssh\"\nVPS_HOST='198.51.100.42'\nVPS_PORT=2222\nVPS_USER=\"ubuntu\"\n",
-        )
-        .unwrap();
-        let mut cfg = AppConfig::default();
-        import_legacy_settings_ini(&quoted_ini, &mut cfg, &mut sec).unwrap();
-        assert_eq!(cfg.active_exit().unwrap().host, "198.51.100.42");
-        assert_eq!(cfg.active_exit().unwrap().user, "ubuntu");
+        let rec = AccountRecord {
+            index: 1,
+            email: "alias@example.com".into(),
+            alias: Some("主力号".into()),
+            bound_exit_id: None,
+            refresh_token: Some("1//ref".into()),
+            access_token: "ya29.tok".into(),
+            expires_at_ms: 1_900_000_000_000,
+            id_token: None,
+            client_kind: OAuthClientKind::Gcp,
+            oauth_client_key: None,
+            is_gcp_tos: true,
+            project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
+            created_at: "2026-12-04T00:00:00Z".into(),
+            last_used_at: None,
+        };
+        assert!(!format!("{rec:?}").contains("1//ref"));
+        assert!(!format!("{rec:?}").contains("ya29.tok"));
     }
 }

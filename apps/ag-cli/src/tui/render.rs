@@ -1,9 +1,13 @@
 use crate::theme::{THEME_IDS, UiStyle};
 use crate::tui::state::{
     AccountsItem, ActionButtonSpec, BannerSeverity, BtnTone, ClickRegion, ExitFormState, ExitsItem,
-    HitAction, LaunchItem, OAuthFormState, Overlay, PaneFocus, Section, SettingsItem, TuiState,
+    HitAction, InputKind, LaunchItem, OAuthFormState, OAuthLoginWaitState, Overlay, PaneFocus,
+    Section, SettingsItem, TuiState,
 };
-use app_core::{AccountPublicView, ClientType, ExitMode, OAuthClientKind};
+use app_core::{
+    AccountPublicView, AccountQuotaSnapshot, AccountSortMode, ClientType, ExitMode,
+    OAuthClientKind, QuotaAccountStatus, format_relative_age,
+};
 use patcher_core::{GateState, TargetKind};
 use proxy_core::{ExitLinkState, RouteState};
 use ratatui::Frame;
@@ -64,13 +68,22 @@ pub fn draw(frame: &mut Frame<'_>, st: &mut TuiState) {
         Overlay::Help => render_help_overlay(frame, area, st),
         Overlay::Confirm { detail, .. } => render_confirm_modal(frame, area, st, &detail),
         Overlay::Input {
+            kind,
             prompt,
             hint,
             value,
-            ..
-        } => render_input_modal(frame, area, st, &prompt, &hint, &value),
+        } => render_input_modal(
+            frame,
+            area,
+            st,
+            &prompt,
+            &hint,
+            &value,
+            matches!(kind, InputKind::ImportRefreshToken),
+        ),
         Overlay::ExitForm(form) => render_exit_form(frame, area, st, &form),
         Overlay::OAuthForm(form) => render_oauth_form(frame, area, st, &form),
+        Overlay::OAuthLoginWait(wait) => render_oauth_login_wait(frame, area, st, &wait),
         Overlay::ReportView {
             title,
             lines,
@@ -777,7 +790,9 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         top[0],
     );
 
-    // Card 2: Active Account & Vault
+    // Card 2: Active Account & Vault + Live Quota Summary
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ts = now_ms / 1000;
     let bound_label = st
         .active_keyring_email
         .as_deref()
@@ -795,66 +810,99 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                 .or(Some(id))
         })
         .unwrap_or_else(|| st.i18n.text("common.global_exit"));
+    let active_quota = st.active_account_quota();
+    let active_email_display = match (
+        st.active_keyring_email.as_deref(),
+        active_quota.and_then(|q| q.tier_badge()),
+    ) {
+        (Some(em), Some(tier)) => format!("{em} [{tier}]"),
+        (Some(em), None) => em.to_string(),
+        (None, _) => st.i18n.text("common.empty").to_string(),
+    };
+    let (pool_ok, pool_low, pool_abn) = st.account_pool_health_counts();
+    let total_acc = st.accounts.accounts.len();
     let vault_summary = if is_zh {
         if st.active_account_is_uncaptured() {
-            format!("{} 个（当前登录账号未入库）", st.accounts.accounts.len())
+            format!("共 {total_acc} 个（当前号未入库）")
+        } else if total_acc == 0 {
+            "0 个（暂无保存）".into()
         } else {
-            format!("{} 个已加密保存", st.accounts.accounts.len())
+            format!("共 {total_acc} 个 | {pool_ok} 可用 / {pool_low} 低额 / {pool_abn} 异常")
         }
     } else if st.active_account_is_uncaptured() {
-        format!(
-            "{} saved (current account uncaptured)",
-            st.accounts.accounts.len()
-        )
+        format!("{total_acc} saved (active uncaptured)")
+    } else if total_acc == 0 {
+        "0 saved".into()
     } else {
-        format!("{} saved locally", st.accounts.accounts.len())
+        format!("{total_acc} total | {pool_ok} ok / {pool_low} low / {pool_abn} warn")
     };
     let switch_mode_txt = match (st.config.targets.hot_switch_kill_ls_only, is_zh) {
-        (true, true) => "热切模式（仅重启语言服务）",
-        (false, true) => "完整防漏离线切换（重启客户端）",
-        (true, false) => "Hot-Switch (Language Server Only)",
-        (false, false) => "Full Offline Switch (Restart Client)",
+        (true, true) => "热切",
+        (false, true) => "全端同步切换",
+        (true, false) => "Hot-Switch",
+        (false, false) => "Full Switch",
     };
-    let acc_lines = vec![
-        Line::from(""),
+    let mut acc_lines = vec![
         kv_line(
             st.i18n.text("label.keyring"),
-            st.active_keyring_email
-                .as_deref()
-                .unwrap_or(st.i18n.text("common.empty")),
+            &active_email_display,
             p.text3,
             p.success,
             true,
         ),
         kv_line(
             st.i18n.text("label.vault_count"),
-            &vault_summary,
+            &format!("{vault_summary}  |  {bound_label} ({switch_mode_txt})"),
             p.text3,
-            if st.active_account_is_uncaptured() {
+            if st.active_account_is_uncaptured() || pool_abn > 0 {
                 p.warning
             } else {
                 p.text1
             },
             false,
         ),
-        kv_line(
-            st.i18n.text("label.bound_exit"),
-            bound_label,
-            p.text3,
-            p.accent2,
-            false,
-        ),
-        kv_line(
-            st.i18n.text("label.switch_mode"),
-            switch_mode_txt,
-            p.text3,
-            p.text2,
-            false,
-        ),
     ];
+    if let Some(q) = active_quota {
+        if q.is_abnormal() {
+            acc_lines.push(Line::from(""));
+            acc_lines.push(kv_line(
+                if is_zh { "额度状态" } else { "Quota" },
+                &q.compact_summary(is_zh, now_ts),
+                p.text3,
+                quota_status_color(q, now_ts, p),
+                false,
+            ));
+        } else {
+            acc_lines.push(Line::from(""));
+            let before_len = acc_lines.len();
+            append_dual_window_quota_bars(&mut acc_lines, q, now_ts, is_zh, p);
+            if acc_lines.len() == before_len {
+                acc_lines.push(kv_line(
+                    if is_zh { "当前额度" } else { "Quota" },
+                    &q.dual_window_summary(is_zh, now_ts),
+                    p.text3,
+                    quota_status_color(q, now_ts, p),
+                    false,
+                ));
+            }
+        }
+    } else {
+        acc_lines.push(Line::from(""));
+        acc_lines.push(kv_line(
+            if is_zh { "当前额度" } else { "Quota" },
+            if is_zh {
+                "尚未拉取（账号页按 F 刷新）"
+            } else {
+                "Not fetched (press F in Accounts)"
+            },
+            p.text3,
+            p.text3,
+            false,
+        ));
+    }
     frame.render_widget(
         Paragraph::new(acc_lines)
-            .wrap(Wrap { trim: true })
+            .wrap(Wrap { trim: false })
             .block(card_block(st.i18n.text("card.account.title"), st, false)),
         top[1],
     );
@@ -1206,7 +1254,7 @@ fn render_exits(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
 
     let detail_lines = build_exit_detail_lines(st, items.get(st.sel_exit));
     frame.render_widget(
-        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
         sections[0],
     );
     render_button_grid(frame, sections[1], st, &btns);
@@ -1354,26 +1402,152 @@ fn build_exit_detail_lines<'a>(st: &TuiState, selected: Option<&ExitsItem>) -> V
     }
 }
 
+fn quota_pct_color(pct: i32, p: crate::theme::Palette) -> Color {
+    if pct >= 50 {
+        p.success
+    } else if pct >= 15 {
+        p.warning
+    } else {
+        p.danger
+    }
+}
+
+fn quota_status_color(snap: &AccountQuotaSnapshot, now_ts: i64, p: crate::theme::Palette) -> Color {
+    match &snap.status {
+        QuotaAccountStatus::Banned { .. }
+        | QuotaAccountStatus::Forbidden { .. }
+        | QuotaAccountStatus::TokenInvalid { .. } => p.danger,
+        QuotaAccountStatus::ValidationBlocked { .. }
+        | QuotaAccountStatus::TransientError { .. } => p.warning,
+        QuotaAccountStatus::SkippedInactiveExit { .. } => p.text3,
+        QuotaAccountStatus::Healthy => match snap.min_effective_pct(now_ts) {
+            Some(pct) => quota_pct_color(pct, p),
+            None => p.text2,
+        },
+    }
+}
+
+fn format_quota_bar(pct: i32, width: usize) -> String {
+    let clamped = pct.clamp(0, 100) as usize;
+    let filled = (clamped * width + 50) / 100;
+    let empty = width.saturating_sub(filled);
+    format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
+}
+
+fn append_dual_window_quota_bars(
+    lines: &mut Vec<Line<'_>>,
+    q: &AccountQuotaSnapshot,
+    now_ts: i64,
+    is_zh: bool,
+    p: crate::theme::Palette,
+) {
+    let pools = q.pool_window_summaries(now_ts, is_zh);
+    for pool in &pools {
+        lines.push(Line::from(Span::styled(
+            format!("▸ {}", pool.pool_name),
+            Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
+        )));
+        if let Some(pct) = pool.pct_5h {
+            let rst = pool
+                .reset_5h
+                .as_deref()
+                .map(|r| {
+                    if is_zh {
+                        format!("  {r}后重置")
+                    } else {
+                        format!("  resets in {r}")
+                    }
+                })
+                .unwrap_or_default();
+            let win_lbl = if is_zh {
+                pad_width("  5小时剩余额度", 17)
+            } else {
+                pad_width("  5-Hour Remaining", 20)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(win_lbl, Style::default().fg(p.text2)),
+                Span::styled(
+                    format_quota_bar(pct, 12),
+                    Style::default().fg(quota_pct_color(pct, p)),
+                ),
+                Span::styled(format!(" {:>3}%{rst}", pct), Style::default().fg(p.text1)),
+            ]));
+        }
+        if let Some(pct) = pool.pct_weekly {
+            let rst = pool
+                .reset_weekly
+                .as_deref()
+                .map(|r| {
+                    if is_zh {
+                        format!("  {r}后重置")
+                    } else {
+                        format!("  resets in {r}")
+                    }
+                })
+                .unwrap_or_default();
+            let tripped = if pool.weekly_tripped {
+                if is_zh {
+                    " [周熔断]"
+                } else {
+                    " [WEEKLY CAP]"
+                }
+            } else {
+                ""
+            };
+            let win_lbl = if is_zh {
+                pad_width("  周剩余额度", 17)
+            } else {
+                pad_width("  Weekly Remaining", 20)
+            };
+            let bar_col = if pool.weekly_tripped {
+                p.danger
+            } else {
+                quota_pct_color(pct, p)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(win_lbl, Style::default().fg(p.text2)),
+                Span::styled(format_quota_bar(pct, 12), Style::default().fg(bar_col)),
+                Span::styled(
+                    format!(" {:>3}%{rst}{tripped}", pct),
+                    Style::default().fg(if tripped.is_empty() {
+                        p.text1
+                    } else {
+                        p.danger
+                    }),
+                ),
+            ]));
+        }
+    }
+}
+
 fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
     let p = st.theme.palette;
     let is_zh = st.is_zh();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ts = now_ms / 1000;
     let (left, right) = split_master_detail(area);
 
+    let sort_tag = match (st.config.quota.account_sort, is_zh) {
+        (AccountSortMode::Index, true) => "序号",
+        (AccountSortMode::Quota, true) => "额度优先",
+        (AccountSortMode::Tier, true) => "等级优先",
+        (AccountSortMode::Index, false) => "Index",
+        (AccountSortMode::Quota, false) => "Quota",
+        (AccountSortMode::Tier, false) => "Tier",
+    };
+
     let items = st.accounts_items();
-    let mut rows = vec![GroupedRow::Header(
-        if is_zh {
-            "本地加密账号库（回车或双击离线切号）"
-        } else {
-            "Saved Account Vault"
-        }
-        .into(),
-    )];
+    let mut rows = vec![GroupedRow::Header(if is_zh {
+        format!("本地加密账号库（排序: {sort_tag} | 回车切号 | f/F 刷额度）")
+    } else {
+        format!("Saved Account Vault (Sort: {sort_tag} | Enter Switch | f/F Quota)")
+    })];
     if st.accounts.accounts.is_empty() {
         rows.push(GroupedRow::StaticNote(
             if is_zh {
-                "  账号库为空 — 点击右侧「捕获当前账号」保存本机已登录账号，或直接点击「登录新账号」"
+                "  账号库为空 — 点击右侧「捕获当前」「登录个人/GCP」或「导入Token」"
             } else {
-                "  Vault is empty — click Capture Active Account or Login New Account on the right"
+                "  Vault is empty — click Capture, Login Personal/GCP, or Import Token"
             }
             .into(),
         ));
@@ -1391,68 +1565,189 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                     .as_deref()
                     .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
                 let view = AccountPublicView::from_record(a);
-                let style = if !view.has_refresh_token {
+                let q_snap = st.quotas.get(&a.email);
+                let base_style = if !view.has_refresh_token {
                     Style::default().fg(p.danger)
                 } else if is_cur {
                     Style::default().fg(p.success)
                 } else {
                     Style::default().fg(p.text1)
                 };
-                let alias = a.alias.as_deref().unwrap_or("-");
-                let kind_txt = match (a.client_kind, is_zh) {
-                    (OAuthClientKind::Personal, true) => "个人",
-                    (OAuthClientKind::Gcp, true) => "企业",
-                    (OAuthClientKind::Personal, false) => "Personal",
-                    (OAuthClientKind::Gcp, false) => "GCP",
-                };
-                rows.push(GroupedRow::Item {
-                    select_idx: idx,
-                    selected: sel,
-                    spans: vec![Span::raw(format!(
-                        "{ptr} {} #{:<2} {} {} [{}]",
-                        if is_cur { "★" } else { " " },
-                        a.index,
-                        pad_width(&a.email, 24),
-                        pad_width(alias, 8),
-                        kind_txt
-                    ))],
-                    row_style: style,
-                });
-            }
-            AccountsItem::HotSwitchToggle => {
-                if !added_policy_hdr {
-                    rows.push(GroupedRow::Spacer);
-                    rows.push(GroupedRow::Header(
-                        if is_zh {
-                            "切号策略设置（点击或回车切换）"
+                let (q_txt, q_col) = match q_snap {
+                    Some(q) => (
+                        q.compact_summary(is_zh, now_ts),
+                        quota_status_color(q, now_ts, p),
+                    ),
+                    None => (
+                        if !view.has_refresh_token {
+                            if is_zh { "缺RT" } else { "No RT" }.into()
                         } else {
-                            "Account Switch Strategy"
-                        }
-                        .into(),
-                    ));
-                    added_policy_hdr = true;
-                }
-                let on = st.config.targets.hot_switch_kill_ls_only;
-                let pill = if on {
-                    format!("[{}]", st.i18n.text("common.enabled"))
+                            "--".into()
+                        },
+                        if !view.has_refresh_token {
+                            p.danger
+                        } else {
+                            p.text3
+                        },
+                    ),
+                };
+                let label_part = if let Some(al) = a.alias.as_deref().filter(|s| !s.is_empty()) {
+                    format!("{} ({al})", a.email)
                 } else {
-                    format!("[{}]", st.i18n.text("common.disabled"))
+                    a.email.clone()
                 };
                 rows.push(GroupedRow::Item {
                     select_idx: idx,
                     selected: sel,
                     spans: vec![
                         Span::raw(format!(
-                            "{ptr} {}  ",
-                            pad_width(st.i18n.text("action.launch.toggle_hot_switch"), 32)
+                            "{ptr} {} #{:<2} {} ",
+                            if is_cur { "★" } else { " " },
+                            a.index,
+                            pad_width(&label_part, 22),
                         )),
-                        Span::styled(
-                            pill,
-                            Style::default().fg(if on { p.success } else { p.text3 }),
-                        ),
+                        Span::styled(q_txt, Style::default().fg(q_col)),
                     ],
-                    row_style: Style::default().fg(p.text1),
+                    row_style: base_style,
                 });
+            }
+            AccountsItem::HotSwitchToggle
+            | AccountsItem::AutoRefreshCycle
+            | AccountsItem::SortModeCycle
+            | AccountsItem::DeviceRestoreBaseline => {
+                if !added_policy_hdr {
+                    rows.push(GroupedRow::Spacer);
+                    rows.push(GroupedRow::Header(
+                        if is_zh {
+                            "切号与额度策略（点击或回车切换）"
+                        } else {
+                            "Switch, Quota & Device Policy"
+                        }
+                        .into(),
+                    ));
+                    added_policy_hdr = true;
+                }
+                match item {
+                    AccountsItem::HotSwitchToggle => {
+                        let on = st.config.targets.hot_switch_kill_ls_only;
+                        let pill = if on {
+                            format!("[{}]", st.i18n.text("common.enabled"))
+                        } else {
+                            format!("[{}]", st.i18n.text("common.disabled"))
+                        };
+                        rows.push(GroupedRow::Item {
+                            select_idx: idx,
+                            selected: sel,
+                            spans: vec![
+                                Span::raw(format!(
+                                    "{ptr} {}  ",
+                                    pad_width(st.i18n.text("action.launch.toggle_hot_switch"), 30)
+                                )),
+                                Span::styled(
+                                    pill,
+                                    Style::default().fg(if on { p.success } else { p.text3 }),
+                                ),
+                            ],
+                            row_style: Style::default().fg(p.text1),
+                        });
+                    }
+                    AccountsItem::AutoRefreshCycle => {
+                        let mins = st.config.quota.auto_refresh_interval_mins;
+                        let pill = if mins == 0 {
+                            if is_zh {
+                                "[已关闭]".into()
+                            } else {
+                                "[OFF]".into()
+                            }
+                        } else if is_zh {
+                            format!("[每 {mins} 分钟]")
+                        } else {
+                            format!("[{mins}m]")
+                        };
+                        rows.push(GroupedRow::Item {
+                            select_idx: idx,
+                            selected: sel,
+                            spans: vec![
+                                Span::raw(format!(
+                                    "{ptr} {}  ",
+                                    pad_width(
+                                        if is_zh {
+                                            "后台自动刷新额度"
+                                        } else {
+                                            "Auto Quota Refresh"
+                                        },
+                                        30
+                                    )
+                                )),
+                                Span::styled(
+                                    pill,
+                                    Style::default().fg(if mins > 0 { p.accent2 } else { p.text3 }),
+                                ),
+                            ],
+                            row_style: Style::default().fg(p.text1),
+                        });
+                    }
+                    AccountsItem::SortModeCycle => {
+                        rows.push(GroupedRow::Item {
+                            select_idx: idx,
+                            selected: sel,
+                            spans: vec![
+                                Span::raw(format!(
+                                    "{ptr} {}  ",
+                                    pad_width(
+                                        if is_zh {
+                                            "账号列表排序 [s]"
+                                        } else {
+                                            "Account List Sort [s]"
+                                        },
+                                        30
+                                    )
+                                )),
+                                Span::styled(
+                                    format!("[{sort_tag}]"),
+                                    Style::default().fg(p.accent2),
+                                ),
+                            ],
+                            row_style: Style::default().fg(p.text1),
+                        });
+                    }
+                    AccountsItem::DeviceRestoreBaseline => {
+                        let pill = if st.device_baseline_exists {
+                            if is_zh { "[已备份]" } else { "[Ready]" }
+                        } else if is_zh {
+                            "[未采集]"
+                        } else {
+                            "[None]"
+                        };
+                        rows.push(GroupedRow::Item {
+                            select_idx: idx,
+                            selected: sel,
+                            spans: vec![
+                                Span::raw(format!(
+                                    "{ptr} {}  ",
+                                    pad_width(
+                                        if is_zh {
+                                            "恢复本机原始设备指纹基线"
+                                        } else {
+                                            "Restore Original Device Baseline"
+                                        },
+                                        30
+                                    )
+                                )),
+                                Span::styled(
+                                    pill,
+                                    Style::default().fg(if st.device_baseline_exists {
+                                        p.info
+                                    } else {
+                                        p.text3
+                                    }),
+                                ),
+                            ],
+                            row_style: Style::default().fg(p.text1),
+                        });
+                    }
+                    AccountsItem::Account(_) => {}
+                }
             }
         }
     }
@@ -1475,14 +1770,14 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
     // Right Detail & Action Buttons
     let right_title = if actions_focused {
         if is_zh {
-            "切号操作 [方向键选择 | Enter 执行 | Esc/← 返回]"
+            "账号与额度操作 [方向键选择 | Enter 执行 | Esc/← 返回]"
         } else {
             "Account Actions [Arrows | Enter | Esc/←]"
         }
     } else if is_zh {
-        "账号详情与切号操作（按 → 选按钮）"
+        "账号详情、双窗额度与操作（按 → 选按钮）"
     } else {
-        "Account Details & Actions (→ Actions)"
+        "Account Details, Quotas & Actions (→ Actions)"
     };
     let block = card_block(right_title, st, actions_focused);
     let inner = block.inner(right);
@@ -1500,15 +1795,62 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
             p,
             st.i18n.text("action.launch.toggle_hot_switch"),
             if is_zh {
-                "关闭时：每次切号都会安全关闭并重启 Antigravity 客户端（最稳妥）。\n开启时：当目标账号绑定出口与当前出口一致且未开 IDE，仅重启后台语言服务实现快速热切。"
+                "关闭时：每次切号都会安全关闭客户端、完成 Keyring / ~/.gemini / state.vscdb / 设备指纹四端同步后再免 TUN 重启（最稳妥）。\n开启时：当目标账号出口未变且未开 IDE，采用防竞态热切（先写库 -> 杀 language_server -> 二次断言回写 -> 等待 15s 自动重建，失败则自动降级完整重启）。"
             } else {
-                "When OFF: cleanly restarts Antigravity on every switch (safest).\nWhen ON: restarts only language_server.exe when exit & gate match."
+                "OFF: cleanly restarts Antigravity after syncing Keyring, ~/.gemini, state.vscdb & device fingerprint.\nON: race-free hot-switch (write -> kill language_server -> re-assert -> wait 15s, auto-degrades to full restart on failure)."
             },
             "hot_switch_kill_ls_only (language_server.exe)",
+        ),
+        Some(AccountsItem::AutoRefreshCycle) => plain_help_lines(
+            p,
+            if is_zh {
+                "后台自动刷新多账号额度"
+            } else {
+                "Background Auto Quota Refresh"
+            },
+            if is_zh {
+                "在防漏门控与专属出口就绪时，按设定间隔在后台静默拉取控制面只读额度（0 = 关闭，仅手动刷新；TUI 与托盘通过 quota-cache.json 自动去重，绝不重复轮询）。\n绑定了未激活 SSH 出口的账号会被严格跳过并保留历史缓存，绝不跨 IP 探测。"
+            } else {
+                "Silently polls read-only control-plane quotas when Fail-Closed gate is healthy (0 = manual only; deduplicated across TUI and Tray via quota-cache.json).\nAccounts bound to inactive SSH exits are strictly skipped to prevent cross-IP exposure."
+            },
+            "quota.auto_refresh_interval_mins (quota-cache.json)",
+        ),
+        Some(AccountsItem::SortModeCycle) => plain_help_lines(
+            p,
+            if is_zh {
+                "账号列表排序模式"
+            } else {
+                "Account List Sort Mode"
+            },
+            if is_zh {
+                "按回车或 s 键循环切换：\n- 序号：按入库编号 #1, #2, ... 排序\n- 额度优先：正常账号优先，按有效剩余额度从高到低排\n- 等级优先：ULTRA > PRO > PLUS > FREE，再按额度排序"
+            } else {
+                "Press Enter or 's' to cycle:\n- Index: vault index #1, #2, ...\n- Quota: healthy accounts first, highest effective remaining % first\n- Tier: ULTRA > PRO > PLUS > FREE, then remaining quota"
+            },
+            "quota.account_sort (index | quota | tier)",
+        ),
+        Some(AccountsItem::DeviceRestoreBaseline) => plain_help_lines(
+            p,
+            if is_zh {
+                "恢复本机原始设备指纹基线"
+            } else {
+                "Restore Original Machine Device Baseline"
+            },
+            if is_zh {
+                "AgDeck 首次修改 storage.json 之前，会自动把这台电脑原本的 machineId / macMachineId / devDeviceId / sqmId 永久备份到 device_original.json。\n点击或按回车可将本机所有 Antigravity APP / IDE 恢复到原始指纹。"
+            } else {
+                "Before rewriting storage.json for the first time, AgDeck permanently snapshots your PC's original device IDs to device_original.json.\nPress Enter to restore all local Antigravity storage.json files to the original baseline."
+            },
+            &format!("{}", st.paths.device_baseline_file().display()),
         ),
         _ => {
             if let Some(a) = st.selected_account_record() {
                 let view = AccountPublicView::from_record(a);
+                let q_snap = st.quotas.get(&a.email);
+                let is_cur = st
+                    .active_keyring_email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
                 let bound = a
                     .bound_exit_id
                     .as_deref()
@@ -1519,43 +1861,255 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                             .or(Some(id))
                     })
                     .unwrap_or_else(|| st.i18n.text("common.global_exit"));
-                vec![
-                    Line::from(Span::styled(
-                        format!("#{}  {}", a.index, a.email),
-                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-                    )),
-                    Line::from(""),
-                    Line::from(format!(
-                        "{}: {}",
-                        if is_zh { "账号别名" } else { "Alias" },
-                        a.alias.as_deref().unwrap_or("-")
-                    )),
-                    Line::from(format!(
-                        "{}: {}",
-                        if is_zh { "绑定出口" } else { "Bound Exit" },
-                        bound
-                    )),
-                    Line::from(format!(
-                        "{}: {}",
-                        if is_zh { "凭据状态" } else { "Token" },
-                        if view.has_refresh_token {
-                            if is_zh {
-                                "可离线切号（含长期刷新令牌）"
-                            } else {
-                                "Ready for offline switch"
-                            }
-                        } else if is_zh {
-                            "缺少刷新令牌，请先重新 OAuth 登录"
+                let kind_txt = match (a.client_kind, is_zh) {
+                    (OAuthClientKind::Personal, true) => "个人版",
+                    (OAuthClientKind::Gcp, true) => "企业 GCP",
+                    (OAuthClientKind::Personal, false) => "Personal",
+                    (OAuthClientKind::Gcp, false) => "GCP",
+                };
+
+                let mut title_spans = vec![Span::styled(
+                    format!("#{}  {}", a.index, a.email),
+                    Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                )];
+                if let Some(tier) = q_snap.and_then(|q| q.tier_badge()) {
+                    title_spans.push(Span::styled(
+                        format!("  [{tier}]"),
+                        Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
+                    ));
+                }
+                if is_cur {
+                    title_spans.push(Span::styled(
+                        if is_zh {
+                            "  ★ 当前使用"
                         } else {
-                            "Missing refresh_token — re-login required"
+                            "  ★ Active"
+                        },
+                        Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+                    ));
+                }
+
+                let dev_txt = match &a.device_profile {
+                    Some(dp) => {
+                        let short: String = dp.dev_device_id.chars().take(8).collect();
+                        if is_zh {
+                            format!("已绑定 dev={short}… ({}条历史)", a.device_history.len())
+                        } else {
+                            format!("bound dev={short}… ({} hist)", a.device_history.len())
                         }
-                    )),
+                    }
+                    None => {
+                        if is_zh {
+                            "未绑定（下次切号自动生成隔离指纹）".into()
+                        } else {
+                            "unbound (auto-generated on next switch)".into()
+                        }
+                    }
+                };
+
+                let mut lines = vec![
+                    Line::from(title_spans),
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", if is_zh { "别名" } else { "Alias" }),
+                            Style::default().fg(p.text3),
+                        ),
+                        Span::styled(
+                            a.alias.as_deref().unwrap_or("-"),
+                            Style::default().fg(p.text1),
+                        ),
+                        Span::styled(
+                            format!("  |  {}: ", if is_zh { "出口" } else { "Exit" }),
+                            Style::default().fg(p.text3),
+                        ),
+                        Span::styled(bound, Style::default().fg(p.accent2)),
+                        Span::styled("  |  ", Style::default().fg(p.text3)),
+                        Span::styled(kind_txt, Style::default().fg(p.text2)),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{}: ", if is_zh { "凭据" } else { "Token" }),
+                            Style::default().fg(p.text3),
+                        ),
+                        Span::styled(
+                            if view.has_refresh_token {
+                                view.token_status.clone()
+                            } else if is_zh {
+                                "缺 refresh_token（需重登）".into()
+                            } else {
+                                "missing refresh_token".into()
+                            },
+                            Style::default().fg(if view.has_refresh_token {
+                                p.success
+                            } else {
+                                p.danger
+                            }),
+                        ),
+                        Span::styled(
+                            format!("  |  {}: ", if is_zh { "指纹" } else { "Device" }),
+                            Style::default().fg(p.text3),
+                        ),
+                        Span::styled(dev_txt, Style::default().fg(p.text2)),
+                    ]),
                     Line::from(""),
-                    Line::from(Span::styled(
-                        format!("Vault: {}", st.paths.accounts_vault_file().display()),
+                ];
+
+                if let Some(q) = q_snap {
+                    match &q.status {
+                        QuotaAccountStatus::Healthy => {}
+                        QuotaAccountStatus::Banned {
+                            code,
+                            message,
+                            appeal_url,
+                        } => {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "🚫 {} [{code}]: {message}",
+                                    if is_zh { "账号已封禁" } else { "BANNED" }
+                                ),
+                                Style::default().fg(p.danger).add_modifier(Modifier::BOLD),
+                            )));
+                            if let Some(u) = appeal_url {
+                                lines.push(Line::from(Span::styled(
+                                    format!(
+                                        "   {} (W {}): {u}",
+                                        if is_zh { "申诉链" } else { "Appeal" },
+                                        if is_zh { "复制" } else { "Copy" }
+                                    ),
+                                    Style::default().fg(p.warning),
+                                )));
+                            }
+                        }
+                        QuotaAccountStatus::ValidationBlocked { reason, url, .. } => {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "⚠ {}: {reason}",
+                                    if is_zh {
+                                        "需要账号验证"
+                                    } else {
+                                        "VERIFY REQUIRED"
+                                    }
+                                ),
+                                Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+                            )));
+                            if let Some(u) = url {
+                                lines.push(Line::from(Span::styled(
+                                    format!(
+                                        "   {} (W {}): {u}",
+                                        if is_zh { "验证链" } else { "Verify" },
+                                        if is_zh { "复制" } else { "Copy" }
+                                    ),
+                                    Style::default().fg(p.warning),
+                                )));
+                            }
+                        }
+                        QuotaAccountStatus::Forbidden { reason } => {
+                            lines.push(Line::from(Span::styled(
+                                format!("🚫 HTTP 403: {reason}"),
+                                Style::default().fg(p.danger),
+                            )));
+                        }
+                        QuotaAccountStatus::TokenInvalid { reason } => {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "✖ {}: {reason}",
+                                    if is_zh {
+                                        "令牌已失效"
+                                    } else {
+                                        "TOKEN REVOKED"
+                                    }
+                                ),
+                                Style::default().fg(p.danger),
+                            )));
+                        }
+                        QuotaAccountStatus::SkippedInactiveExit { exit_name, .. } => {
+                            lines.push(Line::from(Span::styled(
+                                if is_zh {
+                                    format!("⏸ 绑定 SSH 出口「{exit_name}」未连接，展示历史缓存")
+                                } else {
+                                    format!(
+                                        "⏸ Bound SSH exit '{exit_name}' inactive; showing cache"
+                                    )
+                                },
+                                Style::default().fg(p.text3),
+                            )));
+                        }
+                        QuotaAccountStatus::TransientError { message } => {
+                            lines.push(Line::from(Span::styled(
+                                format!(
+                                    "! {}: {message}",
+                                    if is_zh {
+                                        "上次刷新失败"
+                                    } else {
+                                        "Last refresh error"
+                                    }
+                                ),
+                                Style::default().fg(p.warning),
+                            )));
+                        }
+                    }
+
+                    append_dual_window_quota_bars(&mut lines, q, now_ts, is_zh, p);
+
+                    let km = &q.key_models;
+                    let mut mparts = Vec::new();
+                    if let Some(v) = km.gemini_pro {
+                        mparts.push(format!("Gemini Pro {v}%"));
+                    }
+                    if let Some(v) = km.gemini_flash {
+                        mparts.push(format!("Gemini Flash {v}%"));
+                    }
+                    if let Some(v) = km.gemini_image {
+                        mparts.push(format!("Gemini Image {v}%"));
+                    }
+                    if let Some(v) = km.claude {
+                        mparts.push(format!("Claude {v}%"));
+                    }
+                    if !mparts.is_empty() {
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                format!("{}: ", if is_zh { "关键模型" } else { "Models" }),
+                                Style::default().fg(p.text3),
+                            ),
+                            Span::styled(mparts.join("  "), Style::default().fg(p.text2)),
+                        ]));
+                    }
+
+                    let updated = q
+                        .last_success_ms
+                        .map(|ms| format_relative_age(ms, now_ms, is_zh))
+                        .unwrap_or_else(|| {
+                            if is_zh {
+                                "从未成功".into()
+                            } else {
+                                "never".into()
+                            }
+                        });
+                    lines.push(Line::from(Span::styled(
+                        if is_zh {
+                            format!(
+                                "额度更新: {updated}  |  Project: {}",
+                                q.project_id.as_deref().unwrap_or("-")
+                            )
+                        } else {
+                            format!(
+                                "Updated: {updated}  |  Project: {}",
+                                q.project_id.as_deref().unwrap_or("-")
+                            )
+                        },
                         Style::default().fg(p.text3),
-                    )),
-                ]
+                    )));
+                } else {
+                    lines.push(Line::from(Span::styled(
+                        if is_zh {
+                            "尚未拉取额度 — 按 f 刷新当前账号，或按 F 批量刷新全部账号额度"
+                        } else {
+                            "Quota not fetched yet — press 'f' for this account or 'F' for all"
+                        },
+                        Style::default().fg(p.text3),
+                    )));
+                }
+                lines
             } else {
                 plain_help_lines(
                     p,
@@ -1565,9 +2119,9 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                         "Getting Started with Accounts"
                     },
                     if is_zh {
-                        "1. 若本机已登录了 Antigravity，直接点下方「捕获当前账号」即可加密保存入库。\n2. 新增其他账号请先确保专属出口已开启，再点「登录个人版」或「登录企业版 GCP」，授权流量将严格走本地代理。"
+                        "1. 若本机已登录了 Antigravity，直接点下方「捕获当前」即可加密保存入库。\n2. 新增其他账号请先确保专属出口已开启，点「登录个人 / GCP」（支持浏览器自动回调与手动粘贴回调链），或点「导入Token」直接导入 refresh_token。"
                     } else {
-                        "1. Click Capture Active Account to save your currently signed-in account.\n2. Or enable your exclusive exit and click Login Personal / GCP to add a new account."
+                        "1. Click Capture to save your currently signed-in account.\n2. Or enable your exclusive exit and click Login Personal / GCP (auto callback + manual paste) or Import Token."
                     },
                     &format!(
                         "Current Keyring: {}",
@@ -1578,7 +2132,7 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         }
     };
     frame.render_widget(
-        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
         sections[0],
     );
     render_button_grid(frame, sections[1], st, &btns);
@@ -1796,7 +2350,7 @@ fn render_patcher(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         vec![]
     };
     frame.render_widget(
-        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
         sections[0],
     );
     render_button_grid(frame, sections[1], st, &btns);
@@ -2025,7 +2579,7 @@ fn render_launch(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         .unwrap_or(LaunchItem::LaunchApp);
     let detail_lines = build_launch_detail_lines(st, sel_item);
     frame.render_widget(
-        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
         sections[0],
     );
     render_button_grid(frame, sections[1], st, &btns);
@@ -2176,12 +2730,14 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         let (label, badge, active_ok) = match item {
             SettingsItem::TrayToggleRunning => (
                 st.i18n.text("action.tray.toggle_running").to_string(),
-                if st.tray_status.running {
+                if st.tray_status.running && st.tray_status.running_outdated {
+                    format!("[{}]", if is_zh { "旧版运行中" } else { "Outdated" })
+                } else if st.tray_status.running {
                     format!("[{}]", st.i18n.text("common.running"))
                 } else {
                     format!("[{}]", st.i18n.text("common.stopped"))
                 },
-                st.tray_status.running,
+                st.tray_status.running && !st.tray_status.running_outdated,
             ),
             SettingsItem::TrayAutoStartWithTui => (
                 st.i18n.text("action.tray.toggle_auto").to_string(),
@@ -2296,7 +2852,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         .unwrap_or(SettingsItem::TrayToggleRunning);
     let detail_lines = build_settings_detail_lines(st, sel_item);
     frame.render_widget(
-        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        Paragraph::new(detail_lines).wrap(Wrap { trim: false }),
         sections[0],
     );
     render_button_grid(frame, sections[1], st, &btns);
@@ -2305,18 +2861,33 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
 fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Line<'a>> {
     let p = st.theme.palette;
     let is_zh = st.is_zh();
-    let exe_desc = st
-        .tray_status
-        .exe_path
-        .as_ref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| {
+    let exe_desc = match (&st.tray_status.exe_path, &st.tray_status.running_exe_path) {
+        (Some(target), Some(running)) if st.tray_status.running_outdated => {
             if is_zh {
-                "未找到 agdeck-tray.exe（请与 agdeck.exe 放在同目录）".into()
+                format!(
+                    "当前组件: {} | 运行中旧进程: {}（启动控制台或重新启动托盘会自动替换）",
+                    target.display(),
+                    running.display()
+                )
             } else {
-                "agdeck-tray.exe not found next to agdeck.exe".into()
+                format!(
+                    "Current: {} | Running outdated: {} (auto-replaces on start)",
+                    target.display(),
+                    running.display()
+                )
             }
-        });
+        }
+        (Some(target), _) => target.display().to_string(),
+        (None, _) => {
+            if is_zh {
+                "未找到托盘后台组件（请保持 bin\\agdeck-tray.exe 或同目录 agdeck-tray.exe 与 agdeck.exe 一起存放）"
+                    .into()
+            } else {
+                "Tray helper not found (keep bin\\agdeck-tray.exe or sibling agdeck-tray.exe with agdeck.exe)"
+                    .into()
+            }
+        }
+    };
     match item {
         SettingsItem::TrayToggleRunning => plain_help_lines(
             p,
@@ -2332,9 +2903,9 @@ fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Lin
             p,
             st.i18n.text("action.tray.toggle_auto"),
             if is_zh {
-                "默认开启：每次启动 AgDeck 控制台时，若任务栏托盘图标尚未运行，则静默自动拉起，关闭控制台窗口后托盘仍可继续常驻。"
+                "默认开启：每次启动 agdeck.exe 时自动静默拉起托盘图标（如检测到旧版本/旧路径托盘在运行会自动无感替换），关闭控制台窗口后托盘仍可继续常驻。"
             } else {
-                "Enabled by default: automatically starts agdeck-tray.exe silently whenever you open AgDeck console."
+                "Enabled by default: automatically starts or updates the tray helper silently whenever you open agdeck.exe."
             },
             "config.ui.auto_start_tray",
         ),
@@ -3553,10 +4124,11 @@ fn render_input_modal(
     prompt: &str,
     hint: &str,
     value: &str,
+    masked: bool,
 ) {
     let p = st.theme.palette;
     let is_zh = st.is_zh();
-    let rect = centered_modal_rect(66, 34, 56, 10, area);
+    let rect = centered_modal_rect(66, 36, 56, 11, area);
     frame.render_widget(Clear, rect);
     let block = card_block(st.i18n.text("input.title"), st, true);
     let inner = block.inner(rect);
@@ -3565,6 +4137,21 @@ fn render_input_modal(
     if inner.height < 4 {
         return;
     }
+    let display_val = if masked {
+        let len = value.chars().count();
+        if len == 0 {
+            String::new()
+        } else {
+            let stars = "•".repeat(len.min(28));
+            if is_zh {
+                format!("{stars}  ({len} 字符)")
+            } else {
+                format!("{stars}  ({len} chars)")
+            }
+        }
+    } else {
+        value.to_string()
+    };
     let lines = vec![
         Line::from(Span::styled(
             prompt,
@@ -3573,7 +4160,7 @@ fn render_input_modal(
         Line::from(Span::styled(hint, Style::default().fg(p.text3))),
         Line::from(""),
         Line::from(Span::styled(
-            format!("> {value}_"),
+            format!("> {display_val}_"),
             Style::default()
                 .bg(p.surface_alt)
                 .fg(p.text1)
@@ -3621,5 +4208,169 @@ fn render_input_modal(
             cr,
         );
         push_hit(st, cr, HitAction::CloseOverlay);
+    }
+}
+
+fn render_oauth_login_wait(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    st: &mut TuiState,
+    wait: &OAuthLoginWaitState,
+) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let rect = centered_modal_rect(76, 56, 62, 15, area);
+    frame.render_widget(Clear, rect);
+    let kind_lbl = match (wait.kind, is_zh) {
+        (OAuthClientKind::Personal, true) => "个人版",
+        (OAuthClientKind::Gcp, true) => "企业版 GCP",
+        (OAuthClientKind::Personal, false) => "Personal",
+        (OAuthClientKind::Gcp, false) => "GCP",
+    };
+    let title = if is_zh {
+        format!("Google OAuth 授权登录（{kind_lbl} · 自动回调 / 手动粘贴并行）")
+    } else {
+        format!("Google OAuth Login ({kind_lbl} · Auto Callback / Manual Paste)")
+    };
+    let block = card_block(title, st, true);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.height < 6 {
+        return;
+    }
+
+    let spin = SPINNER[st.spinner_tick % SPINNER.len()];
+    let status_line = if wait.submitting {
+        if is_zh {
+            format!("[{spin}] 已收到授权码，正在严格经本地代理向 Google 换取令牌并拉取额度...")
+        } else {
+            format!("[{spin}] Code received; exchanging token & fetching quota via proxy...")
+        }
+    } else if is_zh {
+        format!(
+            "[{spin}] 正在监听本地回调 {} — 完成浏览器授权将自动入库",
+            wait.redirect_uri
+        )
+    } else {
+        format!(
+            "[{spin}] Listening on {} — browser callback completes automatically",
+            wait.redirect_uri
+        )
+    };
+
+    let url_preview: String = if wait.auth_url.chars().count() > 140 {
+        format!("{}…", wait.auth_url.chars().take(138).collect::<String>())
+    } else {
+        wait.auth_url.clone()
+    };
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            status_line,
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            if is_zh {
+                "授权链接（可复制后在其他浏览器或隐身窗口打开）："
+            } else {
+                "Authorization URL (copy to open in any browser or incognito window):"
+            },
+            Style::default().fg(p.text3),
+        )),
+        Line::from(Span::styled(url_preview, Style::default().fg(p.info))),
+        Line::from(""),
+        Line::from(Span::styled(
+            if is_zh {
+                "或手动粘贴跳转后的回调完整 URL / 授权 code 并按 Enter 提交："
+            } else {
+                "Or paste the redirected callback URL / bare code below and press Enter:"
+            },
+            Style::default().fg(p.text2),
+        )),
+        Line::from(Span::styled(
+            format!("> {}_", wait.manual_input),
+            Style::default()
+                .bg(p.surface_alt)
+                .fg(p.text1)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    if let Some(ref err) = wait.error {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("[!] {err}"),
+            Style::default().fg(p.danger).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    let body_h = inner.height.saturating_sub(2);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        Rect::new(inner.x, inner.y, inner.width, body_h),
+    );
+
+    let by = inner.y + inner.height - 1;
+    let buttons = [
+        (
+            if is_zh {
+                " 提交回调/Code (Enter) "
+            } else {
+                " Submit Code (Enter) "
+            },
+            BtnTone::Primary,
+            HitAction::FormSubmit,
+        ),
+        (
+            if is_zh {
+                " 复制链接 (Ctrl+U) "
+            } else {
+                " Copy URL (Ctrl+U) "
+            },
+            BtnTone::Normal,
+            HitAction::OAuthCopyUrl,
+        ),
+        (
+            if is_zh {
+                " 重开浏览器 (Ctrl+O) "
+            } else {
+                " Open Browser (Ctrl+O) "
+            },
+            BtnTone::Normal,
+            HitAction::OAuthOpenBrowser,
+        ),
+        (
+            if is_zh {
+                " 取消 (Esc) "
+            } else {
+                " Cancel (Esc) "
+            },
+            BtnTone::Danger,
+            HitAction::CloseOverlay,
+        ),
+    ];
+
+    let mut bx = inner.x;
+    for (txt, tone, act) in buttons {
+        let w = UnicodeWidthStr::width(txt) as u16;
+        if bx + w > inner.x + inner.width {
+            break;
+        }
+        let r = Rect::new(bx, by, w, 1);
+        let style = match tone {
+            BtnTone::Primary => Style::default()
+                .bg(p.accent)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD),
+            BtnTone::Danger => Style::default()
+                .bg(p.danger)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD),
+            _ => Style::default().bg(p.surface_alt).fg(p.text1),
+        };
+        frame.render_widget(Paragraph::new(txt).style(style), r);
+        push_hit(st, r, act);
+        bx = bx.saturating_add(w + 2);
     }
 }

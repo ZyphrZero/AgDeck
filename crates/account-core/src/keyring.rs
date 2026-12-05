@@ -238,7 +238,11 @@ pub fn parse_keyring_account_with_fallback(
         expires_at_ms,
         id_token,
         client_kind: OAuthClientKind::Personal,
+        oauth_client_key: None,
+        is_gcp_tos: false,
         project_id: None,
+        device_profile: None,
+        device_history: Vec::new(),
         created_at: Utc::now().to_rfc3339(),
         last_used_at: Some(Utc::now().to_rfc3339()),
     })
@@ -275,6 +279,7 @@ pub fn capture_active_account() -> Result<AccountRecord> {
     if let Ok(home) = app_core::paths::user_home_dir() {
         for rel in [
             ".gemini/jetski-standalone-oauth-token",
+            ".gemini/antigravity/antigravity-oauth-token",
             ".gemini/antigravity-cli/antigravity-oauth-token",
             ".gemini/oauth_creds.json",
         ] {

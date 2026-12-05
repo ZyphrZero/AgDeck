@@ -1,12 +1,23 @@
+pub mod device;
 pub mod error;
 pub mod gemini_files;
 pub mod keyring;
 pub mod oauth;
+pub mod protobuf;
+pub mod quota;
 pub mod vault;
+pub mod vscdb;
 
 use app_core::{AccountRecord, AppPaths};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+pub use device::{
+    DeviceSyncReport, bind_profile_to_account, capture_current_machine_profile,
+    ensure_account_device_profile, ensure_machine_baseline_captured, generate_device_profile,
+    load_device_baseline, read_storage_profile, restore_machine_baseline_to_disk,
+    save_device_baseline_once, sync_all_existing_device_and_onboarding,
+    sync_app_storage_onboarding, write_storage_profile,
+};
 pub use error::{AccountError, Result};
 pub use gemini_files::write_gemini_files;
 pub use keyring::{
@@ -17,18 +28,34 @@ pub use keyring::{
     write_windows_credential, write_windows_credential_raw,
 };
 pub use oauth::{
-    OAuthClientCreds, import_oauth_clients_from_switch_js, resolve_oauth_client,
-    run_oauth_login_via_proxy,
+    BUILTIN_GCP_CLIENT_KEY, BUILTIN_PERSONAL_CLIENT_KEY, OAuthClientCreds, PreparedOAuthSession,
+    RefreshTokenError, RefreshedToken, build_proxy_agent, builtin_oauth_client,
+    ensure_fresh_token_via_proxy, extract_code_from_manual_input,
+    import_account_from_refresh_token, open_browser_safe, redact_proxy_url,
+    refresh_access_token_via_proxy, resolve_candidate_oauth_clients, resolve_custom_oauth_client,
+    resolve_oauth_client, run_oauth_login_via_proxy,
+};
+pub use quota::{
+    BanProbeOutcome, DEFAULT_HUB_USER_AGENT, classify_ban_probe_response,
+    classify_control_plane_403, classify_tos_ban_403, extract_action_url,
+    fetch_account_quota_via_proxy, is_location_unsupported_error, is_validation_challenge_body,
+    probe_account_ban_via_proxy, resolve_hub_user_agent, resolve_project_and_tier_via_proxy,
 };
 pub use vault::{
     KeyringBackupInfo, backup_current_keyring, list_keyring_backups, load_vault,
     read_keyring_backup, read_keyring_backup_raw, save_vault,
+};
+pub use vscdb::{
+    discover_client_data_roots, discover_existing_state_dbs, inject_token_to_vscdb,
+    sync_all_existing_vscdb, write_service_machine_ids,
 };
 
 #[derive(Debug, Clone)]
 pub struct WriteCredentialsOptions {
     pub write_keyring: bool,
     pub write_files: bool,
+    pub write_vscdb: bool,
+    pub write_device: bool,
 }
 
 impl Default for WriteCredentialsOptions {
@@ -36,6 +63,8 @@ impl Default for WriteCredentialsOptions {
         Self {
             write_keyring: cfg!(windows),
             write_files: true,
+            write_vscdb: true,
+            write_device: true,
         }
     }
 }
@@ -45,16 +74,31 @@ pub struct WriteCredentialsReport {
     pub backup_file: Option<PathBuf>,
     pub keyring_written: bool,
     pub files_written: Vec<PathBuf>,
+    pub vscdb_written: Vec<PathBuf>,
+    pub storage_written: Vec<PathBuf>,
+    pub app_storage_written: Vec<PathBuf>,
+    pub baseline_captured: bool,
     pub warnings: Vec<String>,
 }
 
-/// Pure offline credential commit (ZERO network requests):
+/// Full local credential commit (ZERO network requests):
 /// 1. Backup existing Windows Credential Manager entry via DPAPI
-/// 2. Write target account into Windows Credential Manager and/or `~/.gemini/*`
+/// 2. Write target account into Windows Credential Manager and/or `~/.gemini/*` (including Hub 2.x fallback)
+/// 3. Synchronize all existing APP & IDE `state.vscdb`, `storage.json` (device profile), and `app_storage.json`
 pub fn apply_account_credentials_offline(
     paths: &AppPaths,
     acc: &AccountRecord,
     opts: &WriteCredentialsOptions,
+) -> Result<WriteCredentialsReport> {
+    apply_account_credentials_with_roots(paths, acc, opts, None, None)
+}
+
+pub fn apply_account_credentials_with_roots(
+    paths: &AppPaths,
+    acc: &AccountRecord,
+    opts: &WriteCredentialsOptions,
+    app_exe: Option<&Path>,
+    ide_exe: Option<&Path>,
 ) -> Result<WriteCredentialsReport> {
     if acc
         .refresh_token
@@ -66,9 +110,9 @@ pub fn apply_account_credentials_offline(
             acc.email
         )));
     }
-    if !opts.write_keyring && !opts.write_files {
+    if !opts.write_keyring && !opts.write_files && !opts.write_vscdb {
         return Err(AccountError::Account(
-            "Both keyring and ~/.gemini file targets are disabled".into(),
+            "All credential targets (keyring, ~/.gemini, state.vscdb) are disabled".into(),
         ));
     }
 
@@ -107,10 +151,33 @@ pub fn apply_account_credentials_offline(
         Vec::new()
     };
 
+    let mut storage_written = Vec::new();
+    let mut app_storage_written = Vec::new();
+    let mut baseline_captured = false;
+    if opts.write_device {
+        let drep = sync_all_existing_device_and_onboarding(paths, acc, app_exe, ide_exe);
+        storage_written = drep.storage_written;
+        app_storage_written = drep.app_storage_written;
+        baseline_captured = drep.baseline_captured;
+        warnings.extend(drep.warnings);
+    }
+
+    let vscdb_written = if opts.write_vscdb {
+        let (dbs, db_warns) = sync_all_existing_vscdb(acc, app_exe, ide_exe);
+        warnings.extend(db_warns);
+        dbs
+    } else {
+        Vec::new()
+    };
+
     Ok(WriteCredentialsReport {
         backup_file,
         keyring_written: opts.write_keyring,
         files_written,
+        vscdb_written,
+        storage_written,
+        app_storage_written,
+        baseline_captured,
         warnings,
     })
 }
@@ -134,7 +201,11 @@ mod tests {
             expires_at_ms: 1_900_000_000_123,
             id_token: None,
             client_kind: OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
             project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
             created_at: "2026-12-04T00:00:00Z".into(),
             last_used_at: None,
         };
@@ -162,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_dpapi_persistence_and_switch_js_oauth_extract() {
+    fn vault_dpapi_persistence_and_oauth_client_resolution() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths::from_root(tmp.path().join("data"));
         let mut store = AccountStore::default();
@@ -176,7 +247,11 @@ mod tests {
             expires_at_ms: 1_900_000_000_000,
             id_token: None,
             client_kind: OAuthClientKind::Gcp,
+            oauth_client_key: None,
+            is_gcp_tos: false,
             project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
             created_at: "2026-12-04T00:00:00Z".into(),
             last_used_at: None,
         });
@@ -185,42 +260,30 @@ mod tests {
         assert_eq!(loaded.accounts.len(), 1);
         assert_eq!(loaded.accounts[0].bound_exit_id.as_deref(), Some("exit-1"));
 
-        // Verify extracting OAuth client placeholders from synthetic switch.js
-        let fake_js = tmp.path().join("switch.js");
-        std::fs::write(
-            &fake_js,
-            "const OAUTH = { personal: { key: 'antigravity_personal', clientId: 'id-p', clientSecret: 'sec-p' }, gcp: { key: 'antigravity_gcp', clientId: 'id-g', clientSecret: 'sec-g' } };",
-        )
-        .unwrap();
+        // No hardcoded OAuth secrets in source: empty vault resolves only if optional compile-time
+        // AGDECK_BUILTIN_* env vars were supplied; custom DPAPI vault credentials always work.
         let mut secrets = SecretStore::default();
-        let n = import_oauth_clients_from_switch_js(&fake_js, &mut secrets).unwrap();
-        assert_eq!(n, 2);
-        let creds = resolve_oauth_client(OAuthClientKind::Personal, &secrets).unwrap();
-        assert_eq!(creds.client_id, "id-p");
-        assert_eq!(creds.client_secret, "sec-p");
-    }
-
-    #[test]
-    fn switch_js_extractor_is_utf8_safe_and_isolated_and_keyring_is_bounded() {
-        let tmp = TempDir::new().unwrap();
-        let js_path = tmp.path().join("switch_cjk.js");
-        // Heavy Chinese comments around objects + missing personal secret must NOT bleed from gcp!
-        let cjk_pad = "中文注释测试边界".repeat(40);
-        std::fs::write(
-            &js_path,
-            format!(
-                "// {cjk_pad}\nconst OAUTH_CLIENTS = {{\n  personal: {{ key: 'antigravity_personal', clientId: 'only-id' /* {cjk_pad} */ }},\n  gcp: {{ key: 'antigravity_gcp', clientId: 'gcp-id', clientSecret: 'gcp-sec' }}\n}};"
-            ),
-        )
-        .unwrap();
-        let mut secrets = SecretStore::default();
-        let n = import_oauth_clients_from_switch_js(&js_path, &mut secrets).unwrap();
-        assert_eq!(n, 1);
-        assert!(resolve_oauth_client(OAuthClientKind::Personal, &secrets).is_err());
+        assert!(resolve_custom_oauth_client(OAuthClientKind::Personal, &secrets).is_none());
+        if builtin_oauth_client(OAuthClientKind::Personal).is_some() {
+            assert!(
+                resolve_oauth_client(OAuthClientKind::Personal, &secrets)
+                    .unwrap()
+                    .is_builtin
+            );
+        } else {
+            assert!(resolve_oauth_client(OAuthClientKind::Personal, &secrets).is_err());
+        }
+        let (k_id, k_sec) = oauth::oauth_id_secret_keys(OAuthClientKind::Gcp);
+        secrets.set(k_id, "gcp-id");
+        secrets.set(k_sec, "gcp-sec");
         let gcp = resolve_oauth_client(OAuthClientKind::Gcp, &secrets).unwrap();
         assert_eq!(gcp.client_id, "gcp-id");
         assert_eq!(gcp.client_secret, "gcp-sec");
+        assert!(!gcp.is_builtin);
+    }
 
+    #[test]
+    fn keyring_payload_is_bounded_for_oversized_id_token() {
         // Oversized id_token is trimmed to stay <= 2560 bytes while preserving email & refresh_token.
         let huge_acc = AccountRecord {
             index: 1,
@@ -232,7 +295,11 @@ mod tests {
             expires_at_ms: 1_900_000_000_000,
             id_token: Some("x".repeat(2600)),
             client_kind: OAuthClientKind::Gcp,
+            oauth_client_key: None,
+            is_gcp_tos: false,
             project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
             created_at: "2026-12-04T00:00:00Z".into(),
             last_used_at: None,
         };
@@ -271,7 +338,11 @@ mod tests {
             expires_at_ms: 1_900_000_000_000,
             id_token: None,
             client_kind: OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
             project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
             created_at: "2026-12-04T00:00:00Z".into(),
             last_used_at: None,
         };
@@ -284,26 +355,13 @@ mod tests {
         let old = ga["old"].as_array().unwrap();
         assert!(old.iter().any(|v| v.as_str() == Some("first@example.com")));
 
-        // 3. switch.js extractor handles apostrophes in comments without corrupting quote scanning.
-        let js_path = tmp.path().join("switch_comments.js");
-        std::fs::write(
-            &js_path,
-            "// don't break string parsing!\nconst C = { personal: { clientId: `p-id`, clientSecret: \"p-sec\" } };",
-        )
-        .unwrap();
-        let mut secrets = SecretStore::default();
-        assert_eq!(
-            import_oauth_clients_from_switch_js(&js_path, &mut secrets).unwrap(),
-            1
-        );
-
-        // 4. open_browser_safe rejects non-HTTP(S) schemes before spawning any process.
+        // 3. open_browser_safe rejects non-HTTP(S) schemes before spawning any process.
         assert!(!oauth::open_browser_safe(
             "file:///C:/Windows/System32/calc.exe"
         ));
         assert!(!oauth::open_browser_safe("javascript:alert(1)"));
 
-        // 5. Loopback OAuth callback ignores stray favicon & wrong-state forged error, accepts valid state.
+        // 4. Loopback OAuth callback ignores stray favicon & wrong-state forged error, accepts valid state.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let client_thread = std::thread::spawn(move || {

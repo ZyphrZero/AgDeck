@@ -1,19 +1,42 @@
 use crate::error::{Result, RuntimeError};
 use crate::uac_bridge::quote_windows_arg;
 use app_core::AppPaths;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TRAY_WINDOW_CLASS: &str = "AgDeckTrayWindowClass";
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "AgDeckTray";
+/// 100-nanosecond ticks between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TrayInstanceRecord {
+    pid: u32,
+    exe_path: PathBuf,
+    created_ft: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayStartOutcome {
+    /// Started a fresh tray process because none was running.
+    Started,
+    /// Gracefully replaced an already-running tray whose binary path or build time was outdated.
+    ReplacedOutdated,
+    /// Existing tray process is already running from the current build.
+    AlreadyUpToDate,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TrayStatus {
     pub exe_path: Option<PathBuf>,
     pub running: bool,
+    pub running_exe_path: Option<PathBuf>,
+    pub running_outdated: bool,
     pub autostart_enabled: bool,
 }
 
@@ -41,19 +64,137 @@ pub fn tray_window_title(paths: &AppPaths) -> String {
     format!("AgDeck Tray [{:016x}]", tray_instance_hash(paths))
 }
 
-/// Locate the sibling `agdeck-tray.exe` next to the current binary (or in `PATH`).
-pub fn find_tray_exe() -> Option<PathBuf> {
-    #[cfg(windows)]
-    let exe_name = "agdeck-tray.exe";
-    #[cfg(not(windows))]
-    let exe_name = "agdeck-tray";
+fn tray_instance_record_path(paths: &AppPaths) -> PathBuf {
+    paths.root().join("tray-instance.json")
+}
 
-    if let Ok(cur) = std::env::current_exe() {
-        let sibling = cur.with_file_name(exe_name);
-        if sibling.is_file() {
-            return Some(sibling);
+/// Persist the current tray process identity so status/upgrade checks remain accurate even during
+/// early startup or across Windows desktops/UIPI boundaries.
+pub fn write_current_tray_instance_record(paths: &AppPaths) {
+    #[cfg(windows)]
+    {
+        let pid = std::process::id();
+        let Some((exe_str, created_ft)) = proxy_core::win_tcp::process_identity(pid) else {
+            return;
+        };
+        let rec = TrayInstanceRecord {
+            pid,
+            exe_path: PathBuf::from(exe_str),
+            created_ft,
+        };
+        let _ = std::fs::create_dir_all(paths.root());
+        if let Ok(json) = serde_json::to_vec(&rec) {
+            let _ = std::fs::write(tray_instance_record_path(paths), json);
         }
     }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+    }
+}
+
+/// Remove the persisted tray instance record if it still points to this process.
+pub fn clear_current_tray_instance_record(paths: &AppPaths) {
+    let path = tray_instance_record_path(paths);
+    let my_pid = std::process::id();
+    if let Ok(raw) = std::fs::read(&path)
+        && let Ok(rec) = serde_json::from_slice::<TrayInstanceRecord>(&raw)
+        && rec.pid != my_pid
+    {
+        return;
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn tray_exe_filename() -> &'static str {
+    #[cfg(windows)]
+    {
+        "agdeck-tray.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "agdeck-tray"
+    }
+}
+
+fn cli_exe_filename() -> &'static str {
+    #[cfg(windows)]
+    {
+        "agdeck.exe"
+    }
+    #[cfg(not(windows))]
+    {
+        "agdeck"
+    }
+}
+
+/// Locate `agdeck-tray.exe` relative to `current_exe`:
+/// 1. `<dir>\bin\agdeck-tray.exe` (single-entry distribution layout with hidden helper dir)
+/// 2. `<dir>\agdeck-tray.exe` (flat layout such as `target\release\` or when invoked from tray itself)
+pub fn find_tray_exe_near(current_exe: &Path) -> Option<PathBuf> {
+    let exe_name = tray_exe_filename();
+    let dir = current_exe.parent()?;
+    let hidden = dir.join("bin").join(exe_name);
+    if hidden.is_file() {
+        return Some(hidden);
+    }
+    let sibling = dir.join(exe_name);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    None
+}
+
+/// Locate `agdeck-tray.exe` in `bin\` next to the current binary, sibling to it, or in `PATH`.
+pub fn find_tray_exe() -> Option<PathBuf> {
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(found) = find_tray_exe_near(&cur)
+    {
+        return Some(found);
+    }
+    let exe_name = tray_exe_filename();
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let hidden = dir.join("bin").join(exe_name);
+            if hidden.is_file() {
+                return Some(hidden);
+            }
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Locate `agdeck.exe` relative to `current_exe`:
+/// 1. `<dir>\agdeck.exe` (same directory, e.g. `target\release\`)
+/// 2. `<dir>\..\agdeck.exe` (parent directory when running from `<root>\bin\agdeck-tray.exe`)
+pub fn find_cli_exe_near(current_exe: &Path) -> Option<PathBuf> {
+    let exe_name = cli_exe_filename();
+    let dir = current_exe.parent()?;
+    let sibling = dir.join(exe_name);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    if let Some(parent) = dir.parent() {
+        let up = parent.join(exe_name);
+        if up.is_file() {
+            return Some(up);
+        }
+    }
+    None
+}
+
+/// Locate `agdeck.exe` next to or above the current binary (for `bin\agdeck-tray.exe`), or in `PATH`.
+pub fn find_cli_exe() -> Option<PathBuf> {
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(found) = find_cli_exe_near(&cur)
+    {
+        return Some(found);
+    }
+    let exe_name = cli_exe_filename();
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join(exe_name);
@@ -65,6 +206,106 @@ pub fn find_tray_exe() -> Option<PathBuf> {
     None
 }
 
+fn normalize_exe_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(s) = raw.strip_prefix(r"\\?\") {
+        s.to_string()
+    } else {
+        raw.into_owned()
+    };
+    #[cfg(windows)]
+    {
+        stripped.replace('/', "\\").to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        stripped
+    }
+}
+
+pub fn is_same_exe_path(a: &Path, b: &Path) -> bool {
+    normalize_exe_path(a) == normalize_exe_path(b)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+fn system_time_to_filetime_100ns(st: SystemTime) -> Option<u64> {
+    let dur = st.duration_since(UNIX_EPOCH).ok()?;
+    let ticks_since_unix = dur
+        .as_secs()
+        .checked_mul(10_000_000)?
+        .checked_add(u64::from(dur.subsec_nanos() / 100))?;
+    WINDOWS_EPOCH_DIFF_100NS.checked_add(ticks_since_unix)
+}
+
+fn file_mtime_filetime_100ns(path: &Path) -> Option<u64> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(meta.last_write_time())
+    }
+    #[cfg(not(windows))]
+    {
+        system_time_to_filetime_100ns(meta.modified().ok()?)
+    }
+}
+
+/// Returns `true` when the running tray process is from a different executable path (for example
+/// `target\debug\` vs `dist\AgDeck\bin\`) or when the target binary on disk was rebuilt more
+/// recently than the running process's creation time.
+pub fn is_running_tray_stale(
+    running_path: &Path,
+    running_created_ft: u64,
+    target_path: &Path,
+    target_mtime_ft: Option<u64>,
+) -> bool {
+    if !is_same_exe_path(running_path, target_path) {
+        return true;
+    }
+    if let Some(mtime) = target_mtime_ft
+        && mtime > running_created_ft
+    {
+        return true;
+    }
+    false
+}
+
+/// Extract the leading executable token from a Windows `Run` command line (quoted or unquoted).
+fn leading_command_exe(cmd: &str) -> Option<&str> {
+    let trimmed = cmd.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        Some(&rest[..end])
+    } else {
+        Some(trimmed.split_whitespace().next().unwrap_or(trimmed))
+    }
+}
+
+/// Returns `true` when an existing HKCU `Run\AgDeckTray` entry belongs to the default data dir
+/// (no `--data-dir` override) but still points to an older/moved `agdeck-tray.exe` location.
+pub fn should_sync_autostart_command(
+    existing_cmd: &str,
+    target_exe: &Path,
+    custom_data_dir: Option<&Path>,
+) -> bool {
+    if custom_data_dir.is_some() {
+        return false;
+    }
+    if existing_cmd.contains("--data-dir") {
+        return false;
+    }
+    let Some(existing_exe) = leading_command_exe(existing_cmd) else {
+        return false;
+    };
+    !is_same_exe_path(Path::new(existing_exe), target_exe)
+}
+
 #[cfg(windows)]
 fn to_wide(s: &str) -> Vec<u16> {
     use std::ffi::OsStr;
@@ -73,6 +314,68 @@ fn to_wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+#[cfg(windows)]
+fn find_tray_window_hwnd(paths: &AppPaths) -> windows_sys::Win32::Foundation::HWND {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let class_w = to_wide(TRAY_WINDOW_CLASS);
+    let title_w = to_wide(&tray_window_title(paths));
+    let legacy_w = to_wide("AgDeck Tray");
+    unsafe {
+        let h = FindWindowW(class_w.as_ptr(), title_w.as_ptr());
+        if !h.is_null() {
+            h
+        } else {
+            FindWindowW(class_w.as_ptr(), legacy_w.as_ptr())
+        }
+    }
+}
+
+/// Query `(pid, exe_path, creation_filetime_100ns)` of the currently running tray instance for `paths`.
+#[cfg(windows)]
+fn inspect_running_tray_process(paths: &AppPaths) -> Option<(u32, PathBuf, u64)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    if !is_tray_running(paths) {
+        return None;
+    }
+    // 1. Preferred exact match via the per-data-dir tray message window on the active desktop.
+    let hwnd = find_tray_window_hwnd(paths);
+    if !hwnd.is_null() {
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid != 0
+            && let Some((exe_str, created_ft)) = proxy_core::win_tcp::process_identity(pid)
+        {
+            return Some((pid, PathBuf::from(exe_str), created_ft));
+        }
+    }
+    // 2. Cross-desktop / early-startup fallback via `run/tray-instance.json` verified against live PID.
+    if let Ok(raw) = std::fs::read(tray_instance_record_path(paths))
+        && let Ok(rec) = serde_json::from_slice::<TrayInstanceRecord>(&raw)
+        && let Some((exe_str, live_created_ft)) = proxy_core::win_tcp::process_identity(rec.pid)
+        && live_created_ft == rec.created_ft
+    {
+        return Some((rec.pid, PathBuf::from(exe_str), live_created_ft));
+    }
+    // 3. Final read-only fallback for legacy tray builds running on another desktop: only match
+    //    when exactly one `agdeck-tray.exe` process exists on the system.
+    let running_trays = proxy_core::win_tcp::find_running_processes(&["agdeck-tray.exe"]);
+    if running_trays.len() == 1 {
+        let (pid, _) = &running_trays[0];
+        if let Some((exe_str, created_ft)) = proxy_core::win_tcp::process_identity(*pid) {
+            return Some((*pid, PathBuf::from(exe_str), created_ft));
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn inspect_running_tray_process(_paths: &AppPaths) -> Option<(u32, PathBuf, u64)> {
+    None
 }
 
 pub fn is_tray_running(paths: &AppPaths) -> bool {
@@ -99,23 +402,44 @@ pub fn is_tray_running(paths: &AppPaths) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn read_tray_autostart_command() -> Option<String> {
+    use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let key = hkcu.open_subkey(RUN_KEY_PATH).ok()?;
+    let val = key.get_value::<String, _>(RUN_VALUE_NAME).ok()?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 pub fn is_tray_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
-        use winreg::RegKey;
-        use winreg::enums::HKEY_CURRENT_USER;
-        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-        let Ok(key) = hkcu.open_subkey(RUN_KEY_PATH) else {
-            return false;
-        };
-        let Ok(val) = key.get_value::<String, _>(RUN_VALUE_NAME) else {
-            return false;
-        };
-        !val.trim().is_empty()
+        read_tray_autostart_command().is_some()
     }
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+fn sync_autostart_if_needed(target_exe: &Path, custom_data_dir: Option<&Path>) {
+    #[cfg(windows)]
+    {
+        if let Some(existing) = read_tray_autostart_command()
+            && should_sync_autostart_command(&existing, target_exe, custom_data_dir)
+        {
+            let _ = set_tray_autostart(None, true);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (target_exe, custom_data_dir);
     }
 }
 
@@ -139,7 +463,7 @@ pub fn set_tray_autostart(custom_data_dir: Option<&Path>, enable: bool) -> Resul
         if enable {
             let exe = find_tray_exe().ok_or_else(|| {
                 RuntimeError::Tray(
-                    "agdeck-tray.exe not found next to agdeck.exe; build or place both executables together".into(),
+                    "agdeck-tray.exe not found in bin\\ or next to agdeck.exe; keep bin\\agdeck-tray.exe with agdeck.exe".into(),
                 )
             })?;
             let cmd = format_tray_autostart_command(&exe, custom_data_dir);
@@ -163,48 +487,112 @@ pub fn set_tray_autostart(custom_data_dir: Option<&Path>, enable: bool) -> Resul
 }
 
 pub fn inspect_tray_status(paths: &AppPaths) -> TrayStatus {
+    let exe_path = find_tray_exe();
+    let running = is_tray_running(paths);
+    let (running_exe_path, running_outdated) = if running {
+        if let Some((_, run_path, created_ft)) = inspect_running_tray_process(paths) {
+            let outdated = exe_path.as_ref().is_some_and(|target| {
+                is_running_tray_stale(
+                    &run_path,
+                    created_ft,
+                    target,
+                    file_mtime_filetime_100ns(target),
+                )
+            });
+            (Some(run_path), outdated)
+        } else {
+            (None, false)
+        }
+    } else {
+        (None, false)
+    };
     TrayStatus {
-        exe_path: find_tray_exe(),
-        running: is_tray_running(paths),
+        exe_path,
+        running,
+        running_exe_path,
+        running_outdated,
         autostart_enabled: is_tray_autostart_enabled(),
     }
 }
 
-/// Ensure the resident system tray icon (`agdeck-tray.exe`) is running for this `paths` root.
-/// Returns `Ok(true)` if newly started, `Ok(false)` if it was already running.
+#[cfg(windows)]
+fn spawn_tray_process(
+    exe: &Path,
+    custom_data_dir: Option<&Path>,
+    quiet_if_running: bool,
+) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(dir) = custom_data_dir {
+        cmd.arg("--data-dir").arg(dir);
+    }
+    cmd.arg("tray");
+    if quiet_if_running {
+        cmd.arg("--quiet-if-running");
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP);
+    cmd.spawn()
+        .map_err(|e| RuntimeError::Tray(format!("Failed to start {}: {e}", exe.display())))?;
+    Ok(())
+}
+
+/// Ensure the resident system tray icon (`agdeck-tray.exe`) is running and matches the current
+/// build/location for this `paths` root. If an older or mismatched tray process is already
+/// running, gracefully stops it via `WM_CLOSE` and launches the current helper automatically.
 pub fn ensure_tray_started(
     paths: &AppPaths,
     custom_data_dir: Option<&Path>,
     quiet_if_running: bool,
-) -> Result<bool> {
+) -> Result<TrayStartOutcome> {
     if is_tray_running(paths) {
-        return Ok(false);
+        let Some(target_exe) = find_tray_exe() else {
+            return Ok(TrayStartOutcome::AlreadyUpToDate);
+        };
+        if let Some((_, run_path, created_ft)) = inspect_running_tray_process(paths)
+            && is_running_tray_stale(
+                &run_path,
+                created_ft,
+                &target_exe,
+                file_mtime_filetime_100ns(&target_exe),
+            )
+        {
+            #[cfg(windows)]
+            {
+                let _ = stop_tray_helper(paths)?;
+                if is_tray_running(paths) {
+                    return Err(RuntimeError::Tray(
+                        "Outdated tray instance did not exit in time (it may be busy or showing a dialog); close it and retry".into(),
+                    ));
+                }
+                spawn_tray_process(&target_exe, custom_data_dir, quiet_if_running)?;
+                sync_autostart_if_needed(&target_exe, custom_data_dir);
+                return Ok(TrayStartOutcome::ReplacedOutdated);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (custom_data_dir, quiet_if_running);
+                return Ok(TrayStartOutcome::AlreadyUpToDate);
+            }
+        }
+        sync_autostart_if_needed(&target_exe, custom_data_dir);
+        return Ok(TrayStartOutcome::AlreadyUpToDate);
     }
+
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-
         let exe = find_tray_exe().ok_or_else(|| {
             RuntimeError::Tray(
-                "agdeck-tray.exe not found next to agdeck.exe; place both binaries in the same directory".into(),
+                "agdeck-tray.exe not found in bin\\ or next to agdeck.exe; keep bin\\agdeck-tray.exe with agdeck.exe".into(),
             )
         })?;
-        let mut cmd = std::process::Command::new(&exe);
-        if let Some(dir) = custom_data_dir {
-            cmd.arg("--data-dir").arg(dir);
-        }
-        cmd.arg("tray");
-        if quiet_if_running {
-            cmd.arg("--quiet-if-running");
-        }
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .creation_flags(CREATE_NEW_PROCESS_GROUP);
-        cmd.spawn()
-            .map_err(|e| RuntimeError::Tray(format!("Failed to start {}: {e}", exe.display())))?;
-        Ok(true)
+        spawn_tray_process(&exe, custom_data_dir, quiet_if_running)?;
+        sync_autostart_if_needed(&exe, custom_data_dir);
+        Ok(TrayStartOutcome::Started)
     }
     #[cfg(not(windows))]
     {
@@ -222,22 +610,22 @@ pub fn stop_tray_helper(paths: &AppPaths) -> Result<bool> {
     #[cfg(windows)]
     {
         use std::time::Duration;
-        use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
         if !is_tray_running(paths) {
             return Ok(false);
         }
-        let class_w = to_wide(TRAY_WINDOW_CLASS);
-        let title_w = to_wide(&tray_window_title(paths));
-        let legacy_w = to_wide("AgDeck Tray");
-        let hwnd = unsafe {
-            let h = FindWindowW(class_w.as_ptr(), title_w.as_ptr());
-            if !h.is_null() {
-                h
-            } else {
-                FindWindowW(class_w.as_ptr(), legacy_w.as_ptr())
+        let mut hwnd = find_tray_window_hwnd(paths);
+        for _ in 0..4 {
+            if !hwnd.is_null() {
+                break;
             }
-        };
+            std::thread::sleep(Duration::from_millis(50));
+            if !is_tray_running(paths) {
+                return Ok(true);
+            }
+            hwnd = find_tray_window_hwnd(paths);
+        }
         if hwnd.is_null() {
             return Err(RuntimeError::Tray(
                 "Tray mutex is active, but tray window handle was not found".into(),
@@ -246,11 +634,12 @@ pub fn stop_tray_helper(paths: &AppPaths) -> Result<bool> {
         unsafe {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
-        for _ in 0..20 {
+        // Wait up to 5.5s to allow the tray's 5s in-flight worker drain & mutex cleanup to finish.
+        for _ in 0..55 {
             if !is_tray_running(paths) {
                 return Ok(true);
             }
-            std::thread::sleep(Duration::from_millis(75));
+            std::thread::sleep(Duration::from_millis(100));
         }
         Ok(!is_tray_running(paths))
     }

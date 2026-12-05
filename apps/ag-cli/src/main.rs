@@ -5,24 +5,27 @@ mod tui;
 use anyhow::{Context, Result, bail};
 use app_core::crypto::exit_socks_pass_key;
 use app_core::{
-    AccountPublicView, AccountStorePublicView, AppConfig, AppPaths, ClientType, ExitMode,
-    ExitProfile, I18n, OAuthClientKind, SecretStore, append_runtime_log, bundle, migrate,
+    AccountPublicView, AccountQuotaSnapshot, AccountSortMode, AppConfig, AppPaths, ClientType,
+    ExitMode, ExitProfile, I18n, OAuthClientKind, QuotaAccountStatus, QuotaCacheFile, SecretStore,
+    append_runtime_log, bundle, format_relative_age,
 };
 use clap::Parser;
 use cli::{
-    AccountCmd, Cli, Commands, ConfigCmd, ExitCmd, PatchCmd, ShortcutCmd, TrayCmd, VaultCmd,
+    AccountCmd, Cli, Commands, ConfigCmd, DeviceCmd, ExitCmd, PatchCmd, ShortcutCmd, TrayCmd,
+    VaultCmd,
 };
 use patcher_core::{PatchCache, TargetKind};
 use runtime_core::{
     LaunchOptions, LaunchTarget, PatchOp, SwitchOptions, UacWorkerEnvelope,
-    create_desktop_shortcut_at, execute_patch_op_direct, format_shell_proxy_env_strict,
-    inspect_shortcut, launch_gui_target, remove_desktop_shortcut, resolve_desktop_dir,
-    restore_keyring_backup_safe, run_agy_with_proxy, run_patch_with_ondemand_uac,
-    switch_account_fail_closed, sync_powertools_proxy, verify_fail_closed_gate,
+    create_desktop_shortcut_at, execute_patch_op_direct, find_antigravity_app_exe,
+    find_antigravity_ide_exe, format_shell_proxy_env_strict, inspect_shortcut, launch_gui_target,
+    probe_single_account_ban, refresh_all_accounts_quota, refresh_single_account_quota,
+    remove_desktop_shortcut, restore_keyring_backup_safe, run_agy_with_proxy,
+    run_patch_with_ondemand_uac, switch_account_fail_closed, sync_powertools_proxy,
+    verify_fail_closed_gate,
 };
 use serde::Serialize;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
 
 #[derive(Serialize)]
 struct UnifiedStatus {
@@ -417,6 +420,7 @@ fn main() -> Result<()> {
                 let st = runtime_core::inspect_tray_status(&paths);
                 emit(&st, cli.json, |s| {
                     println!("running           = {}", s.running);
+                    println!("running_outdated  = {}", s.running_outdated);
                     println!("autostart_enabled = {}", s.autostart_enabled);
                     println!("auto_start_tray   = {}", config.ui.auto_start_tray);
                     println!(
@@ -426,17 +430,26 @@ fn main() -> Result<()> {
                             .map(|p| p.display().to_string())
                             .unwrap_or_else(|| "(not found)".into())
                     );
+                    if let Some(ref running_exe) = s.running_exe_path {
+                        println!("running_tray_exe  = {}", running_exe.display());
+                    }
                 })?;
             }
             TrayCmd::Start => {
-                let started =
+                let outcome =
                     runtime_core::ensure_tray_started(&paths, cli.data_dir.as_deref(), true)?;
                 let st = runtime_core::inspect_tray_status(&paths);
-                emit(&st, cli.json, |_| {
-                    if started {
+                emit(&st, cli.json, |_| match outcome {
+                    runtime_core::TrayStartOutcome::Started => {
                         println!("[OK] Started AgDeck system tray icon.");
-                    } else {
-                        println!("[OK] AgDeck system tray icon is already running.");
+                    }
+                    runtime_core::TrayStartOutcome::ReplacedOutdated => {
+                        println!(
+                            "[OK] Replaced outdated AgDeck system tray icon with current build."
+                        );
+                    }
+                    runtime_core::TrayStartOutcome::AlreadyUpToDate => {
+                        println!("[OK] AgDeck system tray icon is already running (up to date).");
                     }
                 })?;
             }
@@ -479,6 +492,15 @@ fn main() -> Result<()> {
                         "hot_switch_kill_ls   = {}",
                         c.targets.hot_switch_kill_ls_only
                     );
+                    println!(
+                        "quota_refresh_mins   = {}",
+                        c.quota.auto_refresh_interval_mins
+                    );
+                    println!("account_sort         = {}", c.quota.account_sort.as_str());
+                    println!(
+                        "hub_user_agent       = {:?}",
+                        c.quota.hub_user_agent_override
+                    );
                     println!("flclash_exe          = {:?}", c.proxy.flclash_exe);
                     println!("clash_verge_exe      = {:?}", c.proxy.clash_verge_exe);
                     println!("clash_verge_home     = {:?}", c.proxy.clash_verge_home);
@@ -488,21 +510,28 @@ fn main() -> Result<()> {
                     println!("vscode_extension_js  = {:?}", c.targets.vscode_extension_js);
                 })?;
             }
-            ConfigCmd::Set {
-                client_type,
-                mixed_port,
-                force_http1,
-                hot_switch,
-                flclash_exe,
-                clash_verge_exe,
-                clash_verge_home,
-                app_exe,
-                ide_exe,
-                agy_exe,
-                vscode_js,
-            } => {
+            ConfigCmd::Set(args) => {
+                let cli::ConfigSetArgs {
+                    client_type,
+                    mixed_port,
+                    force_http1,
+                    hot_switch,
+                    quota_refresh_mins,
+                    account_sort,
+                    flclash_exe,
+                    clash_verge_exe,
+                    clash_verge_home,
+                    app_exe,
+                    ide_exe,
+                    agy_exe,
+                    vscode_js,
+                } = *args;
                 let parsed_ct = match client_type {
                     Some(ct) => Some(ClientType::parse_strict(&ct)?),
+                    None => None,
+                };
+                let parsed_sort = match account_sort {
+                    Some(s) => Some(AccountSortMode::parse_strict(&s)?),
                     None => None,
                 };
                 let _lock = app_core::acquire_process_lock(&paths)?;
@@ -518,6 +547,12 @@ fn main() -> Result<()> {
                 }
                 if let Some(v) = hot_switch {
                     config.targets.hot_switch_kill_ls_only = v;
+                }
+                if let Some(mins) = quota_refresh_mins {
+                    config.quota.auto_refresh_interval_mins = mins;
+                }
+                if let Some(sort) = parsed_sort {
+                    config.quota.account_sort = sort;
                 }
                 if let Some(v) = flclash_exe {
                     config.proxy.flclash_exe = v;
@@ -906,11 +941,36 @@ fn main() -> Result<()> {
         },
         Commands::Account { action } => match action {
             AccountCmd::List => {
+                #[derive(Serialize)]
+                struct AccountListEntryJson {
+                    #[serde(flatten)]
+                    account: AccountPublicView,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    quota: Option<AccountQuotaSnapshot>,
+                }
+                #[derive(Serialize)]
+                struct AccountListJson {
+                    version: u32,
+                    accounts: Vec<AccountListEntryJson>,
+                }
                 let store = account_core::load_vault(&paths)?;
+                let cache = QuotaCacheFile::load_or_default(&paths);
                 let active = account_core::read_active_email();
-                let public_view = AccountStorePublicView::from_store(&store);
-                emit(&public_view, cli.json, |s| {
-                    for a in &s.accounts {
+                let now_ts = chrono::Utc::now().timestamp();
+                let payload = AccountListJson {
+                    version: store.version,
+                    accounts: store
+                        .accounts
+                        .iter()
+                        .map(|a| AccountListEntryJson {
+                            quota: cache.get(&a.email).cloned(),
+                            account: AccountPublicView::from_record(a),
+                        })
+                        .collect(),
+                };
+                emit(&payload, cli.json, |s| {
+                    for entry in &s.accounts {
+                        let a = &entry.account;
                         let mark = if active
                             .as_deref()
                             .is_some_and(|e| e.eq_ignore_ascii_case(&a.email))
@@ -919,14 +979,20 @@ fn main() -> Result<()> {
                         } else {
                             " "
                         };
+                        let q_str = entry
+                            .quota
+                            .as_ref()
+                            .map(|q| q.dual_window_summary(false, now_ts))
+                            .unwrap_or_else(|| "--".into());
                         println!(
-                            "{mark} #{:<2} {:<32} alias={:<10} exit={:<12} [{}] ({})",
+                            "{mark} #{:<2} {:<30} alias={:<10} exit={:<12} [{}] ({})  {}",
                             a.index,
                             a.email,
                             a.alias.as_deref().unwrap_or("-"),
                             a.bound_exit_id.as_deref().unwrap_or("global"),
                             a.client_kind.as_str(),
-                            a.token_status
+                            a.token_status,
+                            q_str
                         );
                     }
                 })?;
@@ -952,15 +1018,20 @@ fn main() -> Result<()> {
                 })?;
             }
             AccountCmd::Capture { alias } => {
-                let _lock = app_core::acquire_process_lock(&paths)?;
-                let mut rec = account_core::capture_active_account()?;
-                if let Some(a) = alias.filter(|s| !s.trim().is_empty()) {
-                    rec.alias = Some(a.trim().to_string());
-                }
-                let mut store = account_core::load_vault(&paths)?;
-                let saved = store.upsert_and_get(rec).clone();
+                let saved = {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let mut rec = account_core::capture_active_account()?;
+                    if let Some(a) = alias.filter(|s| !s.trim().is_empty()) {
+                        rec.alias = Some(a.trim().to_string());
+                    }
+                    let mut store = account_core::load_vault(&paths)?;
+                    let saved = store.upsert_and_get(rec).clone();
+                    account_core::save_vault(&paths, &store)?;
+                    saved
+                };
                 let missing_refresh = saved.refresh_token.is_none();
-                account_core::save_vault(&paths, &store)?;
+                let quota_snap =
+                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email).ok();
                 append_runtime_log(
                     &paths,
                     &format!("account capture -> #{} {}", saved.index, saved.email),
@@ -971,6 +1042,10 @@ fn main() -> Result<()> {
                         "[OK] Captured active account #{} {} into DPAPI vault",
                         v.index, v.email
                     );
+                    if let Some(q) = &quota_snap {
+                        let now_ts = chrono::Utc::now().timestamp();
+                        println!("     Quota: {}", q.dual_window_summary(false, now_ts));
+                    }
                     if missing_refresh {
                         eprintln!(
                             "[WARN] Captured entry has no refresh_token; offline switching requires OAuth re-login."
@@ -982,6 +1057,9 @@ fn main() -> Result<()> {
                 query,
                 no_keyring,
                 no_files,
+                no_vscdb,
+                no_device,
+                offline,
                 kill,
                 no_launch,
                 monitor,
@@ -995,6 +1073,9 @@ fn main() -> Result<()> {
                 let opts = SwitchOptions {
                     write_keyring: !no_keyring,
                     write_files: !no_files,
+                    write_vscdb: !no_vscdb,
+                    write_device: !no_device,
+                    offline,
                     hot_kill_ls_only: kill || config.targets.hot_switch_kill_ls_only,
                     no_launch,
                     monitor_window: monitor,
@@ -1009,30 +1090,72 @@ fn main() -> Result<()> {
                     for l in &r.logs {
                         println!("  {l}");
                     }
-                    println!("[OK] Switched to #{} {}", r.account_index, r.email);
+                    if let Some(q) = &r.quota_summary {
+                        println!("[OK] Switched to #{} {}  ({q})", r.account_index, r.email);
+                    } else {
+                        println!("[OK] Switched to #{} {}", r.account_index, r.email);
+                    }
                 })?;
             }
-            AccountCmd::Login { client, timeout } => {
+            AccountCmd::Login {
+                client,
+                timeout,
+                manual,
+            } => {
                 let mixed_port = verify_fail_closed_gate(&paths, &config)?;
                 let kind =
                     OAuthClientKind::parse_strict(&client).map_err(|e| anyhow::anyhow!(e))?;
                 let creds = account_core::resolve_oauth_client(kind, &secrets)?;
-                let rec = account_core::run_oauth_login_via_proxy(
-                    kind,
-                    &creds,
-                    mixed_port,
-                    timeout,
-                    |url, redir| {
-                        if !cli.json {
-                            println!("Open browser to authorize (callback {redir}):\n  {url}\n");
+                let rec = if manual {
+                    let session = account_core::PreparedOAuthSession::start(kind, creds)?;
+                    if !cli.json {
+                        println!(
+                            "Open this URL in any browser (local callback {} is also listening):\n  {}\n",
+                            session.redirect_uri, session.auth_url
+                        );
+                        eprint!(
+                            "Or paste the redirected callback URL / authorization code here and press Enter: "
+                        );
+                        let _ = std::io::stderr().flush();
+                    }
+                    let (tx, rx) = std::sync::mpsc::channel::<String>();
+                    std::thread::spawn(move || {
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).is_ok() {
+                            let trimmed = line.trim().to_string();
+                            if !trimmed.is_empty() {
+                                let _ = tx.send(trimmed);
+                            }
                         }
-                    },
-                )?;
-                let _lock = app_core::acquire_process_lock(&paths)?;
-                let mut store = account_core::load_vault(&paths)?;
-                let saved = store.upsert_and_get(rec).clone();
+                    });
+                    let code = session.wait_for_code(timeout, Some(&rx), None)?;
+                    let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+                    session.exchange_code(&code, &proxy_url)?
+                } else {
+                    account_core::run_oauth_login_via_proxy(
+                        kind,
+                        &creds,
+                        mixed_port,
+                        timeout,
+                        |url, redir| {
+                            if !cli.json {
+                                println!(
+                                    "Open browser to authorize (callback {redir}):\n  {url}\n"
+                                );
+                            }
+                        },
+                    )?
+                };
+                let saved = {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let mut store = account_core::load_vault(&paths)?;
+                    let saved = store.upsert_and_get(rec).clone();
+                    account_core::save_vault(&paths, &store)?;
+                    saved
+                };
                 let missing_refresh = saved.refresh_token.is_none();
-                account_core::save_vault(&paths, &store)?;
+                let quota_snap =
+                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email).ok();
                 append_runtime_log(
                     &paths,
                     &format!("account login -> #{} {}", saved.index, saved.email),
@@ -1043,12 +1166,289 @@ fn main() -> Result<()> {
                         "[OK] Saved account #{} {} into DPAPI vault",
                         r.index, r.email
                     );
+                    if let Some(q) = &quota_snap {
+                        let now_ts = chrono::Utc::now().timestamp();
+                        println!("     Quota: {}", q.dual_window_summary(false, now_ts));
+                    }
                     if missing_refresh {
                         eprintln!(
                             "[WARN] Account still has no refresh_token; re-authorize with consent if offline switching is needed."
                         );
                     }
                 })?;
+            }
+            AccountCmd::ImportToken {
+                client,
+                alias,
+                stdin,
+            } => {
+                let mixed_port = verify_fail_closed_gate(&paths, &config)?;
+                let kind =
+                    OAuthClientKind::parse_strict(&client).map_err(|e| anyhow::anyhow!(e))?;
+                let raw_rt = if stdin {
+                    let mut buf = String::new();
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+                    let trimmed = buf.trim().to_string();
+                    if trimmed.is_empty() {
+                        bail!("No refresh_token received from stdin");
+                    }
+                    trimmed
+                } else {
+                    resolve_secret_input(
+                        None,
+                        "AGDECK_REFRESH_TOKEN",
+                        "Google OAuth refresh_token",
+                        false,
+                    )?
+                };
+                let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+                let mut rec = account_core::import_account_from_refresh_token(
+                    &raw_rt, kind, &secrets, &proxy_url,
+                )?;
+                if let Some(a) = alias.filter(|s| !s.trim().is_empty()) {
+                    rec.alias = Some(a.trim().to_string());
+                }
+                let saved = {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let mut store = account_core::load_vault(&paths)?;
+                    let saved = store.upsert_and_get(rec).clone();
+                    account_core::save_vault(&paths, &store)?;
+                    saved
+                };
+                let quota_snap =
+                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email).ok();
+                append_runtime_log(
+                    &paths,
+                    &format!("account import-token -> #{} {}", saved.index, saved.email),
+                );
+                let view = AccountPublicView::from_record(&saved);
+                emit(&view, cli.json, |r| {
+                    println!(
+                        "[OK] Imported account #{} {} ({}) into DPAPI vault",
+                        r.index,
+                        r.email,
+                        r.client_kind.as_str()
+                    );
+                    if let Some(q) = &quota_snap {
+                        let now_ts = chrono::Utc::now().timestamp();
+                        println!("     Quota: {}", q.dual_window_summary(false, now_ts));
+                    }
+                })?;
+            }
+            AccountCmd::Quota {
+                query,
+                all,
+                refresh,
+            } => {
+                if !all && let Some(q) = query {
+                    let snap = if refresh {
+                        refresh_single_account_quota(&paths, &config, &secrets, &q)?
+                    } else {
+                        let store = account_core::load_vault(&paths)?;
+                        let acc = store
+                            .find(&q)
+                            .map_err(|e| anyhow::anyhow!(e))?
+                            .with_context(|| format!("Account not found: {q}"))?;
+                        let cache = QuotaCacheFile::load_or_default(&paths);
+                        cache.get(&acc.email).cloned().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "No cached quota for {}; pass --refresh to fetch live via proxy",
+                                acc.email
+                            )
+                        })?
+                    };
+                    emit(&snap, cli.json, |s| {
+                        print_quota_snapshot_detail(s);
+                    })?;
+                } else if refresh {
+                    let rep = refresh_all_accounts_quota(&paths, &config, &secrets, true)?;
+                    let store = account_core::load_vault(&paths)?;
+                    emit(&rep, cli.json, |r| {
+                        for l in &r.logs {
+                            println!("  {l}");
+                        }
+                        println!(
+                            "[OK] Quota refresh finished: refreshed={} skipped_inactive_exit={} failed={}",
+                            r.refreshed, r.skipped_inactive_exit, r.failed
+                        );
+                        print_quota_cache_table(&store, &r.cache);
+                    })?;
+                } else {
+                    let store = account_core::load_vault(&paths)?;
+                    let cache = QuotaCacheFile::load_or_default(&paths);
+                    emit(&cache, cli.json, |c| {
+                        print_quota_cache_table(&store, c);
+                    })?;
+                }
+            }
+            AccountCmd::ProbeBan { query } => {
+                let rep = probe_single_account_ban(&paths, &config, &secrets, &query)?;
+                append_runtime_log(
+                    &paths,
+                    &format!("account probe-ban -> {} ({})", rep.email, rep.outcome),
+                );
+                emit(&rep, cli.json, |r| {
+                    println!(
+                        "[{}] {} -> {}",
+                        r.outcome.to_ascii_uppercase(),
+                        r.email,
+                        r.detail
+                    );
+                    if let Some(url) = &r.appeal_url {
+                        println!("  Action URL: {url}");
+                    }
+                })?;
+            }
+            AccountCmd::Device { action } => {
+                let app_exe = find_antigravity_app_exe(&config.targets.antigravity_app_exe);
+                let ide_exe = find_antigravity_ide_exe(&config.targets.antigravity_ide_exe);
+                match action {
+                    DeviceCmd::Show { account } => {
+                        let baseline = account_core::load_device_baseline(&paths);
+                        let store = account_core::load_vault(&paths)?;
+                        let accounts: Vec<_> = if let Some(q) = account {
+                            let hit = store
+                                .find(&q)
+                                .map_err(|e| anyhow::anyhow!(e))?
+                                .with_context(|| format!("Account not found: {q}"))?
+                                .clone();
+                            vec![hit]
+                        } else {
+                            store.accounts.clone()
+                        };
+                        let payload = serde_json::json!({
+                            "baseline": baseline,
+                            "accounts": accounts.iter().map(|a| serde_json::json!({
+                                "index": a.index,
+                                "email": a.email,
+                                "device_profile": a.device_profile,
+                                "history_count": a.device_history.len(),
+                            })).collect::<Vec<_>>(),
+                        });
+                        emit(&payload, cli.json, |_| {
+                            match &baseline {
+                                Some(b) => println!(
+                                    "Baseline (device_original.json): dev={} machine={} sqm={}",
+                                    b.dev_device_id, b.machine_id, b.sqm_id
+                                ),
+                                None => {
+                                    println!("Baseline (device_original.json): not captured yet")
+                                }
+                            }
+                            for a in &accounts {
+                                match &a.device_profile {
+                                    Some(p) => println!(
+                                        "  #{:<2} {:<30} dev={} (history={})",
+                                        a.index,
+                                        a.email,
+                                        p.dev_device_id,
+                                        a.device_history.len()
+                                    ),
+                                    None => println!(
+                                        "  #{:<2} {:<30} (unbound; auto-generated on next switch)",
+                                        a.index, a.email
+                                    ),
+                                }
+                            }
+                        })?;
+                    }
+                    DeviceCmd::Generate { account } => {
+                        let _lock = app_core::acquire_process_lock(&paths)?;
+                        let mut store = account_core::load_vault(&paths)?;
+                        let target_idx = store
+                            .find(&account)
+                            .map_err(|e| anyhow::anyhow!(e))?
+                            .context("Account not found")?
+                            .index;
+                        let baseline_captured = account_core::ensure_machine_baseline_captured(
+                            &paths,
+                            app_exe.as_deref(),
+                            ide_exe.as_deref(),
+                        );
+                        let profile = account_core::generate_device_profile();
+                        let mut email = String::new();
+                        if let Some(rec) = store.accounts.iter_mut().find(|a| a.index == target_idx)
+                        {
+                            email = rec.email.clone();
+                            account_core::bind_profile_to_account(
+                                rec,
+                                profile.clone(),
+                                "manual_generate",
+                            );
+                        }
+                        account_core::save_vault(&paths, &store)?;
+                        let payload = serde_json::json!({
+                            "account_index": target_idx,
+                            "email": email,
+                            "baseline_captured": baseline_captured,
+                            "device_profile": profile,
+                        });
+                        emit(&payload, cli.json, |_| {
+                            println!(
+                                "[OK] Generated isolated device profile for #{target_idx} {email}: dev={}",
+                                profile.dev_device_id
+                            );
+                        })?;
+                    }
+                    DeviceCmd::Capture { account } => {
+                        let _lock = app_core::acquire_process_lock(&paths)?;
+                        let profile = account_core::capture_current_machine_profile(
+                            app_exe.as_deref(),
+                            ide_exe.as_deref(),
+                        )?;
+                        let _ = account_core::save_device_baseline_once(&paths, &profile);
+                        let mut store = account_core::load_vault(&paths)?;
+                        let target_idx = store
+                            .find(&account)
+                            .map_err(|e| anyhow::anyhow!(e))?
+                            .context("Account not found")?
+                            .index;
+                        let mut email = String::new();
+                        if let Some(rec) = store.accounts.iter_mut().find(|a| a.index == target_idx)
+                        {
+                            email = rec.email.clone();
+                            account_core::bind_profile_to_account(
+                                rec,
+                                profile.clone(),
+                                "captured_current",
+                            );
+                        }
+                        account_core::save_vault(&paths, &store)?;
+                        let payload = serde_json::json!({
+                            "account_index": target_idx,
+                            "email": email,
+                            "device_profile": profile,
+                        });
+                        emit(&payload, cli.json, |_| {
+                            println!(
+                                "[OK] Captured current machine device profile into #{target_idx} {email}: dev={}",
+                                profile.dev_device_id
+                            );
+                        })?;
+                    }
+                    DeviceCmd::RestoreBaseline => {
+                        let _lock = app_core::acquire_process_lock(&paths)?;
+                        let (baseline, restored) = account_core::restore_machine_baseline_to_disk(
+                            &paths,
+                            app_exe.as_deref(),
+                            ide_exe.as_deref(),
+                        )?;
+                        let payload = serde_json::json!({
+                            "baseline": baseline,
+                            "restored_paths": restored,
+                        });
+                        emit(&payload, cli.json, |_| {
+                            println!(
+                                "[OK] Restored original device baseline (dev={}) to {} file(s)",
+                                baseline.dev_device_id,
+                                restored.len()
+                            );
+                            for p in &restored {
+                                println!("  - {}", p.display());
+                            }
+                        })?;
+                    }
+                }
             }
             AccountCmd::BindExit {
                 account,
@@ -1102,16 +1502,23 @@ fn main() -> Result<()> {
             AccountCmd::Delete { account } => {
                 let _lock = app_core::acquire_process_lock(&paths)?;
                 let mut store = account_core::load_vault(&paths)?;
-                let target_idx = store
+                let hit = store
                     .find(&account)
                     .map_err(|e| anyhow::anyhow!(e))?
                     .context("Account not found")?
-                    .index;
-                store.accounts.retain(|a| a.index != target_idx);
+                    .clone();
+                store.accounts.retain(|a| a.index != hit.index);
                 account_core::save_vault(&paths, &store)?;
-                let payload = serde_json::json!({ "account_index": target_idx, "deleted": true });
+                let mut cache = QuotaCacheFile::load_or_default(&paths);
+                if cache.remove(&hit.email) {
+                    let _ = cache.save(&paths);
+                }
+                let payload = serde_json::json!({ "account_index": hit.index, "deleted": true });
                 emit(&payload, cli.json, |_| {
-                    println!("[OK] Removed account #{target_idx} from vault");
+                    println!(
+                        "[OK] Removed account #{} ({}) from vault",
+                        hit.index, hit.email
+                    );
                 })?;
             }
             AccountCmd::Backups => {
@@ -1434,118 +1841,6 @@ fn main() -> Result<()> {
                 })?;
             }
         },
-        Commands::Migrate {
-            mut settings_ini,
-            mut accounts_json,
-            mut switch_js,
-        } => {
-            // Auto-detect portable local legacy paths when invoked without explicit flags.
-            if settings_ini.is_none() && accounts_json.is_none() && switch_js.is_none() {
-                if let Ok(desktop) = resolve_desktop_dir() {
-                    let sjs = desktop.join("switch.js");
-                    if sjs.is_file() {
-                        switch_js = Some(sjs);
-                    }
-                    let acc = desktop.join("data").join("accounts.json");
-                    if acc.is_file() {
-                        accounts_json = Some(acc);
-                    }
-                }
-                let mut ini_candidates = vec![PathBuf::from("settings.ini")];
-                for var in ["OneDrive", "OneDriveConsumer", "OneDriveCommercial"] {
-                    if let Ok(od) = std::env::var(var)
-                        && !od.trim().is_empty()
-                    {
-                        ini_candidates.push(
-                            PathBuf::from(od)
-                                .join("FlClash-VPS-Switch")
-                                .join("settings.ini"),
-                        );
-                    }
-                }
-                if let Ok(home) = app_core::paths::user_home_dir() {
-                    ini_candidates.push(home.join("FlClash-VPS-Switch").join("settings.ini"));
-                }
-                for cand in ini_candidates {
-                    if cand.is_file() {
-                        settings_ini = Some(cand);
-                        break;
-                    }
-                }
-                if settings_ini.is_none() && accounts_json.is_none() && switch_js.is_none() {
-                    bail!(
-                        "No legacy files detected automatically. Specify --settings-ini, --accounts-json, and/or --switch-js."
-                    );
-                }
-            }
-
-            let _lock = app_core::acquire_process_lock(&paths)?;
-            config = AppConfig::load_or_default(&paths)?;
-            secrets = SecretStore::load_or_default(&paths)?;
-
-            let mut exits_imported = 0usize;
-            let mut accounts_imported = 0usize;
-            let mut accounts_updated = 0usize;
-            let mut oauth_clients_imported = 0usize;
-            let mut warnings: Vec<String> = Vec::new();
-
-            if let Some(ini) = settings_ini {
-                let r = migrate::import_legacy_settings_ini(&ini, &mut config, &mut secrets)?;
-                config.save(&paths)?;
-                secrets.save(&paths)?;
-                exits_imported += r.exits_imported;
-                warnings.extend(r.warnings);
-                if !cli.json {
-                    println!(
-                        "[OK] Imported {} exit profile(s) from {}",
-                        r.exits_imported,
-                        ini.display()
-                    );
-                }
-            }
-            if let Some(acc) = accounts_json {
-                let mut store = account_core::load_vault(&paths)?;
-                let r = migrate::import_legacy_switch_accounts(&acc, &mut store)?;
-                account_core::save_vault(&paths, &store)?;
-                accounts_imported += r.accounts_imported;
-                accounts_updated += r.accounts_updated;
-                warnings.extend(r.warnings);
-                if !cli.json {
-                    println!(
-                        "[OK] Imported {} account(s) (updated {}) from {} into DPAPI vault",
-                        r.accounts_imported,
-                        r.accounts_updated,
-                        acc.display()
-                    );
-                }
-            }
-            if let Some(sjs) = switch_js {
-                let n = account_core::import_oauth_clients_from_switch_js(&sjs, &mut secrets)?;
-                secrets.save(&paths)?;
-                oauth_clients_imported += n;
-                if !cli.json {
-                    println!(
-                        "[OK] Imported {n} OAuth client configuration(s) from {} into DPAPI vault",
-                        sjs.display()
-                    );
-                }
-            }
-
-            let payload = serde_json::json!({
-                "exits_imported": exits_imported,
-                "accounts_imported": accounts_imported,
-                "accounts_updated": accounts_updated,
-                "oauth_clients_imported": oauth_clients_imported,
-                "warnings": warnings,
-            });
-            if cli.json {
-                println!("{}", serde_json::to_string_pretty(&payload)?);
-            } else {
-                for w in &warnings {
-                    eprintln!("[WARN] {w}");
-                }
-            }
-        }
         Commands::UacWorker { .. } | Commands::MonitorExec { .. } => unreachable!(),
     }
 
@@ -1559,4 +1854,143 @@ fn emit<T: Serialize>(value: &T, json: bool, text_fn: impl FnOnce(&T)) -> Result
         text_fn(value);
     }
     Ok(())
+}
+
+fn format_ascii_bar(pct: i32, width: usize) -> String {
+    let clamped = pct.clamp(0, 100) as usize;
+    let filled = (clamped * width + 50) / 100;
+    let empty = width.saturating_sub(filled);
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(empty))
+}
+
+fn print_quota_snapshot_detail(snap: &AccountQuotaSnapshot) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ts = now_ms / 1000;
+    let tier = snap.tier_badge().unwrap_or("-");
+    println!(
+        "Account: {}  [{}]  (updated: {})",
+        snap.email,
+        tier,
+        snap.last_success_ms
+            .map(|ms| format_relative_age(ms, now_ms, false))
+            .unwrap_or_else(|| "never".into())
+    );
+    if let Some(pid) = &snap.project_id {
+        println!("Project: {pid}");
+    }
+    match &snap.status {
+        QuotaAccountStatus::Healthy => {}
+        QuotaAccountStatus::Banned {
+            code,
+            message,
+            appeal_url,
+        } => {
+            println!("Status : [BANNED] {code} — {message}");
+            if let Some(u) = appeal_url {
+                println!("Appeal : {u}");
+            }
+        }
+        QuotaAccountStatus::ValidationBlocked { reason, url, .. } => {
+            println!("Status : [VERIFY REQUIRED] {reason}");
+            if let Some(u) = url {
+                println!("Verify : {u}");
+            }
+        }
+        QuotaAccountStatus::Forbidden { reason } => {
+            println!("Status : [FORBIDDEN 403] {reason}");
+        }
+        QuotaAccountStatus::TokenInvalid { reason } => {
+            println!("Status : [TOKEN INVALID] {reason}");
+        }
+        QuotaAccountStatus::SkippedInactiveExit { exit_name, .. } => {
+            println!(
+                "Status : [SKIPPED] Bound SSH exit '{exit_name}' is not active (showing cached quota)"
+            );
+        }
+        QuotaAccountStatus::TransientError { message } => {
+            println!("Status : [WARN] Last refresh failed: {message}");
+        }
+    }
+
+    let pools = snap.pool_window_summaries(now_ts, false);
+    if pools.is_empty() {
+        println!("Pools  : (no dual-window buckets reported)");
+    } else {
+        for pool in &pools {
+            println!("Pool   : {}", pool.pool_name);
+            if let Some(p) = pool.pct_5h {
+                let rst = pool.reset_5h.as_deref().unwrap_or("-");
+                println!(
+                    "  5-Hour Remaining {} {:>3}%   reset {}",
+                    format_ascii_bar(p, 12),
+                    p,
+                    rst
+                );
+            }
+            if let Some(p) = pool.pct_weekly {
+                let rst = pool.reset_weekly.as_deref().unwrap_or("-");
+                let cap = if pool.weekly_tripped {
+                    " [WEEKLY CAP]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  Weekly Remaining {} {:>3}%   reset {}{cap}",
+                    format_ascii_bar(p, 12),
+                    p,
+                    rst
+                );
+            }
+        }
+    }
+
+    let km = &snap.key_models;
+    let mut kparts = Vec::new();
+    if let Some(v) = km.gemini_pro {
+        kparts.push(format!("Gemini Pro {v}%"));
+    }
+    if let Some(v) = km.gemini_flash {
+        kparts.push(format!("Gemini Flash {v}%"));
+    }
+    if let Some(v) = km.gemini_image {
+        kparts.push(format!("Gemini Image {v}%"));
+    }
+    if let Some(v) = km.claude {
+        kparts.push(format!("Claude {v}%"));
+    }
+    if !kparts.is_empty() {
+        println!("Models : {}", kparts.join("  "));
+    }
+}
+
+fn print_quota_cache_table(store: &app_core::AccountStore, cache: &QuotaCacheFile) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let now_ts = now_ms / 1000;
+    if store.accounts.is_empty() {
+        println!("No accounts stored in vault.");
+        return;
+    }
+    for acc in &store.accounts {
+        match cache.get(&acc.email) {
+            Some(snap) => {
+                let age = snap
+                    .last_success_ms
+                    .map(|ms| format_relative_age(ms, now_ms, false))
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "  #{:<2} {:<30} {:<24} (updated {})",
+                    acc.index,
+                    acc.email,
+                    snap.dual_window_summary(false, now_ts),
+                    age
+                );
+            }
+            None => {
+                println!(
+                    "  #{:<2} {:<30} {:<24}",
+                    acc.index, acc.email, "-- (not fetched)"
+                );
+            }
+        }
+    }
 }

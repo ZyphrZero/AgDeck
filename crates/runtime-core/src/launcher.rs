@@ -132,13 +132,26 @@ pub fn verify_fail_closed_gate(paths: &AppPaths, config: &AppConfig) -> Result<u
             )));
         }
         let exit_state = proxy_core::quick_exit_state(paths, active_exit);
-        if !matches!(
-            exit_state,
-            ExitLinkState::Listening | ExitLinkState::Connected
-        ) {
-            return Err(RuntimeError::FailClosedBlocked(
-                "Exclusive exit channel is disconnected; enable exit first.".into(),
-            ));
+        match exit_state {
+            ExitLinkState::Listening | ExitLinkState::Connected => {}
+            ExitLinkState::PortOccupied => {
+                return Err(RuntimeError::FailClosedBlocked(format!(
+                    "Local SSH port {} for '{}' is occupied by an unmanaged external process (e.g. external ssh.exe); click 'Take Over SSH' in Exits [1] or run `agdeck exit enable --takeover-ssh`.",
+                    active_exit.local_port, active_exit.name
+                )));
+            }
+            ExitLinkState::Unconfigured => {
+                return Err(RuntimeError::FailClosedBlocked(format!(
+                    "Active exit '{}' is not configured; edit it in Exits [1] first.",
+                    active_exit.name
+                )));
+            }
+            ExitLinkState::Disconnected | ExitLinkState::ProbeFailed => {
+                return Err(RuntimeError::FailClosedBlocked(format!(
+                    "Exclusive exit '{}' is disconnected; enable exit first.",
+                    active_exit.name
+                )));
+            }
         }
     }
     Ok(ctx.mixed_port)
@@ -450,20 +463,10 @@ pub fn launch_gui_target(
     })
 }
 
-#[cfg(windows)]
-fn resolve_sibling_exe(name: &str) -> Option<PathBuf> {
-    let cur = std::env::current_exe().ok()?;
-    let sib = cur.with_file_name(name);
-    if sib.is_file() {
-        return Some(sib);
-    }
-    None
-}
-
 /// Spawn Antigravity APP/IDE directly via `CreateProcessW` argv (ZERO `cmd.exe` shell interpolation,
 /// immune to `%VAR%` injection and trailing-backslash quoting bugs):
 /// - `monitor_window = true`: spawns `agdeck.exe _monitor-exec` in a fresh `CREATE_NEW_CONSOLE` window.
-/// - `monitor_window = false`: spawns via sibling windowless `agdeck-tray.exe _spawn-detached` (so
+/// - `monitor_window = false`: spawns via windowless `agdeck-tray.exe _spawn-detached` (`bin\` or sibling, so
 ///   Electron's `AttachConsole(ATTACH_PARENT_PROCESS)` cannot attach to AgDeck's TUI console), or
 ///   falls back directly to `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`.
 fn spawn_gui_process(
@@ -480,7 +483,7 @@ fn spawn_gui_process(
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
         if monitor_window {
-            let cli_exe = resolve_sibling_exe("agdeck.exe")
+            let cli_exe = crate::tray::find_cli_exe()
                 .or_else(|| std::env::current_exe().ok())
                 .ok_or_else(|| RuntimeError::NotFound("agdeck.exe monitor helper".into()))?;
             let mut cmd = Command::new(cli_exe);
@@ -499,11 +502,10 @@ fn spawn_gui_process(
                 .envs(clean_env)
                 .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
             cmd.spawn()?;
-        } else if let Some(tray_exe) = resolve_sibling_exe("agdeck-tray.exe")
-            && !std::env::current_exe().ok().is_some_and(|cur| {
-                cur.to_string_lossy()
-                    .eq_ignore_ascii_case(&tray_exe.to_string_lossy())
-            })
+        } else if let Some(tray_exe) = crate::tray::find_tray_exe()
+            && !std::env::current_exe()
+                .ok()
+                .is_some_and(|cur| crate::tray::is_same_exe_path(&cur, &tray_exe))
         {
             let mut cmd = Command::new(tray_exe);
             cmd.arg("_spawn-detached")

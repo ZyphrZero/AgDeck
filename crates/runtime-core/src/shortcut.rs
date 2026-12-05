@@ -79,13 +79,13 @@ pub fn shortcut_path(target: LaunchTarget) -> Result<PathBuf> {
     Ok(resolve_desktop_dir()?.join(name))
 }
 
-/// Locate the sibling windowless `agdeck-tray.exe` binary. Returns `(path, is_tray_helper)`.
+/// Locate the windowless `agdeck-tray.exe` binary (`bin\agdeck-tray.exe` or sibling).
+/// Returns `(path, is_tray_helper)`.
 pub fn resolve_tray_helper_exe() -> (PathBuf, bool) {
+    if let Some(tray) = crate::tray::find_tray_exe() {
+        return (tray, true);
+    }
     if let Ok(cur) = std::env::current_exe() {
-        let sib = cur.with_file_name("agdeck-tray.exe");
-        if sib.is_file() {
-            return (sib, true);
-        }
         return (cur, false);
     }
     (PathBuf::from("agdeck-tray.exe"), false)
@@ -162,10 +162,20 @@ pub fn create_desktop_shortcut_at(
         LaunchTarget::Cli => None,
     };
     let (helper, is_tray) = resolve_tray_helper_exe();
-    let work_dir = helper
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let work_dir = {
+        let parent = helper.parent();
+        let root_from_bin = parent.and_then(|p| {
+            let is_bin = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+            if is_bin { p.parent() } else { None }
+        });
+        root_from_bin
+            .or(parent)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    };
 
     let mut arg_parts = Vec::new();
     if let Some(dir) = custom_data_dir {

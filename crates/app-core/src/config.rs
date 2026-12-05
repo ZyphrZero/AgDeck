@@ -263,6 +263,70 @@ pub struct TargetsConfig {
     pub hot_switch_kill_ls_only: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccountSortMode {
+    #[default]
+    Index,
+    Quota,
+    Tier,
+}
+
+impl AccountSortMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Index => "index",
+            Self::Quota => "quota",
+            Self::Tier => "tier",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "index" | "id" | "default" => Ok(Self::Index),
+            "quota" | "quota-desc" | "remaining" => Ok(Self::Quota),
+            "tier" | "subscription" => Ok(Self::Tier),
+            other => Err(AppError::Validation(format!(
+                "Invalid account_sort '{other}' (expected index | quota | tier)"
+            ))),
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Index => Self::Quota,
+            Self::Quota => Self::Tier,
+            Self::Tier => Self::Index,
+        }
+    }
+}
+
+fn default_quota_refresh_mins() -> u32 {
+    10
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuotaConfig {
+    /// Background auto-refresh interval in minutes (0 disables periodic refresh).
+    #[serde(default = "default_quota_refresh_mins")]
+    pub auto_refresh_interval_mins: u32,
+    #[serde(default)]
+    pub account_sort: AccountSortMode,
+    /// Optional custom Antigravity Hub egress User-Agent override.
+    #[serde(default)]
+    pub hub_user_agent_override: String,
+}
+
+impl Default for QuotaConfig {
+    fn default() -> Self {
+        Self {
+            auto_refresh_interval_mins: default_quota_refresh_mins(),
+            account_sort: AccountSortMode::Index,
+            hub_user_agent_override: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_config_version")]
@@ -273,6 +337,8 @@ pub struct AppConfig {
     pub proxy: ProxyConfig,
     #[serde(default)]
     pub targets: TargetsConfig,
+    #[serde(default)]
+    pub quota: QuotaConfig,
     #[serde(default)]
     pub exits: Vec<ExitProfile>,
 }
@@ -288,6 +354,7 @@ impl Default for AppConfig {
             ui: UiConfig::default(),
             proxy: ProxyConfig::default(),
             targets: TargetsConfig::default(),
+            quota: QuotaConfig::default(),
             exits: Vec::new(),
         }
     }

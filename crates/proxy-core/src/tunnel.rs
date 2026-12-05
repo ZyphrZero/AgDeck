@@ -683,6 +683,50 @@ pub fn start_and_verify_exit(
     }
 }
 
+/// Build the SSH argument list for a managed dynamic SOCKS5 tunnel.
+///
+/// NOTE: Never pass `-o ClearAllForwardings=yes` here — in OpenSSH, `ClearAllForwardings` clears
+/// BOTH config-file AND command-line `-D` forwardings, silently preventing `127.0.0.1:<local_port>`
+/// from ever listening!
+pub(crate) fn build_ssh_tunnel_args(
+    ssh_log: &Path,
+    key_path: &Path,
+    exit: &ExitProfile,
+    host: &str,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "-NT".into(),
+        "-E".into(),
+        ssh_log.as_os_str().to_os_string(),
+        "-o".into(),
+        "IdentitiesOnly=yes".into(),
+        "-o".into(),
+        "ControlMaster=no".into(),
+        "-o".into(),
+        "ControlPath=none".into(),
+        "-D".into(),
+        format!("127.0.0.1:{}", exit.local_port).into(),
+        "-i".into(),
+        key_path.as_os_str().to_os_string(),
+        "-p".into(),
+        exit.port.to_string().into(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ExitOnForwardFailure=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+        "-o".into(),
+        "ServerAliveInterval=20".into(),
+        "-o".into(),
+        "ServerAliveCountMax=3".into(),
+        "-o".into(),
+        "StrictHostKeyChecking=accept-new".into(),
+        "--".into(),
+        format!("{}@{}", exit.user, host).into(),
+    ]
+}
+
 fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<String> {
     let host = exit.normalized_host();
     validate_ssh_user(&exit.user)?;
@@ -731,36 +775,7 @@ fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<S
     let _ = fs::remove_file(&ssh_log);
 
     let mut cmd = Command::new(&ssh_exe);
-    cmd.args(["-NT", "-E"])
-        .arg(&ssh_log)
-        .args([
-            "-o",
-            "ClearAllForwardings=yes",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-D",
-            &format!("127.0.0.1:{}", exit.local_port),
-            "-i",
-        ])
-        .arg(&key_path)
-        .args([
-            "-p",
-            &exit.port.to_string(),
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=20",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "--",
-            &format!("{}@{}", exit.user, host),
-        ])
+    cmd.args(build_ssh_tunnel_args(&ssh_log, &key_path, exit, &host))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -776,7 +791,9 @@ fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<S
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
 
-    for _ in 0..25 {
+    // Wait up to ~15.2s (> ConnectTimeout=10s) so slow handshakes complete and real connect failures
+    // finish writing diagnostic errors to `ssh-<port>.log` before we time out.
+    for _ in 0..38 {
         if let Ok(Some(status)) = child.try_wait() {
             let tail = read_log_tail(&ssh_log);
             return Err(ProxyError::Tunnel(format!(

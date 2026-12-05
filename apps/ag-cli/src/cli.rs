@@ -103,15 +103,6 @@ pub enum Commands {
         #[command(subcommand)]
         action: VaultCmd,
     },
-    /// One-time local migration from legacy FlClash-VPS-Switch settings.ini and switch.js
-    Migrate {
-        #[arg(long)]
-        settings_ini: Option<PathBuf>,
-        #[arg(long)]
-        accounts_json: Option<PathBuf>,
-        #[arg(long)]
-        switch_js: Option<PathBuf>,
-    },
     /// Internal elevated worker invoked via ShellExecuteExW("runas")
     #[command(name = "_uac-worker", hide = true)]
     UacWorker {
@@ -147,41 +138,50 @@ pub enum ConfigCmd {
     /// Print current non-secret configuration
     Show,
     /// Update proxy client, port, target paths, or launch behavior
-    Set {
-        /// Proxy client selection: auto | flclash | clash-verge
-        #[arg(long)]
-        client_type: Option<String>,
-        /// Override local proxy mixed port (pass 0 to restore auto-detection)
-        #[arg(long)]
-        mixed_port: Option<u16>,
-        /// Force HTTP/1.1 (GODEBUG=http2client=0) on launch
-        #[arg(long)]
-        force_http1: Option<bool>,
-        /// Hot-switch mode: kill language_server.exe only when exit is unchanged
-        #[arg(long)]
-        hot_switch: Option<bool>,
-        /// Custom FlClash.exe path (empty string clears override)
-        #[arg(long)]
-        flclash_exe: Option<String>,
-        /// Custom clash-verge.exe path (empty string clears override)
-        #[arg(long)]
-        clash_verge_exe: Option<String>,
-        /// Custom Clash Verge Rev data directory (empty string clears override)
-        #[arg(long)]
-        clash_verge_home: Option<String>,
-        /// Custom Antigravity.exe path (empty string clears override)
-        #[arg(long)]
-        app_exe: Option<String>,
-        /// Custom Antigravity IDE executable/dir path (empty string clears override)
-        #[arg(long)]
-        ide_exe: Option<String>,
-        /// Custom agy CLI executable path (empty string clears override)
-        #[arg(long)]
-        agy_exe: Option<String>,
-        /// Custom VS Code Antigravity extension.js path (empty string clears override)
-        #[arg(long)]
-        vscode_js: Option<String>,
-    },
+    Set(Box<ConfigSetArgs>),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ConfigSetArgs {
+    /// Proxy client selection: auto | flclash | clash-verge
+    #[arg(long)]
+    pub client_type: Option<String>,
+    /// Override local proxy mixed port (pass 0 to restore auto-detection)
+    #[arg(long)]
+    pub mixed_port: Option<u16>,
+    /// Force HTTP/1.1 (GODEBUG=http2client=0) on launch
+    #[arg(long)]
+    pub force_http1: Option<bool>,
+    /// Hot-switch mode: kill language_server.exe only when exit is unchanged
+    #[arg(long)]
+    pub hot_switch: Option<bool>,
+    /// Periodic quota auto-refresh interval in minutes (0 disables background refresh)
+    #[arg(long)]
+    pub quota_refresh_mins: Option<u32>,
+    /// Account list sort order: index | quota | tier
+    #[arg(long)]
+    pub account_sort: Option<String>,
+    /// Custom FlClash.exe path (empty string clears override)
+    #[arg(long)]
+    pub flclash_exe: Option<String>,
+    /// Custom clash-verge.exe path (empty string clears override)
+    #[arg(long)]
+    pub clash_verge_exe: Option<String>,
+    /// Custom Clash Verge Rev data directory (empty string clears override)
+    #[arg(long)]
+    pub clash_verge_home: Option<String>,
+    /// Custom Antigravity.exe path (empty string clears override)
+    #[arg(long)]
+    pub app_exe: Option<String>,
+    /// Custom Antigravity IDE executable/dir path (empty string clears override)
+    #[arg(long)]
+    pub ide_exe: Option<String>,
+    /// Custom agy CLI executable path (empty string clears override)
+    #[arg(long)]
+    pub agy_exe: Option<String>,
+    /// Custom VS Code Antigravity extension.js path (empty string clears override)
+    #[arg(long)]
+    pub vscode_js: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -277,13 +277,22 @@ pub enum AccountCmd {
         #[arg(long)]
         alias: Option<String>,
     },
-    /// Offline Fail-Closed account switch (auto-switches bound exit if configured)
+    /// Fail-Closed account switch (auto-switches bound exit, refreshes token & syncs Keyring/files/state.vscdb/device profile)
     Switch {
         query: String,
         #[arg(long)]
         no_keyring: bool,
         #[arg(long)]
         no_files: bool,
+        /// Skip synchronizing APP & IDE state.vscdb databases
+        #[arg(long)]
+        no_vscdb: bool,
+        /// Skip synchronizing per-account isolated device fingerprint (storage.json / app_storage.json)
+        #[arg(long)]
+        no_device: bool,
+        /// Offline fallback: skip pre-switch online token refresh and project resolution
+        #[arg(long)]
+        offline: bool,
         #[arg(long)]
         kill: bool,
         #[arg(long)]
@@ -299,6 +308,40 @@ pub enum AccountCmd {
         client: String,
         #[arg(long, default_value_t = 300)]
         timeout: u64,
+        /// Manual mode: print authorization URL without auto-opening browser and accept pasted callback URL or code on stdin
+        #[arg(long)]
+        manual: bool,
+    },
+    /// Import an account directly from a Google OAuth refresh_token (read via stdin, AGDECK_REFRESH_TOKEN, or masked prompt; strictly routed via proxy)
+    ImportToken {
+        #[arg(long, default_value = "personal")]
+        client: String,
+        #[arg(long)]
+        alias: Option<String>,
+        /// Read raw refresh_token from standard input (pipe-friendly)
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// View or refresh dual-window (5h + 7d) account quotas via strict per-account exit isolation
+    Quota {
+        /// Account index, email, or alias (omit or pass --all for all accounts)
+        query: Option<String>,
+        /// Show or refresh all accounts in the vault
+        #[arg(long)]
+        all: bool,
+        /// Force live quota refresh via proxy instead of reading local cache
+        #[arg(long)]
+        refresh: bool,
+    },
+    /// Manually run a single data-plane generateContent probe to detect TOS ban / appeal URL
+    ProbeBan {
+        /// Account index, email, or alias
+        query: String,
+    },
+    /// Inspect, generate, capture, or restore per-account isolated device fingerprints
+    Device {
+        #[command(subcommand)]
+        action: DeviceCmd,
     },
     /// Bind or unbind an account to a dedicated exit profile
     BindExit {
@@ -339,6 +382,21 @@ pub enum AccountCmd {
         #[arg(long)]
         client_secret: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DeviceCmd {
+    /// Show saved original machine baseline and bound device fingerprint(s)
+    Show {
+        /// Optional account index, email, or alias (omit to list all accounts)
+        account: Option<String>,
+    },
+    /// Generate and bind a new isolated device fingerprint for an account
+    Generate { account: String },
+    /// Capture current local storage.json device fingerprint and bind it to an account
+    Capture { account: String },
+    /// Restore the original machine baseline (device_original.json) to all local storage.json files
+    RestoreBaseline,
 }
 
 #[derive(Subcommand, Debug)]

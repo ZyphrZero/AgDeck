@@ -4,6 +4,7 @@ pub mod launcher;
 pub mod orchestrator;
 pub mod powertools;
 pub mod process;
+pub mod quota_service;
 pub mod shortcut;
 pub mod tray;
 pub mod uac_bridge;
@@ -24,16 +25,24 @@ pub use powertools::{
 };
 pub use process::{
     force_kill_image, is_antigravity_app_running, is_antigravity_ide_running,
-    stop_antigravity_graceful,
+    stop_antigravity_graceful, wait_for_language_server_respawn_excluding,
+};
+pub use quota_service::{
+    AccountProxyRoute, BanProbeReport, BatchQuotaRefreshReport, build_socks5_proxy_url,
+    probe_single_account_ban, refresh_all_accounts_quota, refresh_single_account_quota,
+    resolve_account_proxy_route,
 };
 pub use shortcut::{
     ShortcutStatus, create_desktop_shortcut, create_desktop_shortcut_at, inspect_shortcut,
     remove_desktop_shortcut, resolve_desktop_dir,
 };
 pub use tray::{
-    TRAY_WINDOW_CLASS, TrayStatus, ensure_tray_started, find_tray_exe,
-    format_tray_autostart_command, inspect_tray_status, is_tray_autostart_enabled, is_tray_running,
-    set_tray_autostart, stop_tray_helper, tray_instance_hash, tray_mutex_name, tray_window_title,
+    TRAY_WINDOW_CLASS, TrayStartOutcome, TrayStatus, clear_current_tray_instance_record,
+    ensure_tray_started, find_cli_exe, find_cli_exe_near, find_tray_exe, find_tray_exe_near,
+    format_tray_autostart_command, inspect_tray_status, is_running_tray_stale, is_same_exe_path,
+    is_tray_autostart_enabled, is_tray_running, set_tray_autostart, should_sync_autostart_command,
+    stop_tray_helper, tray_instance_hash, tray_mutex_name, tray_window_title,
+    write_current_tray_instance_record,
 };
 pub use uac_bridge::{
     PatchOp, UacWorkerEnvelope, execute_patch_op_direct, is_elevated, quote_windows_arg,
@@ -139,5 +148,102 @@ mod tests {
             cmd,
             r#""C:\Program Files\AgDeck\agdeck-tray.exe" --data-dir "C:\My Data\AgDeck" tray --quiet-if-running"#
         );
+    }
+
+    #[test]
+    fn tray_and_cli_exe_resolution_supports_hidden_bin_and_flat_layouts() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        #[cfg(windows)]
+        let (cli_name, tray_name) = ("agdeck.exe", "agdeck-tray.exe");
+        #[cfg(not(windows))]
+        let (cli_name, tray_name) = ("agdeck", "agdeck-tray");
+
+        // Layout 1: single-entry package with hidden bin\ subfolder (preferred over sibling)
+        let pkg = tmp.path().join("pkg");
+        let pkg_bin = pkg.join("bin");
+        std::fs::create_dir_all(&pkg_bin).unwrap();
+        let pkg_cli = pkg.join(cli_name);
+        let pkg_hidden_tray = pkg_bin.join(tray_name);
+        let pkg_sibling_tray = pkg.join(tray_name);
+        std::fs::write(&pkg_cli, b"cli").unwrap();
+        std::fs::write(&pkg_hidden_tray, b"tray-bin").unwrap();
+        std::fs::write(&pkg_sibling_tray, b"tray-sib").unwrap();
+
+        assert_eq!(find_tray_exe_near(&pkg_cli), Some(pkg_hidden_tray.clone()));
+        assert_eq!(find_cli_exe_near(&pkg_hidden_tray), Some(pkg_cli.clone()));
+
+        // Layout 2: flat cargo target\release layout
+        let flat = tmp.path().join("flat");
+        std::fs::create_dir_all(&flat).unwrap();
+        let flat_cli = flat.join(cli_name);
+        let flat_tray = flat.join(tray_name);
+        std::fs::write(&flat_cli, b"cli").unwrap();
+        std::fs::write(&flat_tray, b"tray").unwrap();
+
+        assert_eq!(find_tray_exe_near(&flat_cli), Some(flat_tray.clone()));
+        assert_eq!(find_cli_exe_near(&flat_tray), Some(flat_cli));
+    }
+
+    #[test]
+    fn stale_tray_detection_and_autostart_sync_work_accurately() {
+        use std::path::Path;
+
+        let old_debug = Path::new(r"E:\GitHub\AgDeck\target\debug\agdeck-tray.exe");
+        let new_dist = Path::new(r"E:\GitHub\AgDeck\dist\AgDeck\bin\agdeck-tray.exe");
+        // Different binary paths are always stale even when creation time is newer than mtime.
+        assert!(is_running_tray_stale(
+            old_debug,
+            2_000,
+            new_dist,
+            Some(1_000)
+        ));
+
+        // Same path with older/equal disk mtime is up to date (including \\?\ extended prefix & casing on Windows).
+        #[cfg(windows)]
+        let extended_same = Path::new(r"\\?\e:\github\agdeck\dist\agdeck\bin\AGDECK-TRAY.EXE");
+        #[cfg(not(windows))]
+        let extended_same = new_dist;
+        assert!(!is_running_tray_stale(
+            extended_same,
+            2_000,
+            new_dist,
+            Some(2_000)
+        ));
+        assert!(!is_running_tray_stale(
+            extended_same,
+            2_000,
+            new_dist,
+            Some(1_500)
+        ));
+
+        // Same path rebuilt on disk AFTER the tray process started -> stale.
+        assert!(is_running_tray_stale(
+            extended_same,
+            2_000,
+            new_dist,
+            Some(2_001)
+        ));
+
+        // Autostart sync updates moved default entry, skips identical path and --data-dir overrides.
+        assert!(should_sync_autostart_command(
+            r#""E:\GitHub\AgDeck\target\release\agdeck-tray.exe" tray --quiet-if-running"#,
+            new_dist,
+            None
+        ));
+        assert!(!should_sync_autostart_command(
+            r#""E:\GitHub\AgDeck\dist\AgDeck\bin\agdeck-tray.exe" tray --quiet-if-running"#,
+            new_dist,
+            None
+        ));
+        assert!(!should_sync_autostart_command(
+            r#""E:\GitHub\AgDeck\target\release\agdeck-tray.exe" tray --quiet-if-running"#,
+            new_dist,
+            Some(Path::new(r"C:\Temp\Isolated"))
+        ));
+        assert!(!should_sync_autostart_command(
+            r#""E:\GitHub\AgDeck\target\release\agdeck-tray.exe" --data-dir "C:\Custom" tray --quiet-if-running"#,
+            new_dist,
+            None
+        ));
     }
 }

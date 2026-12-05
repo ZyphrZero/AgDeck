@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 use url::Url;
 use zeroize::Zeroizing;
@@ -21,21 +22,65 @@ const CALLBACK_PORT: u16 = 53187;
 const CALLBACK_PATH: &str = "/oauth-callback";
 const MAX_OAUTH_TIMEOUT_SECS: u64 = 3600;
 const MAX_HTTP_REQ_BYTES: u64 = 16 * 1024;
+const TOKEN_REFRESH_SKEW_MS: i64 = 15 * 60 * 1000;
+const OAUTH_USER_AGENT: &str = "vscode/1.X.X (Antigravity/4.3.0)";
+
+// OAuth Installed-App client keys. No OAuth secrets are hardcoded in source.
+// Precedence: runtime env vars (`AGDECK_OAUTH_*`) > DPAPI `secrets.dpapi` (`agdeck account oauth-set`)
+// > optional compile-time `option_env!` (`AGDECK_BUILTIN_*`).
+pub const BUILTIN_PERSONAL_CLIENT_KEY: &str = "antigravity_personal";
+pub const BUILTIN_GCP_CLIENT_KEY: &str = "antigravity_gcp";
 
 #[derive(Clone)]
 pub struct OAuthClientCreds {
+    pub key: String,
+    pub kind: OAuthClientKind,
     pub client_id: String,
     pub client_secret: String,
+    pub is_builtin: bool,
 }
 
 impl std::fmt::Debug for OAuthClientCreds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OAuthClientCreds")
+            .field("key", &self.key)
+            .field("kind", &self.kind)
             .field("client_id", &self.client_id)
             .field("client_secret", &"<redacted>")
+            .field("is_builtin", &self.is_builtin)
             .finish()
     }
 }
+
+#[derive(Debug, Clone)]
+pub struct RefreshedToken {
+    pub access_token: String,
+    pub expires_in: i64,
+    pub id_token: Option<String>,
+    pub oauth_client_key: String,
+    pub client_kind: OAuthClientKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshTokenError {
+    InvalidGrant(String),
+    ValidationBlocked(String),
+    Network(String),
+    Other(String),
+}
+
+impl std::fmt::Display for RefreshTokenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidGrant(s) => write!(f, "Token revoked / invalid_grant: {s}"),
+            Self::ValidationBlocked(s) => write!(f, "Account validation required: {s}"),
+            Self::Network(s) => write!(f, "Network/proxy error: {s}"),
+            Self::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::error::Error for RefreshTokenError {}
 
 pub fn oauth_id_secret_keys(kind: OAuthClientKind) -> (&'static str, &'static str) {
     match kind {
@@ -44,14 +89,33 @@ pub fn oauth_id_secret_keys(kind: OAuthClientKind) -> (&'static str, &'static st
     }
 }
 
-/// Resolve OAuth client credentials from environment variables or local DPAPI `secrets.dpapi`
-/// (populated via `agdeck migrate --switch-js <path>` or `agdeck account oauth-set`), keeping
-/// client secrets completely out of source code and Git history.
-pub fn resolve_oauth_client(
-    kind: OAuthClientKind,
-    secrets: &SecretStore,
-) -> Result<OAuthClientCreds> {
-    let (env_id, env_sec) = match kind {
+/// Optional compile-time OAuth credentials injected via `AGDECK_BUILTIN_*` env vars at build time.
+pub fn builtin_oauth_client(kind: OAuthClientKind) -> Option<OAuthClientCreds> {
+    let (key, raw_id, raw_secret) = match kind {
+        OAuthClientKind::Personal => (
+            BUILTIN_PERSONAL_CLIENT_KEY,
+            option_env!("AGDECK_BUILTIN_PERSONAL_CLIENT_ID"),
+            option_env!("AGDECK_BUILTIN_PERSONAL_CLIENT_SECRET"),
+        ),
+        OAuthClientKind::Gcp => (
+            BUILTIN_GCP_CLIENT_KEY,
+            option_env!("AGDECK_BUILTIN_GCP_CLIENT_ID"),
+            option_env!("AGDECK_BUILTIN_GCP_CLIENT_SECRET"),
+        ),
+    };
+    let client_id = raw_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let client_secret = raw_secret.map(str::trim).filter(|s| !s.is_empty())?;
+    Some(OAuthClientCreds {
+        key: key.to_string(),
+        kind,
+        client_id: client_id.to_string(),
+        client_secret: client_secret.to_string(),
+        is_builtin: true,
+    })
+}
+
+fn oauth_runtime_env_names(kind: OAuthClientKind) -> (&'static str, &'static str) {
+    match kind {
         OAuthClientKind::Personal => (
             "AGDECK_OAUTH_PERSONAL_CLIENT_ID",
             "AGDECK_OAUTH_PERSONAL_CLIENT_SECRET",
@@ -60,7 +124,16 @@ pub fn resolve_oauth_client(
             "AGDECK_OAUTH_GCP_CLIENT_ID",
             "AGDECK_OAUTH_GCP_CLIENT_SECRET",
         ),
-    };
+    }
+}
+
+/// Resolve custom OAuth client credentials ONLY from runtime environment variables or DPAPI `secrets.dpapi`
+/// (without falling back to optional compile-time defaults).
+pub fn resolve_custom_oauth_client(
+    kind: OAuthClientKind,
+    secrets: &SecretStore,
+) -> Option<OAuthClientCreds> {
+    let (env_id, env_sec) = oauth_runtime_env_names(kind);
     let (k_id, k_sec) = oauth_id_secret_keys(kind);
     let client_id = env::var(env_id)
         .ok()
@@ -85,271 +158,116 @@ pub fn resolve_oauth_client(
                 .map(str::to_string)
         });
 
+    let key = match kind {
+        OAuthClientKind::Personal => BUILTIN_PERSONAL_CLIENT_KEY,
+        OAuthClientKind::Gcp => BUILTIN_GCP_CLIENT_KEY,
+    };
+
     match (client_id, client_secret) {
-        (Some(id), Some(secret)) => Ok(OAuthClientCreds {
+        (Some(id), Some(secret)) => Some(OAuthClientCreds {
+            key: key.to_string(),
+            kind,
             client_id: id,
             client_secret: secret,
+            is_builtin: false,
         }),
-        _ => Err(AccountError::OAuth(format!(
-            "OAuth client ({}) not configured in local vault. Run `agdeck migrate --switch-js <path-to-switch.js>` or `agdeck account oauth-set --client {} --client-id ...`.",
-            kind.as_str(),
-            kind.as_str()
-        ))),
+        _ => None,
     }
 }
 
-/// Strip `//` and `/* ... */` JS comments while preserving single, double, and template literals.
-fn strip_js_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
-    let mut chars = src.chars().peekable();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    while let Some(c) = chars.next() {
-        if let Some(q) = quote {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == q {
-                quote = None;
-            }
-            continue;
+/// Resolve OAuth client credentials with precedence:
+/// `runtime environment variables > DPAPI secrets.dpapi > optional compile-time option_env!`.
+pub fn resolve_oauth_client(
+    kind: OAuthClientKind,
+    secrets: &SecretStore,
+) -> Result<OAuthClientCreds> {
+    if let Some(custom) = resolve_custom_oauth_client(kind, secrets) {
+        return Ok(custom);
+    }
+    if let Some(builtin) = builtin_oauth_client(kind) {
+        return Ok(builtin);
+    }
+    let (env_id, env_sec) = oauth_runtime_env_names(kind);
+    Err(AccountError::OAuth(format!(
+        "OAuth client credentials for '{}' are not configured. Run `agdeck account oauth-set --client {}` (saved encrypted in DPAPI secrets.dpapi), or set {env_id} & {env_sec} (or compile-time AGDECK_BUILTIN_* env vars).",
+        kind.as_str(),
+        kind.as_str()
+    )))
+}
+
+/// Build an ordered list of candidate OAuth clients for token refresh / import fallback.
+pub fn resolve_candidate_oauth_clients(
+    preferred_kind: OAuthClientKind,
+    preferred_key: Option<&str>,
+    secrets: &SecretStore,
+) -> Vec<OAuthClientCreds> {
+    let first_kind = match preferred_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some(k) if k == BUILTIN_GCP_CLIENT_KEY || k.contains("gcp") || k.contains("vertex") => {
+            OAuthClientKind::Gcp
         }
-        match c {
-            '\'' | '"' | '`' => {
-                quote = Some(c);
-                out.push(c);
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                chars.next();
-                for nc in chars.by_ref() {
-                    if nc == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                while let Some(nc) = chars.next() {
-                    if nc == '*' && chars.peek() == Some(&'/') {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            _ => out.push(c),
+        Some(k) if k == BUILTIN_PERSONAL_CLIENT_KEY || k == "antigravity_enterprise" => {
+            OAuthClientKind::Personal
+        }
+        _ => preferred_kind,
+    };
+    let second_kind = match first_kind {
+        OAuthClientKind::Personal => OAuthClientKind::Gcp,
+        OAuthClientKind::Gcp => OAuthClientKind::Personal,
+    };
+
+    let mut out = Vec::new();
+    let mut push_unique = |c: OAuthClientCreds| {
+        if !out.iter().any(|x: &OAuthClientCreds| {
+            x.client_id == c.client_id && x.client_secret == c.client_secret
+        }) {
+            out.push(c);
+        }
+    };
+
+    for kind in [first_kind, second_kind] {
+        if let Some(custom) = resolve_custom_oauth_client(kind, secrets) {
+            push_unique(custom);
+        }
+        if let Some(builtin) = builtin_oauth_client(kind) {
+            push_unique(builtin);
         }
     }
     out
 }
 
-/// Extract OAuth client definitions from a user's local `switch.js` script into `SecretStore`
-/// (stored encrypted via DPAPI on the local machine). Strips comments first and uses char-safe
-/// brace-scoped block parsing so UTF-8 comments/apostrophes never panic or bleed across clients.
-pub fn import_oauth_clients_from_switch_js(
-    switch_js_path: &Path,
-    secrets: &mut SecretStore,
-) -> Result<usize> {
-    let raw = std::fs::read_to_string(switch_js_path)?;
-    let stripped = strip_js_comments(&raw);
-    let scope = if let Some(anchor) = stripped.find("OAUTH_CLIENTS") {
-        extract_braced_block_from(&stripped, anchor).unwrap_or(stripped.as_str())
-    } else {
-        stripped.as_str()
-    };
-    let mut count = 0usize;
-    for (needles, prop_key, kind) in [
-        (
-            &["antigravity_personal"][..],
-            "personal",
-            OAuthClientKind::Personal,
-        ),
-        (&["antigravity_gcp"][..], "gcp", OAuthClientKind::Gcp),
-    ] {
-        let mut found_creds: Option<(String, String)> = None;
-        for needle in needles {
-            if let Some(pair) = find_creds_by_needle(scope, needle) {
-                found_creds = Some(pair);
-                break;
-            }
+/// Redact credentials from proxy URLs before including them in logs or error messages.
+pub fn redact_proxy_url(proxy_url: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(proxy_url) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(Some("***"));
         }
-        if found_creds.is_none()
-            && let Some(block) = find_named_js_property_object(scope, prop_key)
-            && let (Some(id), Some(sec)) = (
-                extract_js_field(block, "clientId"),
-                extract_js_field(block, "clientSecret"),
-            )
-        {
-            found_creds = Some((id, sec));
+        if !parsed.username().is_empty() {
+            let _ = parsed.set_username("***");
         }
-        if let Some((id, sec)) = found_creds {
-            let (k_id, k_sec) = oauth_id_secret_keys(kind);
-            secrets.set(k_id, id);
-            secrets.set(k_sec, sec);
-            count += 1;
-        }
+        return parsed.to_string();
     }
-    Ok(count)
+    "<proxy>".to_string()
 }
 
-fn find_creds_by_needle(scope: &str, needle: &str) -> Option<(String, String)> {
-    let mut search_from = 0usize;
-    while let Some(rel) = scope[search_from..].find(needle) {
-        let pos = search_from + rel;
-        search_from = pos + needle.len();
-        if let Some(obj_block) = find_enclosing_js_object_at(scope, pos)
-            && let (Some(id), Some(sec)) = (
-                extract_js_field(obj_block, "clientId"),
-                extract_js_field(obj_block, "clientSecret"),
-            )
-        {
-            return Some((id, sec));
-        }
-    }
-    None
-}
-
-fn find_named_js_property_object<'a>(scope: &'a str, prop: &str) -> Option<&'a str> {
-    let mut search_from = 0usize;
-    while let Some(rel) = scope[search_from..].find(prop) {
-        let pos = search_from + rel;
-        search_from = pos + prop.len();
-        let prev_ok = scope[..pos]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '$');
-        if !prev_ok {
-            continue;
-        }
-        let after = scope[pos + prop.len()..].trim_start();
-        let after = after
-            .strip_prefix('\'')
-            .or_else(|| after.strip_prefix('"'))
-            .unwrap_or(after)
-            .trim_start();
-        if let Some(after_colon) = after.strip_prefix(':')
-            && after_colon.trim_start().starts_with('{')
-            && let Some(block) = extract_braced_block_from(scope, pos + prop.len())
-        {
-            return Some(block);
-        }
-    }
-    None
-}
-
-fn extract_braced_block_from(text: &str, start_search: usize) -> Option<&str> {
-    let rel_open = text[start_search..].find('{')?;
-    let open = start_search + rel_open;
-    let mut depth = 0usize;
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    for (rel, ch) in text[open..].char_indices() {
-        if let Some(q) = in_quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' | '`' => in_quote = Some(ch),
-            '{' => depth += 1,
-            '}' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(&text[open..open + rel + ch.len_utf8()]);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn find_enclosing_js_object_at(scope: &str, pos: usize) -> Option<&str> {
-    // Walk forward from 0..pos tracking strings and a stack of open `{` indices.
-    let mut stack: Vec<usize> = Vec::new();
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    for (idx, ch) in scope[..pos].char_indices() {
-        if let Some(q) = in_quote {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' | '`' => in_quote = Some(ch),
-            '{' => stack.push(idx),
-            '}' => {
-                stack.pop();
-            }
-            _ => {}
-        }
-    }
-    let open = stack.pop()?;
-    extract_braced_block_from(scope, open)
-}
-
-fn extract_js_field(window: &str, field: &str) -> Option<String> {
-    let mut search_from = 0usize;
-    while let Some(rel) = window[search_from..].find(field) {
-        let idx = search_from + rel;
-        search_from = idx + field.len();
-        let prev_ok = window[..idx]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '$');
-        if !prev_ok {
-            continue;
-        }
-        let rest = window[idx + field.len()..].trim_start();
-        let rest = rest
-            .strip_prefix('\'')
-            .or_else(|| rest.strip_prefix('"'))
-            .unwrap_or(rest)
-            .trim_start();
-        let Some(after_colon) = rest.strip_prefix(':') else {
-            continue;
-        };
-        let after = after_colon.trim_start();
-        let quote = after.chars().next()?;
-        if !matches!(quote, '\'' | '"' | '`') {
-            continue;
-        }
-        let mut val = String::new();
-        let mut escaped = false;
-        let mut closed = false;
-        for ch in after[quote.len_utf8()..].chars() {
-            if escaped {
-                val.push(ch);
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == quote {
-                closed = true;
-                break;
-            } else {
-                val.push(ch);
-            }
-        }
-        if closed {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
-        }
-    }
-    None
+/// Construct a `ureq::Agent` strictly bound to `proxy_url` (`http://...` or `socks5://...`).
+pub fn build_proxy_agent(proxy_url: &str, timeout_secs: u64) -> Result<ureq::Agent> {
+    let proxy = ureq::Proxy::new(proxy_url).map_err(|e| {
+        AccountError::OAuth(format!(
+            "Invalid proxy {}: {e}",
+            redact_proxy_url(proxy_url)
+        ))
+    })?;
+    Ok(ureq::Agent::config_builder()
+        .proxy(Some(proxy))
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .http_status_as_error(false)
+        .build()
+        .into())
 }
 
 /// Open an HTTP/HTTPS URL in the default browser safely without shell interpolation or `cmd.exe`.
@@ -377,7 +295,6 @@ pub fn open_browser_safe(url: &str) -> bool {
         {
             return true;
         }
-        // Static PowerShell script reading URL from env var — immune to quote/smart-quote injection.
         Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -413,8 +330,505 @@ fn generate_pkce_s256() -> (Zeroizing<String>, String) {
     (verifier, challenge)
 }
 
-/// Run interactive browser OAuth login with RFC 8252 S256 PKCE and token exchange STRICTLY routed
-/// through `http://127.0.0.1:<mixed_port>` (fixing Node's proxy bypass in TUN-free mode).
+/// Prepared interactive OAuth session supporting BOTH automatic local browser callback AND
+/// manual paste of a callback URL or bare authorization code.
+pub struct PreparedOAuthSession {
+    pub kind: OAuthClientKind,
+    pub creds: OAuthClientCreds,
+    pub auth_url: String,
+    pub redirect_uri: String,
+    pub state: String,
+    code_verifier: Zeroizing<String>,
+    listener: TcpListener,
+}
+
+impl PreparedOAuthSession {
+    pub fn start(kind: OAuthClientKind, creds: OAuthClientCreds) -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
+            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
+        let actual_port = listener.local_addr()?.port();
+        let redirect_uri = format!("http://127.0.0.1:{actual_port}{CALLBACK_PATH}");
+        let state = uuid::Uuid::new_v4().to_string();
+        let (code_verifier, code_challenge) = generate_pkce_s256();
+
+        let mut auth_url = Url::parse(AUTH_URL).map_err(|e| AccountError::OAuth(e.to_string()))?;
+        auth_url
+            .query_pairs_mut()
+            .append_pair("client_id", &creds.client_id)
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("response_type", "code")
+            .append_pair("scope", OAUTH_SCOPES)
+            .append_pair("access_type", "offline")
+            .append_pair("prompt", "consent")
+            .append_pair("include_granted_scopes", "true")
+            .append_pair("code_challenge", &code_challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &state);
+
+        Ok(Self {
+            kind,
+            creds,
+            auth_url: auth_url.to_string(),
+            redirect_uri,
+            state,
+            code_verifier,
+            listener,
+        })
+    }
+
+    pub fn open_browser(&self) -> bool {
+        open_browser_safe(&self.auth_url)
+    }
+
+    /// Wait for either an automatic loopback callback OR a manually pasted callback URL/code.
+    pub fn wait_for_code(
+        &self,
+        timeout_secs: u64,
+        manual_rx: Option<&Receiver<String>>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String> {
+        let clamped_timeout = Duration::from_secs(timeout_secs.clamp(5, MAX_OAUTH_TIMEOUT_SECS));
+        wait_for_oauth_callback_with_manual(
+            &self.listener,
+            &self.state,
+            clamped_timeout,
+            manual_rx,
+            cancel,
+        )
+    }
+
+    /// Exchange the captured authorization code for tokens strictly via `proxy_url`,
+    /// retrying up to 3 times on transient transport / 5xx / 429 errors.
+    pub fn exchange_code(&self, code: &str, proxy_url: &str) -> Result<AccountRecord> {
+        let agent = build_proxy_agent(proxy_url, 30)?;
+        let safe_proxy = redact_proxy_url(proxy_url);
+
+        let mut last_err = String::new();
+        let mut ok_body: Option<Zeroizing<String>> = None;
+
+        for attempt in 1..=3usize {
+            if attempt > 1 {
+                std::thread::sleep(Duration::from_millis((attempt as u64 - 1) * 500));
+            }
+            let send_res = agent
+                .post(TOKEN_URL)
+                .header("User-Agent", OAUTH_USER_AGENT)
+                .send_form([
+                    ("client_id", self.creds.client_id.as_str()),
+                    ("client_secret", self.creds.client_secret.as_str()),
+                    ("code", code),
+                    ("code_verifier", self.code_verifier.as_str()),
+                    ("redirect_uri", self.redirect_uri.as_str()),
+                    ("grant_type", "authorization_code"),
+                ]);
+
+            match send_res {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    let body = Zeroizing::new(
+                        resp.body_mut()
+                            .read_to_string()
+                            .map_err(|e| AccountError::OAuth(e.to_string()))?,
+                    );
+                    if status == 200 {
+                        ok_body = Some(body);
+                        break;
+                    }
+                    last_err = format!("Token exchange HTTP {status}: {}", body.as_str());
+                    if status == 429 || status >= 500 {
+                        continue;
+                    }
+                    // 4xx business error: authorization code consumed or mismatched; do not retry.
+                    return Err(AccountError::OAuth(last_err));
+                }
+                Err(e) => {
+                    last_err = format!("Token exchange via {safe_proxy} failed: {e}");
+                    continue;
+                }
+            }
+        }
+
+        let body_text = ok_body.ok_or(AccountError::OAuth(last_err))?;
+        let tok: serde_json::Value = serde_json::from_str(&body_text)?;
+        let access_token = tok
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| AccountError::OAuth("Token response missing access_token".into()))?
+            .to_string();
+        let refresh_token = tok
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let id_token = tok
+            .get("id_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let expires_in = tok
+            .get("expires_in")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(3599)
+            .max(0);
+
+        let email = resolve_email_from_tokens(&agent, &access_token, id_token.as_deref())?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let expires_at_ms = now_ms.saturating_add(expires_in.saturating_mul(1000));
+        let is_gcp_tos =
+            self.kind.is_gcp_tos() && !crate::protobuf::is_consumer_personal_email(&email);
+
+        Ok(AccountRecord {
+            index: 0,
+            email,
+            alias: None,
+            bound_exit_id: None,
+            refresh_token,
+            access_token,
+            expires_at_ms,
+            id_token,
+            client_kind: self.kind,
+            oauth_client_key: Some(self.creds.key.clone()),
+            is_gcp_tos,
+            project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            last_used_at: None,
+        })
+    }
+}
+
+/// Extract authorization code from either a full callback URL or a bare code string.
+pub fn extract_code_from_manual_input(raw_input: &str, expected_state: &str) -> Result<String> {
+    let trimmed = raw_input.trim();
+    if trimmed.is_empty() {
+        return Err(AccountError::OAuth(
+            "Manual OAuth callback input is empty".into(),
+        ));
+    }
+
+    if trimmed.contains("://") || trimmed.starts_with('/') || trimmed.contains("code=") {
+        let candidate_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else if trimmed.starts_with('/') {
+            format!("http://127.0.0.1{trimmed}")
+        } else if trimmed.starts_with('?') {
+            format!("http://127.0.0.1{CALLBACK_PATH}{trimmed}")
+        } else {
+            format!("http://127.0.0.1{CALLBACK_PATH}?{trimmed}")
+        };
+        let parsed = Url::parse(&candidate_url)
+            .map_err(|e| AccountError::OAuth(format!("Invalid callback URL: {e}")))?;
+
+        let mut code = None;
+        let mut state = None;
+        let mut err_param = None;
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "code" => {
+                    let s = v.trim();
+                    if !s.is_empty() {
+                        code = Some(s.to_string());
+                    }
+                }
+                "state" => state = Some(v.into_owned()),
+                "error" => err_param = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        if let Some(st) = state.as_deref()
+            && !expected_state.is_empty()
+            && st != expected_state
+        {
+            return Err(AccountError::OAuth(
+                "OAuth callback state mismatch (stale link from an earlier session)".into(),
+            ));
+        }
+        if let Some(err) = err_param {
+            return Err(AccountError::OAuth(format!("Google returned error: {err}")));
+        }
+        return code.ok_or_else(|| {
+            AccountError::OAuth("Callback URL is missing the `code` query parameter".into())
+        });
+    }
+
+    // Bare authorization code pasted directly.
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(AccountError::OAuth(
+            "Invalid authorization code (contains whitespace)".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_email_from_tokens(
+    agent: &ureq::Agent,
+    access_token: &str,
+    id_token: Option<&str>,
+) -> Result<String> {
+    if let Some(em) = id_token.and_then(decode_id_token_email) {
+        return Ok(em);
+    }
+    if let Ok(mut uresp) = agent
+        .get(USERINFO_URL)
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .call()
+        && uresp.status().as_u16() == 200
+        && let Ok(ubody) = uresp.body_mut().read_to_string()
+        && let Ok(ujson) = serde_json::from_str::<serde_json::Value>(&ubody)
+        && let Some(em) = ujson
+            .get("email")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(em.to_string());
+    }
+    Err(AccountError::OAuth(
+        "Unable to determine account email from Google id_token or userinfo response".into(),
+    ))
+}
+
+fn is_client_mismatch_error(status: u16, body_lower: &str) -> bool {
+    matches!(status, 400 | 401 | 403)
+        || body_lower.contains("unauthorized_client")
+        || body_lower.contains("invalid_client")
+}
+
+fn is_validation_text(lower: &str) -> bool {
+    lower.contains("validation_required")
+        || lower.contains("verify your account")
+        || lower.contains("validation_url")
+        || lower.contains("further action is required")
+}
+
+/// Refresh `access_token` using `refresh_token` strictly via `proxy_url`, with:
+/// - 500ms confirmation retry on `invalid_grant` (guards against transient Google glitches)
+/// - automatic fallback across configured & built-in Personal / GCP OAuth clients on client mismatch
+pub fn refresh_access_token_via_proxy(
+    refresh_token: &str,
+    preferred_kind: OAuthClientKind,
+    preferred_key: Option<&str>,
+    secrets: &SecretStore,
+    proxy_url: &str,
+) -> std::result::Result<RefreshedToken, RefreshTokenError> {
+    let trimmed_rt = refresh_token.trim();
+    if trimmed_rt.is_empty() {
+        return Err(RefreshTokenError::InvalidGrant(
+            "Missing refresh_token".into(),
+        ));
+    }
+
+    let agent =
+        build_proxy_agent(proxy_url, 30).map_err(|e| RefreshTokenError::Network(e.to_string()))?;
+    let safe_proxy = redact_proxy_url(proxy_url);
+    let candidates = resolve_candidate_oauth_clients(preferred_kind, preferred_key, secrets);
+    if candidates.is_empty() {
+        let (env_id, env_sec) = oauth_runtime_env_names(preferred_kind);
+        return Err(RefreshTokenError::Other(format!(
+            "No OAuth client credentials configured for token refresh. Run `agdeck account oauth-set --client {}` or set {env_id} & {env_sec} (or compile-time AGDECK_BUILTIN_* env vars).",
+            preferred_kind.as_str()
+        )));
+    }
+
+    let mut errors = Vec::new();
+    let mut saw_invalid_grant = false;
+    let mut saw_validation: Option<String> = None;
+
+    for client_cfg in &candidates {
+        let mut last_status: Option<u16> = None;
+        let mut last_body = String::new();
+
+        for retry in 0..2 {
+            if retry > 0 {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let send_res = agent
+                .post(TOKEN_URL)
+                .header("User-Agent", OAUTH_USER_AGENT)
+                .send_form([
+                    ("client_id", client_cfg.client_id.as_str()),
+                    ("client_secret", client_cfg.client_secret.as_str()),
+                    ("refresh_token", trimmed_rt),
+                    ("grant_type", "refresh_token"),
+                ]);
+
+            match send_res {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    let body = Zeroizing::new(resp.body_mut().read_to_string().unwrap_or_default());
+                    if status == 200 {
+                        let tok: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+                            RefreshTokenError::Other(format!("Token refresh JSON parse error: {e}"))
+                        })?;
+                        let access_token = tok
+                            .get("access_token")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                RefreshTokenError::Other(
+                                    "Token refresh response missing access_token".into(),
+                                )
+                            })?
+                            .to_string();
+                        let expires_in = tok
+                            .get("expires_in")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(3599)
+                            .max(60);
+                        let id_token = tok
+                            .get("id_token")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        return Ok(RefreshedToken {
+                            access_token,
+                            expires_in,
+                            id_token,
+                            oauth_client_key: client_cfg.key.clone(),
+                            client_kind: client_cfg.kind,
+                        });
+                    }
+                    last_status = Some(status);
+                    last_body = body.to_string();
+                    let lower = last_body.to_ascii_lowercase();
+                    if lower.contains("invalid_grant") && retry == 0 {
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    return Err(RefreshTokenError::Network(format!(
+                        "Refresh request via {safe_proxy} failed: {e}"
+                    )));
+                }
+            }
+        }
+
+        let lower = last_body.to_ascii_lowercase();
+        if is_validation_text(&lower) {
+            saw_validation = Some(last_body.clone());
+        }
+        if lower.contains("invalid_grant") {
+            saw_invalid_grant = true;
+        }
+        errors.push(format!(
+            "{} (HTTP {}): {}",
+            client_cfg.key,
+            last_status.map_or_else(|| "-".into(), |s| s.to_string()),
+            last_body.chars().take(240).collect::<String>()
+        ));
+
+        if let Some(st) = last_status
+            && is_client_mismatch_error(st, &lower)
+        {
+            continue;
+        }
+        if last_status.is_some_and(|st| st == 429 || st >= 500) {
+            return Err(RefreshTokenError::Network(errors.join(" | ")));
+        }
+        break;
+    }
+
+    if let Some(val_body) = saw_validation {
+        return Err(RefreshTokenError::ValidationBlocked(val_body));
+    }
+    if saw_invalid_grant {
+        return Err(RefreshTokenError::InvalidGrant(errors.join(" | ")));
+    }
+    Err(RefreshTokenError::Other(errors.join(" | ")))
+}
+
+/// Ensure `acc.access_token` has at least 15 minutes remaining; refreshes strictly via `proxy_url`
+/// if expired/expiring and updates `acc` in place. Returns `Ok(true)` if refreshed.
+pub fn ensure_fresh_token_via_proxy(
+    acc: &mut AccountRecord,
+    secrets: &SecretStore,
+    proxy_url: &str,
+) -> std::result::Result<bool, RefreshTokenError> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if !acc.access_token.trim().is_empty() && acc.expires_at_ms > now_ms + TOKEN_REFRESH_SKEW_MS {
+        return Ok(false);
+    }
+
+    let rt = acc
+        .refresh_token
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            RefreshTokenError::InvalidGrant(format!("Account {} missing refresh_token", acc.email))
+        })?;
+
+    let refreshed = refresh_access_token_via_proxy(
+        rt,
+        acc.client_kind,
+        acc.oauth_client_key.as_deref(),
+        secrets,
+        proxy_url,
+    )?;
+
+    let new_now_ms = chrono::Utc::now().timestamp_millis();
+    acc.access_token = refreshed.access_token;
+    acc.expires_at_ms = new_now_ms.saturating_add(refreshed.expires_in.saturating_mul(1000));
+    if refreshed.id_token.is_some() {
+        acc.id_token = refreshed.id_token;
+    }
+    acc.oauth_client_key = Some(refreshed.oauth_client_key);
+    acc.client_kind = refreshed.client_kind;
+    if crate::protobuf::is_consumer_personal_email(&acc.email) {
+        acc.is_gcp_tos = false;
+    }
+    Ok(true)
+}
+
+/// Import an account directly from a raw `refresh_token` strictly via `proxy_url`.
+pub fn import_account_from_refresh_token(
+    refresh_token: &str,
+    preferred_kind: OAuthClientKind,
+    secrets: &SecretStore,
+    proxy_url: &str,
+) -> Result<AccountRecord> {
+    let rt = refresh_token.trim();
+    if rt.is_empty() {
+        return Err(AccountError::OAuth("refresh_token cannot be empty".into()));
+    }
+    let refreshed = refresh_access_token_via_proxy(rt, preferred_kind, None, secrets, proxy_url)
+        .map_err(|e| AccountError::OAuth(e.to_string()))?;
+
+    let agent = build_proxy_agent(proxy_url, 20)?;
+    let email = resolve_email_from_tokens(
+        &agent,
+        &refreshed.access_token,
+        refreshed.id_token.as_deref(),
+    )?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_at_ms = now_ms.saturating_add(refreshed.expires_in.saturating_mul(1000));
+    let is_gcp_tos =
+        refreshed.client_kind.is_gcp_tos() && !crate::protobuf::is_consumer_personal_email(&email);
+
+    Ok(AccountRecord {
+        index: 0,
+        email,
+        alias: None,
+        bound_exit_id: None,
+        refresh_token: Some(rt.to_string()),
+        access_token: refreshed.access_token,
+        expires_at_ms,
+        id_token: refreshed.id_token,
+        client_kind: refreshed.client_kind,
+        oauth_client_key: Some(refreshed.oauth_client_key),
+        is_gcp_tos,
+        project_id: None,
+        device_profile: None,
+        device_history: Vec::new(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        last_used_at: None,
+    })
+}
+
+/// Run interactive browser OAuth login with RFC 8252 S256 PKCE and token exchange strictly routed
+/// through `http://127.0.0.1:<mixed_port>`.
 pub fn run_oauth_login_via_proxy(
     kind: OAuthClientKind,
     creds: &OAuthClientCreds,
@@ -422,132 +836,12 @@ pub fn run_oauth_login_via_proxy(
     timeout_secs: u64,
     on_auth_url: impl FnOnce(&str, &str),
 ) -> Result<AccountRecord> {
-    let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
-        .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
-    let actual_port = listener.local_addr()?.port();
-    let redirect_uri = format!("http://127.0.0.1:{actual_port}{CALLBACK_PATH}");
-    let state = uuid::Uuid::new_v4().to_string();
-    let (code_verifier, code_challenge) = generate_pkce_s256();
-
-    let mut auth_url = Url::parse(AUTH_URL).map_err(|e| AccountError::OAuth(e.to_string()))?;
-    auth_url
-        .query_pairs_mut()
-        .append_pair("client_id", &creds.client_id)
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("response_type", "code")
-        .append_pair("scope", OAUTH_SCOPES)
-        .append_pair("access_type", "offline")
-        .append_pair("prompt", "consent")
-        .append_pair("include_granted_scopes", "true")
-        .append_pair("code_challenge", &code_challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("state", &state);
-
-    let auth_url_str = auth_url.as_str();
-    on_auth_url(auth_url_str, &redirect_uri);
-    let _ = open_browser_safe(auth_url_str);
-
-    let clamped_timeout = Duration::from_secs(timeout_secs.clamp(5, MAX_OAUTH_TIMEOUT_SECS));
-    let code = wait_for_oauth_callback(&listener, &state, clamped_timeout)?;
-
-    // Strictly route token exchange & userinfo through local proxy mixed port.
+    let session = PreparedOAuthSession::start(kind, creds.clone())?;
+    on_auth_url(&session.auth_url, &session.redirect_uri);
+    let _ = session.open_browser();
+    let code = session.wait_for_code(timeout_secs, None, None)?;
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
-    let proxy = ureq::Proxy::new(&proxy_url)
-        .map_err(|e| AccountError::OAuth(format!("Invalid proxy {proxy_url}: {e}")))?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(Some(proxy))
-        .timeout_global(Some(Duration::from_secs(30)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-
-    let mut resp = agent
-        .post(TOKEN_URL)
-        .header("User-Agent", "vscode/1.X.X (Antigravity/2.37.0)")
-        .send_form([
-            ("client_id", creds.client_id.as_str()),
-            ("client_secret", creds.client_secret.as_str()),
-            ("code", code.as_str()),
-            ("code_verifier", code_verifier.as_str()),
-            ("redirect_uri", redirect_uri.as_str()),
-            ("grant_type", "authorization_code"),
-        ])
-        .map_err(|e| AccountError::OAuth(format!("Token exchange via {proxy_url} failed: {e}")))?;
-
-    let status = resp.status().as_u16();
-    let body_text = Zeroizing::new(
-        resp.body_mut()
-            .read_to_string()
-            .map_err(|e| AccountError::OAuth(e.to_string()))?,
-    );
-    if status != 200 {
-        return Err(AccountError::OAuth(format!(
-            "Token exchange HTTP {status}: {}",
-            body_text.as_str()
-        )));
-    }
-    let tok: serde_json::Value = serde_json::from_str(&body_text)?;
-    let access_token = tok
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AccountError::OAuth("Token response missing access_token".into()))?
-        .to_string();
-    let refresh_token = tok
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let id_token = tok
-        .get("id_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let expires_in = tok
-        .get("expires_in")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(3599)
-        .max(0);
-
-    let mut email = id_token.as_deref().and_then(decode_id_token_email);
-    if email.is_none()
-        && let Ok(mut uresp) = agent
-            .get(USERINFO_URL)
-            .header("Authorization", &format!("Bearer {access_token}"))
-            .call()
-        && uresp.status().as_u16() == 200
-        && let Ok(ubody) = uresp.body_mut().read_to_string()
-        && let Ok(ujson) = serde_json::from_str::<serde_json::Value>(&ubody)
-    {
-        email = ujson
-            .get("email")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-    }
-    let email = email.ok_or_else(|| {
-        AccountError::OAuth(
-            "Unable to determine account email from Google id_token or userinfo response".into(),
-        )
-    })?;
-
-    let now_ms = chrono::Utc::now().timestamp_millis();
-    let expires_at_ms = now_ms.saturating_add(expires_in.saturating_mul(1000));
-    Ok(AccountRecord {
-        index: 0,
-        email,
-        alias: None,
-        bound_exit_id: None,
-        refresh_token,
-        access_token,
-        expires_at_ms,
-        id_token,
-        client_kind: kind,
-        project_id: None,
-        created_at: chrono::Utc::now().to_rfc3339(),
-        last_used_at: None,
-    })
+    session.exchange_code(&code, &proxy_url)
 }
 
 fn html_escape(input: &str) -> String {
@@ -582,16 +876,37 @@ fn parse_request_target(raw_target: &str) -> Option<Url> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn wait_for_oauth_callback(
     listener: &TcpListener,
     expected_state: &str,
     timeout: Duration,
+) -> Result<String> {
+    wait_for_oauth_callback_with_manual(listener, expected_state, timeout, None, None)
+}
+
+pub(crate) fn wait_for_oauth_callback_with_manual(
+    listener: &TcpListener,
+    expected_state: &str,
+    timeout: Duration,
+    manual_rx: Option<&Receiver<String>>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<String> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now()
         .checked_add(timeout)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_OAUTH_TIMEOUT_SECS));
     loop {
+        if let Some(flag) = cancel
+            && flag.load(Ordering::Acquire)
+        {
+            return Err(AccountError::OAuth("OAuth login cancelled by user".into()));
+        }
+        if let Some(rx) = manual_rx
+            && let Ok(manual_input) = rx.try_recv()
+        {
+            return extract_code_from_manual_input(&manual_input, expected_state);
+        }
         if Instant::now() >= deadline {
             return Err(AccountError::OAuth(
                 "Timed out waiting for browser OAuth callback".into(),
@@ -600,7 +915,6 @@ pub(crate) fn wait_for_oauth_callback(
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                // Short timeout avoids stalling 5s on Chrome/Edge idle speculative preconnect sockets.
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
                 let request_line = {
                     let limited = (&stream).take(MAX_HTTP_REQ_BYTES);
@@ -609,7 +923,6 @@ pub(crate) fn wait_for_oauth_callback(
                     if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
                         continue;
                     }
-                    // Drain remaining HTTP request headers so Windows Winsock closes with FIN, not TCP RST.
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                     for _ in 0..64 {
                         let mut hdr = String::new();
@@ -680,7 +993,6 @@ pub(crate) fn wait_for_oauth_callback(
                     finish_http_response(s, resp.as_bytes());
                 };
 
-                // Validate CSRF state FIRST; ignore stray/stale-tab/unauthenticated requests instead of aborting login.
                 if recv_state.as_deref() != Some(expected_state) {
                     send_html(
                         &mut stream,

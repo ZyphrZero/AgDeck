@@ -301,11 +301,7 @@ fn open_console_tui(custom_data_dir: Option<&Path>) {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-        let cli_exe = std::env::current_exe()
-            .ok()
-            .map(|p| p.with_file_name("agdeck.exe"))
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| PathBuf::from("agdeck.exe"));
+        let cli_exe = runtime_core::find_cli_exe().unwrap_or_else(|| PathBuf::from("agdeck.exe"));
 
         let mut cmd = std::process::Command::new(&cli_exe);
         if let Some(dir) = custom_data_dir {
@@ -393,13 +389,17 @@ fn ask_yes_no(_title: &str, _msg: &str) -> bool {
 #[cfg(windows)]
 mod win_tray {
     use super::{ask_yes_no, load_i18n_for, open_console_tui, show_error, show_info, to_wide};
-    use app_core::{AccountStore, AppConfig, AppPaths, SecretStore};
+    use app_core::{
+        AccountQuotaSnapshot, AccountStore, AppConfig, AppPaths, QuotaAccountStatus,
+        QuotaCacheFile, SecretStore,
+    };
     use patcher_core::{PatchCache, TargetKind};
     use proxy_core::{ExitLinkState, ProxyLiveSnapshot, RouteState};
     use runtime_core::{
-        SwitchOptions, TRAY_WINDOW_CLASS, switch_account_fail_closed, tray_mutex_name,
-        tray_window_title,
+        SwitchOptions, TRAY_WINDOW_CLASS, refresh_all_accounts_quota, switch_account_fail_closed,
+        tray_mutex_name, tray_window_title,
     };
+    use std::cell::RefCell;
     use std::path::PathBuf;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -407,14 +407,18 @@ mod win_tray {
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
-        WPARAM,
+        RECT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-        DeleteObject,
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLOR_GRAYTEXT, COLOR_MENU, COLOR_MENUTEXT,
+        CreateBitmap, CreateDIBSection, CreateFontIndirectW, CreatePen, CreateSolidBrush,
+        DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+        DeleteObject, DrawTextW, FillRect, GetDC, GetDeviceCaps, GetSysColor, LOGPIXELSY, PS_SOLID,
+        ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::CreateMutexW;
+    use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU};
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
@@ -422,11 +426,13 @@ mod win_tray {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-        HICON, ICONINFO, IDI_APPLICATION, KillTimer, LoadIconW, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-        MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-        SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-        TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
-        WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+        HICON, HMENU, ICONINFO, IDI_APPLICATION, InsertMenuItemW, KillTimer, LoadIconW,
+        MENUITEMINFOW, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MFS_DISABLED, MFT_OWNERDRAW,
+        MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MSG, NONCLIENTMETRICSW, PostMessageW,
+        PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS,
+        SetForegroundWindow, SetTimer, SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DRAWITEM,
+        WM_LBUTTONDBLCLK, WM_MEASUREITEM, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
     };
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -435,6 +441,236 @@ mod win_tray {
     const TIMER_REFRESH_ID: usize = 1;
     const REFRESH_INTERVAL_MS: u32 = 5_000;
     const MAX_MENU_ITEMS: usize = 32;
+    const INLINE_ACCOUNT_LIMIT: usize = 8;
+    const INLINE_BARS_ACCOUNT_LIMIT: usize = 4;
+
+    #[derive(Clone)]
+    struct OwnerDrawQuotaRow {
+        label: String,
+        percentage: i32,
+        reset_text: String,
+        tripped: bool,
+    }
+
+    thread_local! {
+        static MENU_QUOTA_ROWS: RefCell<Vec<OwnerDrawQuotaRow>> = const { RefCell::new(Vec::new()) };
+    }
+
+    const fn gdi_rgb(r: u8, g: u8, b: u8) -> u32 {
+        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+    }
+
+    fn scale_px(px: i32, dpi: i32) -> i32 {
+        (px * dpi + 48) / 96
+    }
+
+    unsafe fn window_dpi(hwnd: HWND) -> i32 {
+        let hdc = unsafe { GetDC(hwnd) };
+        if hdc.is_null() {
+            return 96;
+        }
+        let dpi = unsafe { GetDeviceCaps(hdc, LOGPIXELSY as i32) };
+        unsafe { ReleaseDC(hwnd, hdc) };
+        if dpi > 0 { dpi } else { 96 }
+    }
+
+    unsafe fn measure_quota_row(hwnd: HWND, mis: &mut MEASUREITEMSTRUCT) {
+        let dpi = unsafe { window_dpi(hwnd) };
+        mis.itemWidth = scale_px(476, dpi) as u32;
+        mis.itemHeight = scale_px(24, dpi) as u32;
+    }
+
+    unsafe fn draw_quota_row(dis: &DRAWITEMSTRUCT, row: &OwnerDrawQuotaRow) {
+        let hdc = dis.hDC;
+        if hdc.is_null() {
+            return;
+        }
+        let dpi = {
+            let d = unsafe { GetDeviceCaps(hdc, LOGPIXELSY as i32) };
+            if d > 0 { d } else { 96 }
+        };
+        let rc = dis.rcItem;
+
+        // Paint native menu background so the progress bar row blends seamlessly into the popup.
+        let bg_brush = unsafe { CreateSolidBrush(GetSysColor(COLOR_MENU)) };
+        if !bg_brush.is_null() {
+            unsafe {
+                FillRect(hdc, &rc, bg_brush);
+                DeleteObject(bg_brush);
+            }
+        }
+
+        // Load exact Windows system menu font (same face & DPI size as adjacent native items).
+        let mut ncm: NONCLIENTMETRICSW = unsafe { std::mem::zeroed() };
+        ncm.cbSize = std::mem::size_of::<NONCLIENTMETRICSW>() as u32;
+        let menu_font = if unsafe {
+            SystemParametersInfoW(
+                SPI_GETNONCLIENTMETRICS,
+                ncm.cbSize,
+                (&mut ncm as *mut NONCLIENTMETRICSW).cast(),
+                0,
+            )
+        } != 0
+        {
+            unsafe { CreateFontIndirectW(&ncm.lfMenuFont) }
+        } else {
+            null_mut()
+        };
+        let old_font = if !menu_font.is_null() {
+            unsafe { SelectObject(hdc, menu_font) }
+        } else {
+            null_mut()
+        };
+
+        let old_bk = unsafe { SetBkMode(hdc, TRANSPARENT as i32) };
+
+        // Right-anchored layout so all bars, percentages, and reset times align vertically.
+        let pad_left = scale_px(22, dpi);
+        let pad_right = scale_px(12, dpi);
+        let reset_w = scale_px(76, dpi);
+        let pct_w = scale_px(42, dpi);
+        let bar_w = scale_px(96, dpi);
+        let gap = scale_px(8, dpi);
+
+        let reset_right = (rc.right - pad_right).max(rc.left + pad_left);
+        let reset_left = (reset_right - reset_w).max(rc.left + pad_left);
+        let pct_right = (reset_left - gap).max(rc.left + pad_left);
+        let pct_left = (pct_right - pct_w).max(rc.left + pad_left);
+        let bar_right = (pct_left - gap).max(rc.left + pad_left);
+        let bar_left = (bar_right - bar_w).max(rc.left + pad_left);
+        let label_right = (bar_left - gap).max(rc.left + pad_left);
+
+        // 1. Pool + window label (e.g. "Gemini · 5小时剩余额度")
+        let mut label_rc = RECT {
+            left: rc.left + pad_left,
+            top: rc.top,
+            right: label_right,
+            bottom: rc.bottom,
+        };
+        unsafe {
+            SetTextColor(hdc, GetSysColor(COLOR_MENUTEXT));
+            let wide = to_wide(&row.label);
+            DrawTextW(
+                hdc,
+                wide.as_ptr(),
+                (wide.len().saturating_sub(1)) as i32,
+                &mut label_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+            );
+        }
+
+        // 2. Smooth rounded GDI progress bar track + colored fill
+        if bar_right > bar_left + scale_px(12, dpi) {
+            let bar_h = scale_px(10, dpi).max(6);
+            let bar_top = rc.top + ((rc.bottom - rc.top) - bar_h) / 2;
+            let bar_bottom = bar_top + bar_h;
+            let radius = bar_h;
+
+            let track_pen = unsafe { CreatePen(PS_SOLID, 1, gdi_rgb(203, 210, 219)) };
+            let track_brush = unsafe { CreateSolidBrush(gdi_rgb(226, 232, 240)) };
+            let old_pen = unsafe { SelectObject(hdc, track_pen) };
+            let old_brush = unsafe { SelectObject(hdc, track_brush) };
+            unsafe {
+                RoundRect(
+                    hdc, bar_left, bar_top, bar_right, bar_bottom, radius, radius,
+                );
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                DeleteObject(track_brush);
+                DeleteObject(track_pen);
+            }
+
+            let pct = row.percentage.clamp(0, 100);
+            let (fill_col, pct_text_col) = if row.tripped || pct < 15 {
+                (gdi_rgb(220, 38, 38), gdi_rgb(185, 28, 28))
+            } else if pct < 50 {
+                (gdi_rgb(217, 119, 6), gdi_rgb(180, 83, 9))
+            } else {
+                (gdi_rgb(34, 160, 86), gdi_rgb(21, 128, 61))
+            };
+
+            if pct > 0 {
+                let total_w = bar_right - bar_left;
+                let fill_w = ((total_w * pct + 50) / 100)
+                    .max(scale_px(5, dpi))
+                    .min(total_w);
+                let fill_pen = unsafe { CreatePen(PS_SOLID, 1, fill_col) };
+                let fill_brush = unsafe { CreateSolidBrush(fill_col) };
+                let old_pen = unsafe { SelectObject(hdc, fill_pen) };
+                let old_brush = unsafe { SelectObject(hdc, fill_brush) };
+                unsafe {
+                    RoundRect(
+                        hdc,
+                        bar_left,
+                        bar_top,
+                        bar_left + fill_w,
+                        bar_bottom,
+                        radius,
+                        radius,
+                    );
+                    SelectObject(hdc, old_brush);
+                    SelectObject(hdc, old_pen);
+                    DeleteObject(fill_brush);
+                    DeleteObject(fill_pen);
+                }
+            }
+
+            // 3. Percentage text
+            let mut pct_rc = RECT {
+                left: pct_left,
+                top: rc.top,
+                right: pct_right,
+                bottom: rc.bottom,
+            };
+            unsafe {
+                SetTextColor(hdc, pct_text_col);
+                let pct_wide = to_wide(&format!("{pct}%"));
+                DrawTextW(
+                    hdc,
+                    pct_wide.as_ptr(),
+                    (pct_wide.len().saturating_sub(1)) as i32,
+                    &mut pct_rc,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+
+        // 4. Reset countdown (or weekly circuit-breaker badge)
+        if !row.reset_text.is_empty() && reset_right > reset_left {
+            let mut reset_rc = RECT {
+                left: reset_left,
+                top: rc.top,
+                right: reset_right,
+                bottom: rc.bottom,
+            };
+            let reset_col = if row.tripped {
+                gdi_rgb(185, 28, 28)
+            } else {
+                unsafe { GetSysColor(COLOR_GRAYTEXT) }
+            };
+            unsafe {
+                SetTextColor(hdc, reset_col);
+                let rst_wide = to_wide(&row.reset_text);
+                DrawTextW(
+                    hdc,
+                    rst_wide.as_ptr(),
+                    (rst_wide.len().saturating_sub(1)) as i32,
+                    &mut reset_rc,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+                );
+            }
+        }
+
+        unsafe {
+            SetBkMode(hdc, old_bk);
+            if !old_font.is_null() {
+                SelectObject(hdc, old_font);
+            }
+            if !menu_font.is_null() {
+                DeleteObject(menu_font);
+            }
+        }
+    }
 
     const CMD_OPEN_TUI: usize = 1001;
     const CMD_EXIT_ENABLE: usize = 1002;
@@ -442,9 +678,11 @@ mod win_tray {
     const CMD_LAUNCH_APP: usize = 1004;
     const CMD_LAUNCH_IDE: usize = 1005;
     const CMD_EXIT_TAKEOVER: usize = 1006;
+    const CMD_REFRESH_QUOTAS: usize = 1007;
     const CMD_QUIT: usize = 1099;
     const CMD_EXIT_BASE: usize = 2000;
     const CMD_ACCOUNT_BASE: usize = 3000;
+    const CMD_QUOTA_ROW_BASE: usize = 4000;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum TrayHealth {
@@ -467,6 +705,7 @@ mod win_tray {
     struct TraySnapshot {
         cfg: AppConfig,
         accounts: AccountStore,
+        quotas: QuotaCacheFile,
         proxy: ProxyLiveSnapshot,
         active_email: String,
         patch_alerts: usize,
@@ -518,6 +757,7 @@ mod win_tray {
         icons: StatusIconTable,
         hwnd: AtomicUsize,
         refresh_in_flight: AtomicBool,
+        quota_refresh_in_flight: AtomicBool,
         action_busy: AtomicBool,
         active_workers: AtomicUsize,
         shutting_down: AtomicBool,
@@ -596,6 +836,7 @@ mod win_tray {
         let cfg = AppConfig::load_or_default(paths).unwrap_or_default();
         let sec = SecretStore::load_or_default(paths).unwrap_or_default();
         let accounts = account_core::load_vault(paths).unwrap_or_default();
+        let quotas = QuotaCacheFile::load_or_default(paths);
         let proxy = proxy_core::sample_live_status(paths, &cfg, &sec, false);
         let active_email = account_core::read_active_email().unwrap_or_else(|| "-".into());
         let patch_alerts = if include_patches {
@@ -611,6 +852,7 @@ mod win_tray {
         TraySnapshot {
             cfg,
             accounts,
+            quotas,
             proxy,
             active_email,
             patch_alerts,
@@ -735,24 +977,283 @@ mod win_tray {
         }
     }
 
+    fn truncate_chars(s: &str, max_chars: usize) -> String {
+        if s.chars().count() <= max_chars {
+            return s.to_string();
+        }
+        let take = max_chars.saturating_sub(1);
+        let mut out: String = s.chars().take(take).collect();
+        out.push('…');
+        out
+    }
+
     fn build_tooltip_text(snap: &TraySnapshot) -> String {
         let i18n = load_i18n_for(Some(&snap.cfg));
-        let exit_name = snap
-            .proxy
-            .active_exit
-            .as_ref()
-            .map(|e| e.name.as_str())
-            .unwrap_or_else(|| i18n.text("common.none"));
+        let is_zh = i18n.locale().starts_with("zh");
         let lock_label = if snap.proxy.client.route_state == RouteState::On {
             i18n.text("common.locked")
         } else {
             i18n.text("common.unlocked")
         };
-        let mut tip = format!("AgDeck | {} | {}", exit_name, lock_label);
-        if snap.patch_alerts > 0 {
-            tip.push_str(&format!(" | !{}", snap.patch_alerts));
+
+        if snap.active_email == "-" || snap.active_email.trim().is_empty() {
+            let exit_name = snap
+                .proxy
+                .active_exit
+                .as_ref()
+                .map(|e| e.name.as_str())
+                .unwrap_or_else(|| i18n.text("common.none"));
+            return format!(
+                "AgDeck | {} | {}",
+                truncate_chars(exit_name, 16),
+                lock_label
+            );
         }
-        tip
+
+        let now_ts = chrono::Utc::now().timestamp();
+        let email_short = truncate_chars(&snap.active_email, 26);
+        let q_opt = snap.quotas.get(&snap.active_email);
+        let tier_str = q_opt
+            .and_then(|q| q.tier_badge())
+            .map(|t| format!(" [{t}]"))
+            .unwrap_or_default();
+        let line1 = format!("AgDeck | {lock_label} | {email_short}{tier_str}");
+
+        let Some(q) = q_opt else {
+            return line1;
+        };
+        if q.is_abnormal() {
+            return format!("{line1}\n{}", q.compact_summary(is_zh, now_ts));
+        }
+
+        let mut lines = vec![line1];
+        for pool in q.pool_window_summaries(now_ts, is_zh).into_iter().take(2) {
+            let win = match (pool.pct_5h, pool.pct_weekly) {
+                (Some(h), Some(w)) => {
+                    if is_zh {
+                        format!("5小时 {h}% / 周 {w}%")
+                    } else {
+                        format!("5-Hour {h}% / Weekly {w}%")
+                    }
+                }
+                (Some(h), None) => {
+                    if is_zh {
+                        format!("5小时 {h}%")
+                    } else {
+                        format!("5-Hour {h}%")
+                    }
+                }
+                (None, Some(w)) => {
+                    if is_zh {
+                        format!("周 {w}%")
+                    } else {
+                        format!("Weekly {w}%")
+                    }
+                }
+                (None, None) => continue,
+            };
+            lines.push(format!("{} {win}", pool.pool_name));
+        }
+        // Fits comfortably within Windows NOTIFYICONDATAW.szTip 127 UTF-16 char limit.
+        lines.join("\n")
+    }
+
+    fn build_owner_draw_quota_rows(
+        snap: &AccountQuotaSnapshot,
+        is_zh: bool,
+        now_ts: i64,
+    ) -> Vec<OwnerDrawQuotaRow> {
+        let mut rows = Vec::new();
+        for pool in snap.pool_window_summaries(now_ts, is_zh) {
+            if let Some(pct) = pool.pct_5h {
+                rows.push(OwnerDrawQuotaRow {
+                    label: format!(
+                        "{} · {}",
+                        pool.pool_name,
+                        if is_zh {
+                            "5小时剩余额度"
+                        } else {
+                            "5-Hour Remaining"
+                        }
+                    ),
+                    percentage: pct,
+                    reset_text: pool.reset_5h.unwrap_or_default(),
+                    tripped: false,
+                });
+            }
+            if let Some(pct) = pool.pct_weekly {
+                rows.push(OwnerDrawQuotaRow {
+                    label: format!(
+                        "{} · {}",
+                        pool.pool_name,
+                        if is_zh {
+                            "周剩余额度"
+                        } else {
+                            "Weekly Remaining"
+                        }
+                    ),
+                    percentage: pct,
+                    reset_text: if pool.weekly_tripped {
+                        if is_zh {
+                            "周熔断".into()
+                        } else {
+                            "CAP".into()
+                        }
+                    } else {
+                        pool.reset_weekly.unwrap_or_default()
+                    },
+                    tripped: pool.weekly_tripped,
+                });
+            }
+        }
+        rows
+    }
+
+    unsafe fn append_quota_bars_for_snapshot(
+        menu: HMENU,
+        snap: &AccountQuotaSnapshot,
+        is_zh: bool,
+        now_ts: i64,
+    ) {
+        let status_line = match &snap.status {
+            QuotaAccountStatus::Banned { code, .. } => Some(format!(
+                "    🚫 {} ({code})",
+                if is_zh {
+                    "账号已封禁"
+                } else {
+                    "Account Banned"
+                }
+            )),
+            QuotaAccountStatus::ValidationBlocked { .. } => Some(format!(
+                "    ⚠ {}",
+                if is_zh {
+                    "需完成 Google 验证"
+                } else {
+                    "Verification Required"
+                }
+            )),
+            QuotaAccountStatus::Forbidden { .. } => Some(format!(
+                "    🚫 {}",
+                if is_zh {
+                    "账号无权限 (403)"
+                } else {
+                    "Forbidden (403)"
+                }
+            )),
+            QuotaAccountStatus::TokenInvalid { .. } => Some(format!(
+                "    ✖ {}",
+                if is_zh {
+                    "登录已失效，请重新登录"
+                } else {
+                    "Token revoked — re-login"
+                }
+            )),
+            QuotaAccountStatus::SkippedInactiveExit { exit_name, .. } => Some(format!(
+                "    ⏸ {}",
+                if is_zh {
+                    format!("绑定 SSH 出口「{exit_name}」未连接（历史缓存）")
+                } else {
+                    format!("Bound SSH exit '{exit_name}' inactive (cached)")
+                }
+            )),
+            _ => None,
+        };
+        if let Some(line) = status_line {
+            unsafe {
+                AppendMenuW(
+                    menu,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    to_wide(&escape_menu_label(&line)).as_ptr(),
+                );
+            }
+            if snap.is_abnormal() {
+                return;
+            }
+        }
+
+        let rows = build_owner_draw_quota_rows(snap, is_zh, now_ts);
+        if rows.is_empty() {
+            let empty_msg = if is_zh {
+                "    暂无双窗额度缓存"
+            } else {
+                "    No dual-window quota cached"
+            };
+            unsafe {
+                AppendMenuW(
+                    menu,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    to_wide(&escape_menu_label(empty_msg)).as_ptr(),
+                );
+            }
+            return;
+        }
+        for row in rows {
+            let idx = MENU_QUOTA_ROWS.with(|slot| {
+                let mut vec = slot.borrow_mut();
+                let id = vec.len();
+                vec.push(row);
+                id
+            });
+            unsafe {
+                let mut mii: MENUITEMINFOW = std::mem::zeroed();
+                mii.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+                mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_DATA;
+                mii.fType = MFT_OWNERDRAW;
+                mii.fState = MFS_DISABLED;
+                mii.wID = (CMD_QUOTA_ROW_BASE + idx) as u32;
+                mii.dwItemData = idx;
+                InsertMenuItemW(menu, u32::MAX, 1, &mii);
+            }
+        }
+    }
+
+    fn format_account_header_label(
+        a: &app_core::AccountRecord,
+        is_cur: bool,
+        quotas: &QuotaCacheFile,
+    ) -> String {
+        let email_part = truncate_chars(&a.email, 28);
+        let tier_part = quotas
+            .get(&a.email)
+            .and_then(|q| q.tier_badge())
+            .map(|t| format!("  [{t}]"))
+            .unwrap_or_default();
+        escape_menu_label(&format!(
+            "{}#{} {}{}",
+            if is_cur { "★ " } else { "   " },
+            a.index,
+            email_part,
+            tier_part
+        ))
+    }
+
+    fn format_account_menu_label(
+        a: &app_core::AccountRecord,
+        is_cur: bool,
+        quotas: &QuotaCacheFile,
+        is_zh: bool,
+        now_ts: i64,
+    ) -> String {
+        let email_part = truncate_chars(&a.email, 26);
+        let q_part = match quotas.get(&a.email) {
+            Some(q) => q.dual_window_summary(is_zh, now_ts),
+            None => {
+                if is_zh {
+                    "[未拉取额度]".into()
+                } else {
+                    "[No Quota]".into()
+                }
+            }
+        };
+        escape_menu_label(&format!(
+            "{}#{} {}  {}",
+            if is_cur { "★ " } else { "   " },
+            a.index,
+            email_part,
+            q_part
+        ))
     }
 
     unsafe fn fill_nid(hwnd: HWND, hicon: HICON, tip_text: &str) -> NOTIFYICONDATAW {
@@ -790,6 +1291,7 @@ mod win_tray {
         rt: Arc<TrayRuntime>,
         clear_action_busy: bool,
         clear_refresh: bool,
+        clear_quota_refresh: bool,
     }
 
     impl Drop for WorkerGuard {
@@ -799,6 +1301,11 @@ mod win_tray {
             }
             if self.clear_refresh {
                 self.rt.refresh_in_flight.store(false, Ordering::Release);
+            }
+            if self.clear_quota_refresh {
+                self.rt
+                    .quota_refresh_in_flight
+                    .store(false, Ordering::Release);
             }
             self.rt.active_workers.fetch_sub(1, Ordering::AcqRel);
         }
@@ -824,6 +1331,7 @@ mod win_tray {
                 rt: Arc::clone(&rt),
                 clear_action_busy: false,
                 clear_refresh: true,
+                clear_quota_refresh: false,
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let fresh = sample_tray_snapshot(&rt.paths, true);
@@ -841,6 +1349,68 @@ mod win_tray {
                         PostMessageW(hwnd_raw as HWND, WM_TRAY_REFRESH, 0, 0);
                     }
                 }
+            }
+        });
+    }
+
+    fn maybe_trigger_background_quota_refresh() {
+        let Some(rt) = TRAY_RT.get().cloned() else {
+            return;
+        };
+        if rt.shutting_down.load(Ordering::Acquire)
+            || rt.action_busy.load(Ordering::Acquire)
+            || rt.hwnd.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let snap = rt
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let interval = snap.cfg.quota.auto_refresh_interval_mins;
+        if interval == 0 || snap.accounts.accounts.is_empty() {
+            return;
+        }
+        if snap.proxy.client.route_state != RouteState::On || !snap.proxy.mixed_port_open {
+            return;
+        }
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if snap.quotas.is_batch_fresh(interval, now_ms) {
+            return;
+        }
+        if rt
+            .quota_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        rt.active_workers.fetch_add(1, Ordering::AcqRel);
+        std::thread::spawn(move || {
+            let _guard = WorkerGuard {
+                rt: Arc::clone(&rt),
+                clear_action_busy: false,
+                clear_refresh: false,
+                clear_quota_refresh: true,
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let cfg = AppConfig::load_or_default(&rt.paths).unwrap_or_default();
+                let sec = SecretStore::load_or_default(&rt.paths).unwrap_or_default();
+                if let Ok(rep) = refresh_all_accounts_quota(&rt.paths, &cfg, &sec, false)
+                    && !rep.skipped_by_dedup
+                {
+                    app_core::append_runtime_log(
+                        &rt.paths,
+                        &format!(
+                            "INFO tray auto quota refresh: refreshed={} skipped={} failed={}",
+                            rep.refreshed, rep.skipped_inactive_exit, rep.failed
+                        ),
+                    );
+                }
+            }));
+            if !rt.shutting_down.load(Ordering::Acquire) {
+                trigger_background_refresh();
             }
         });
     }
@@ -868,6 +1438,14 @@ mod win_tray {
                 return;
             }
         };
+        runtime_core::write_current_tray_instance_record(&paths);
+        struct TrayRecordCleanup(AppPaths);
+        impl Drop for TrayRecordCleanup {
+            fn drop(&mut self) {
+                runtime_core::clear_current_tray_instance_record(&self.0);
+            }
+        }
+        let _record_cleanup = TrayRecordCleanup(paths.clone());
 
         // Fast initial snapshot (skips heavy patcher scan; full refresh runs immediately in background)
         let initial_snap = sample_tray_snapshot(&paths, false);
@@ -882,6 +1460,7 @@ mod win_tray {
             icons: StatusIconTable::create_all(),
             hwnd: AtomicUsize::new(0),
             refresh_in_flight: AtomicBool::new(false),
+            quota_refresh_in_flight: AtomicBool::new(false),
             action_busy: AtomicBool::new(false),
             active_workers: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -986,9 +1565,34 @@ mod win_tray {
                 }
                 0
             }
+            WM_MEASUREITEM => {
+                if lparam != 0 {
+                    let mis = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+                    if mis.CtlType == ODT_MENU {
+                        unsafe { measure_quota_row(hwnd, mis) };
+                        return 1;
+                    }
+                }
+                0
+            }
+            WM_DRAWITEM => {
+                if lparam != 0 {
+                    let dis = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                    if dis.CtlType == ODT_MENU {
+                        let row =
+                            MENU_QUOTA_ROWS.with(|slot| slot.borrow().get(dis.itemData).cloned());
+                        if let Some(r) = row {
+                            unsafe { draw_quota_row(dis, &r) };
+                            return 1;
+                        }
+                    }
+                }
+                0
+            }
             WM_TIMER => {
                 if wparam == TIMER_REFRESH_ID {
                     trigger_background_refresh();
+                    maybe_trigger_background_quota_refresh();
                 }
                 0
             }
@@ -1037,6 +1641,7 @@ mod win_tray {
         let empty_label = escape_menu_label(&format!("({})", i18n.text("common.empty")));
 
         unsafe {
+            MENU_QUOTA_ROWS.with(|slot| slot.borrow_mut().clear());
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
@@ -1157,55 +1762,144 @@ mod win_tray {
             });
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&ag_hdr).as_ptr());
 
-            // Quick account switch submenu (Antigravity-specific)
-            let acc_sub = CreatePopupMenu();
-            if !acc_sub.is_null() {
-                if snap.accounts.accounts.is_empty() {
+            let now_ts = chrono::Utc::now().timestamp();
+            let acc_count = snap.accounts.accounts.len();
+            let active_in_vault = snap
+                .accounts
+                .accounts
+                .iter()
+                .any(|a| snap.active_email.eq_ignore_ascii_case(&a.email));
+
+            // If active account is uncaptured (not in vault) or menu uses submenu (> 8 accounts),
+            // render active account header + colored GDI progress bars right at top of Antigravity Zone.
+            if (!active_in_vault || acc_count > INLINE_ACCOUNT_LIMIT)
+                && snap.active_email != "-"
+                && !snap.active_email.trim().is_empty()
+            {
+                let tier_str = snap
+                    .quotas
+                    .get(&snap.active_email)
+                    .and_then(|q| q.tier_badge())
+                    .map(|t| format!("  [{t}]"))
+                    .unwrap_or_default();
+                let hdr = escape_menu_label(&format!(
+                    "★ {}{}",
+                    truncate_chars(&snap.active_email, 28),
+                    tier_str
+                ));
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&hdr).as_ptr());
+                if let Some(active_q) = snap.quotas.get(&snap.active_email) {
+                    append_quota_bars_for_snapshot(menu, active_q, is_zh, now_ts);
+                } else {
+                    let no_q = if is_zh {
+                        "    暂无额度缓存（点击下方刷新全部账号额度）"
+                    } else {
+                        "    No cached quota (click Refresh All below)"
+                    };
                     AppendMenuW(
-                        acc_sub,
+                        menu,
                         MF_STRING | MF_GRAYED,
                         0,
-                        to_wide(&empty_label).as_ptr(),
+                        to_wide(&escape_menu_label(no_q)).as_ptr(),
                     );
-                } else {
-                    for (i, a) in snap
-                        .accounts
-                        .accounts
-                        .iter()
-                        .take(MAX_MENU_ITEMS)
-                        .enumerate()
-                    {
-                        let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
-                        let label = escape_menu_label(&format!(
-                            "{}#{} {}",
-                            if is_cur { "★ " } else { "   " },
-                            a.index,
-                            a.email
-                        ));
+                }
+            }
+
+            // Smart account list with real colored GDI progress bars:
+            // - 1..=4 accounts: EVERY account shows its clickable header + 5-Hour & Weekly GDI progress bars
+            // - 5..=8 accounts: active account shows full GDI progress bars; others show clickable full-text dual-window rows
+            // - > 8 (or empty): active account bars stay pinned above; full list collapses into Quick Switch submenu
+            if acc_count > 0 && acc_count <= INLINE_ACCOUNT_LIMIT {
+                for (i, a) in snap.accounts.accounts.iter().enumerate() {
+                    let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
+                    let show_bars = acc_count <= INLINE_BARS_ACCOUNT_LIMIT || is_cur;
+                    if show_bars {
+                        let label = format_account_header_label(a, is_cur, &snap.quotas);
                         AppendMenuW(
-                            acc_sub,
+                            menu,
+                            MF_STRING,
+                            CMD_ACCOUNT_BASE + i,
+                            to_wide(&label).as_ptr(),
+                        );
+                        if let Some(q) = snap.quotas.get(&a.email) {
+                            append_quota_bars_for_snapshot(menu, q, is_zh, now_ts);
+                        } else {
+                            let no_q = if is_zh {
+                                "    暂无额度缓存（点击下方刷新全部账号额度）"
+                            } else {
+                                "    No cached quota (click Refresh All below)"
+                            };
+                            AppendMenuW(
+                                menu,
+                                MF_STRING | MF_GRAYED,
+                                0,
+                                to_wide(&escape_menu_label(no_q)).as_ptr(),
+                            );
+                        }
+                    } else {
+                        let label =
+                            format_account_menu_label(a, is_cur, &snap.quotas, is_zh, now_ts);
+                        AppendMenuW(
+                            menu,
                             MF_STRING,
                             CMD_ACCOUNT_BASE + i,
                             to_wide(&label).as_ptr(),
                         );
                     }
-                    if snap.accounts.accounts.len() > MAX_MENU_ITEMS {
-                        let extra = snap.accounts.accounts.len() - MAX_MENU_ITEMS;
-                        let more = if is_zh {
-                            format!("（还有 {extra} 个账号 — 请打开控制台管理）")
-                        } else {
-                            format!("(+{extra} more — open Console)")
-                        };
-                        AppendMenuW(acc_sub, MF_STRING | MF_GRAYED, 0, to_wide(&more).as_ptr());
-                    }
                 }
-                AppendMenuW(
-                    menu,
-                    MF_POPUP,
-                    acc_sub as usize,
-                    to_wide(&escape_menu_label(i18n.text("tray.switch_account"))).as_ptr(),
-                );
+            } else {
+                let acc_sub = CreatePopupMenu();
+                if !acc_sub.is_null() {
+                    if snap.accounts.accounts.is_empty() {
+                        AppendMenuW(
+                            acc_sub,
+                            MF_STRING | MF_GRAYED,
+                            0,
+                            to_wide(&empty_label).as_ptr(),
+                        );
+                    } else {
+                        for (i, a) in snap
+                            .accounts
+                            .accounts
+                            .iter()
+                            .take(MAX_MENU_ITEMS)
+                            .enumerate()
+                        {
+                            let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
+                            let label =
+                                format_account_menu_label(a, is_cur, &snap.quotas, is_zh, now_ts);
+                            AppendMenuW(
+                                acc_sub,
+                                MF_STRING,
+                                CMD_ACCOUNT_BASE + i,
+                                to_wide(&label).as_ptr(),
+                            );
+                        }
+                        if snap.accounts.accounts.len() > MAX_MENU_ITEMS {
+                            let extra = snap.accounts.accounts.len() - MAX_MENU_ITEMS;
+                            let more = if is_zh {
+                                format!("（还有 {extra} 个账号 — 请打开控制台管理）")
+                            } else {
+                                format!("(+{extra} more — open Console)")
+                            };
+                            AppendMenuW(acc_sub, MF_STRING | MF_GRAYED, 0, to_wide(&more).as_ptr());
+                        }
+                    }
+                    AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        acc_sub as usize,
+                        to_wide(&escape_menu_label(i18n.text("tray.switch_account"))).as_ptr(),
+                    );
+                }
             }
+
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_REFRESH_QUOTAS,
+                to_wide(&escape_menu_label(i18n.text("tray.refresh_quotas"))).as_ptr(),
+            );
 
             AppendMenuW(
                 menu,
@@ -1248,6 +1942,7 @@ mod win_tray {
             // KB135788: post WM_NULL so next right-click dismisses properly
             PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
+            MENU_QUOTA_ROWS.with(|slot| slot.borrow_mut().clear());
 
             if cmd != 0 {
                 handle_tray_command(hwnd, cmd, rt, snap);
@@ -1286,6 +1981,7 @@ mod win_tray {
                     rt: Arc::clone(&rt),
                     clear_action_busy: true,
                     clear_refresh: false,
+                    clear_quota_refresh: false,
                 };
                 let paths = rt.paths.clone();
                 let data_dir = rt.custom_data_dir.clone();
@@ -1444,6 +2140,45 @@ mod win_tray {
                     }
                 });
             }
+            CMD_REFRESH_QUOTAS => {
+                spawn_guarded_action(rt, move |paths, _| {
+                    let cfg = match AppConfig::load_or_default(&paths) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return TrayOutcome::Error(
+                                "AgDeck".into(),
+                                format!("Failed to load config: {e}"),
+                            );
+                        }
+                    };
+                    let sec = match SecretStore::load_or_default(&paths) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return TrayOutcome::Error(
+                                "AgDeck".into(),
+                                format!("Failed to load secrets: {e}"),
+                            );
+                        }
+                    };
+                    match refresh_all_accounts_quota(&paths, &cfg, &sec, true) {
+                        Ok(r) => {
+                            let msg = if is_zh {
+                                format!(
+                                    "额度刷新完成：成功 {} 个，跳过 {} 个（绑定未连出口），失败 {} 个。",
+                                    r.refreshed, r.skipped_inactive_exit, r.failed
+                                )
+                            } else {
+                                format!(
+                                    "Quota refresh complete: {} updated, {} skipped (inactive exit), {} failed.",
+                                    r.refreshed, r.skipped_inactive_exit, r.failed
+                                )
+                            };
+                            TrayOutcome::Info("AgDeck".into(), msg)
+                        }
+                        Err(e) => TrayOutcome::Error("AgDeck".into(), e.to_string()),
+                    }
+                });
+            }
             CMD_LAUNCH_APP => {
                 spawn_guarded_action(rt, move |paths, data_dir| {
                     super::run_direct_launch(&paths, data_dir.as_deref(), "app", true);
@@ -1515,7 +2250,7 @@ mod win_tray {
                     });
                 }
             }
-            c if c >= CMD_ACCOUNT_BASE => {
+            c if (CMD_ACCOUNT_BASE..CMD_QUOTA_ROW_BASE).contains(&c) => {
                 let idx = c - CMD_ACCOUNT_BASE;
                 if let Some(acc) = snap.accounts.accounts.get(idx).cloned() {
                     let acc_email = acc.email;
@@ -1554,10 +2289,30 @@ mod win_tray {
                         match switch_account_fail_closed(&paths, &mut cfg, &sec, &acc_email, &opts)
                         {
                             Ok(r) => {
-                                let msg = if is_zh {
-                                    format!("已离线切换到账号 {}", r.email)
+                                let fresh_cache = QuotaCacheFile::load_or_default(&paths);
+                                let now_ts = chrono::Utc::now().timestamp();
+                                let q_tail = fresh_cache
+                                    .get(&r.email)
+                                    .map(|q| {
+                                        format!("\n\n{}", q.detailed_text_summary(is_zh, now_ts))
+                                    })
+                                    .or_else(|| {
+                                        r.quota_summary.as_deref().map(|s| format!("\n\n{s}"))
+                                    })
+                                    .unwrap_or_default();
+                                let mode_note = if r.hot_switched {
+                                    if is_zh {
+                                        "（无感热切）"
+                                    } else {
+                                        " (hot-switch)"
+                                    }
                                 } else {
-                                    format!("Switched account to {}", r.email)
+                                    ""
+                                };
+                                let msg = if is_zh {
+                                    format!("已切换到账号 {}{mode_note}{q_tail}", r.email)
+                                } else {
+                                    format!("Switched account to {}{mode_note}{q_tail}", r.email)
                                 };
                                 TrayOutcome::Info("AgDeck".into(), msg)
                             }

@@ -600,4 +600,32 @@ rules:
         }
         drop(listener);
     }
+
+    #[test]
+    fn ssh_tunnel_args_preserve_dynamic_forward_without_clear_all_forwardings() {
+        let mut exit = ExitProfile::default_ssh("vps-1", "VPS");
+        exit.host = "198.51.100.10".into();
+        exit.port = 2222;
+        exit.user = "root".into();
+        exit.local_port = 17891;
+        let args: Vec<String> = tunnel::build_ssh_tunnel_args(
+            std::path::Path::new("ssh-17891.log"),
+            std::path::Path::new("id_ed25519_la"),
+            &exit,
+            "198.51.100.10",
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("ClearAllForwardings=yes")),
+            "ClearAllForwardings=yes clears OpenSSH CLI -D dynamic forwarding!"
+        );
+        assert!(args.iter().any(|a| a == "-D"));
+        assert!(args.iter().any(|a| a == "127.0.0.1:17891"));
+        assert!(args.iter().any(|a| a == "ControlMaster=no"));
+        assert!(args.iter().any(|a| a == "ControlPath=none"));
+    }
 }

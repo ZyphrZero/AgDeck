@@ -243,3 +243,24 @@ pub fn force_kill_image(image_name_no_ext: &str, wait_secs: u64) -> bool {
         wait_secs,
     )
 }
+
+/// Wait up to `wait_secs` for the Antigravity APP supervisor to respawn a fresh `language_server`
+/// process whose PID is not in `excluded_pids`. Returns `false` if GUI exited or timeout expired.
+pub fn wait_for_language_server_respawn_excluding(
+    app_exe: Option<&Path>,
+    wait_secs: u64,
+    excluded_pids: &[u32],
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(wait_secs);
+    while Instant::now() < deadline {
+        if find_app_gui_pids(app_exe).is_empty() {
+            return false;
+        }
+        let current = find_app_language_server_pids(app_exe);
+        if current.iter().any(|pid| !excluded_pids.contains(pid)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    false
+}

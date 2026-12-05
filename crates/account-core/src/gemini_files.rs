@@ -57,9 +57,12 @@ fn build_updated_google_accounts_json(existing_path: &Path, new_active: &str) ->
     }))?)
 }
 
-/// Write the 4 shared `~/.gemini/*` credential files (effective for APP, CLI `agy`, and IDE 2.9+ bundled backend).
-/// Preserves existing `"old"` history in `google_accounts.json` and strictly never touches IDE `state.vscdb`,
-/// `storage.json`, or any device fingerprint.
+/// Write shared `~/.gemini/*` credential files (effective for APP, CLI `agy`, and IDE 2.9+ bundled backend):
+/// 1. `~/.gemini/jetski-standalone-oauth-token`
+/// 2. `~/.gemini/antigravity/antigravity-oauth-token` (when `~/.gemini/antigravity/` exists — Hub 2.x fallback)
+/// 3. `~/.gemini/antigravity-cli/antigravity-oauth-token`
+/// 4. `~/.gemini/oauth_creds.json`
+/// 5. `~/.gemini/google_accounts.json` (preserves `"old"` history)
 pub fn write_gemini_files(
     acc: &AccountRecord,
     home_override: Option<&Path>,
@@ -72,19 +75,33 @@ pub fn write_gemini_files(
     let agy_dir = gemini_dir.join("antigravity-cli");
     let payload = Zeroizing::new(build_keyring_payload(acc));
 
+    let mut written = Vec::with_capacity(5);
+
     let standalone = gemini_dir.join("jetski-standalone-oauth-token");
     atomic_write_bytes(&standalone, payload.as_bytes(), true)?;
+    written.push(standalone);
+
+    // Sync Hub desktop 2.x fallback credential file if `~/.gemini/antigravity/` already exists.
+    let hub_app_dir = gemini_dir.join("antigravity");
+    if hub_app_dir.is_dir() {
+        let hub_token = hub_app_dir.join("antigravity-oauth-token");
+        atomic_write_bytes(&hub_token, payload.as_bytes(), true)?;
+        written.push(hub_token);
+    }
 
     let agy_token = agy_dir.join("antigravity-oauth-token");
     atomic_write_bytes(&agy_token, payload.as_bytes(), true)?;
+    written.push(agy_token);
 
     let oauth_creds = gemini_dir.join("oauth_creds.json");
     let oauth_json = Zeroizing::new(build_oauth_creds_json(acc));
     atomic_write_bytes(&oauth_creds, oauth_json.as_bytes(), true)?;
+    written.push(oauth_creds);
 
     let google_accounts = gemini_dir.join("google_accounts.json");
     let ga_json = build_updated_google_accounts_json(&google_accounts, &acc.email)?;
     atomic_write_bytes(&google_accounts, ga_json.as_bytes(), true)?;
+    written.push(google_accounts);
 
-    Ok(vec![standalone, agy_token, oauth_creds, google_accounts])
+    Ok(written)
 }

@@ -4,13 +4,14 @@ pub mod state;
 use crate::theme::{THEME_IDS, UiStyle};
 use crate::tui::state::{
     AccountsItem, ExitFormState, ExitsItem, HitAction, InputKind, LaunchItem, OAuthFormState,
-    Overlay, PaneFocus, Section, SettingsItem, TuiState,
+    OAuthLoginWaitState, Overlay, PaneFocus, Section, SettingsItem, TuiState,
 };
 use crate::{target_override_for, target_patch_overrides};
 use anyhow::{Result, bail};
 use app_core::crypto::exit_socks_pass_key;
 use app_core::{
-    AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, I18n, OAuthClientKind, SecretStore,
+    AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, I18n, OAuthClientKind, QuotaCacheFile,
+    SecretStore,
 };
 use base64::Engine;
 use crossterm::event::{
@@ -22,16 +23,17 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use patcher_core::{PatchCache, TargetInspection, TargetKind};
-use proxy_core::{ExitLinkState, ProxyLiveSnapshot, sample_live_status};
+use proxy_core::{ExitLinkState, ProxyLiveSnapshot, RouteState, sample_live_status};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::Rect;
 use runtime_core::{
-    LaunchOptions, LaunchTarget, PatchOp, PowertoolsStatus, SwitchOptions, TrayStatus,
-    create_desktop_shortcut_at, ensure_tray_started, inspect_tray_status, launch_gui_target,
-    remove_desktop_shortcut, restore_keyring_backup_safe, run_patch_with_ondemand_uac,
-    set_tray_autostart, stop_tray_helper, switch_account_fail_closed, sync_powertools_proxy,
-    verify_fail_closed_gate,
+    LaunchOptions, LaunchTarget, PatchOp, PowertoolsStatus, SwitchOptions, TrayStartOutcome,
+    TrayStatus, create_desktop_shortcut_at, ensure_tray_started, find_antigravity_app_exe,
+    find_antigravity_ide_exe, inspect_tray_status, launch_gui_target, probe_single_account_ban,
+    refresh_all_accounts_quota, refresh_single_account_quota, remove_desktop_shortcut,
+    restore_keyring_backup_safe, run_patch_with_ondemand_uac, set_tray_autostart, stop_tray_helper,
+    switch_account_fail_closed, sync_powertools_proxy, verify_fail_closed_gate,
 };
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -48,6 +50,11 @@ enum BgMessage {
         email: Option<String>,
         powertools: PowertoolsStatus,
         tray_status: TrayStatus,
+        quotas: QuotaCacheFile,
+    },
+    QuotaUpdated {
+        cache: QuotaCacheFile,
+        log_line: Option<String>,
     },
     PatchRefresh {
         targets: Vec<TargetInspection>,
@@ -113,11 +120,19 @@ pub fn run_tui(
 
     if state.config.ui.auto_start_tray {
         match ensure_tray_started(&state.paths, state.custom_data_dir.as_deref(), true) {
-            Ok(true) => {
+            Ok(TrayStartOutcome::Started) => {
                 state.tray_status.running = true;
-                state.push_log("[OK] Auto-started Windows system tray icon (agdeck-tray.exe)");
+                state.tray_status.running_outdated = false;
+                state.push_log("[OK] Auto-started Windows system tray icon");
             }
-            Ok(false) => {
+            Ok(TrayStartOutcome::ReplacedOutdated) => {
+                state.tray_status.running = true;
+                state.tray_status.running_outdated = false;
+                state.push_log(
+                    "[OK] Auto-replaced outdated Windows system tray icon with current build",
+                );
+            }
+            Ok(TrayStartOutcome::AlreadyUpToDate) => {
                 state.tray_status = inspect_tray_status(&state.paths);
             }
             Err(e) => {
@@ -167,9 +182,11 @@ fn event_loop(
 ) -> Result<()> {
     let mut last_local_poll = Instant::now();
     let mut last_remote_poll = Instant::now() - Duration::from_secs(12);
+    let mut last_quota_check = Instant::now() - Duration::from_secs(10);
     let mut last_spinner_tick = Instant::now();
     let mut needs_redraw = true;
     let poll_inflight = Arc::new(AtomicBool::new(false));
+    let quota_poll_inflight = Arc::new(AtomicBool::new(false));
 
     while !st.should_quit {
         while let Ok(msg) = rx.try_recv() {
@@ -182,6 +199,7 @@ fn event_loop(
                     email,
                     powertools,
                     tray_status,
+                    quotas,
                 } => {
                     if poll_gen >= st.poll_gen {
                         let mut next_snap = *snap;
@@ -205,6 +223,7 @@ fn event_loop(
                         st.active_keyring_email = email;
                         st.powertools = Some(powertools);
                         st.tray_status = tray_status;
+                        st.quotas = quotas;
                         if st.status_banner == "Refreshing status..."
                             || st.status_banner == "正在刷新状态..."
                         {
@@ -215,6 +234,12 @@ fn event_loop(
                         && let Some(req_remote) = st.pending_refresh.take()
                     {
                         request_status_refresh(st, tx, req_remote, &poll_inflight);
+                    }
+                }
+                BgMessage::QuotaUpdated { cache, log_line } => {
+                    st.quotas = cache;
+                    if let Some(line) = log_line {
+                        st.push_log(line);
                     }
                 }
                 BgMessage::PatchRefresh { targets, banner } => {
@@ -249,6 +274,11 @@ fn event_loop(
                     {
                         st.live_proxy.exit_state = ExitLinkState::Listening;
                     }
+                    if matches!(st.overlay, Overlay::OAuthLoginWait(_)) {
+                        st.overlay = Overlay::None;
+                        st.oauth_manual_tx = None;
+                        st.oauth_cancel = None;
+                    }
                     let is_err = banner.starts_with("[ERR]");
                     st.status_banner = banner;
                     st.busy = false;
@@ -273,6 +303,9 @@ fn event_loop(
                         if let Ok(v) = account_core::load_vault(&st.paths) {
                             st.accounts = v;
                         }
+                        st.quotas = QuotaCacheFile::load_or_default(&st.paths);
+                        st.device_baseline_exists =
+                            account_core::load_device_baseline(&st.paths).is_some();
                         st.active_keyring_email = account_core::read_active_email();
                         st.app_shortcut = runtime_core::inspect_shortcut(LaunchTarget::App).ok();
                         st.ide_shortcut = runtime_core::inspect_shortcut(LaunchTarget::Ide).ok();
@@ -308,6 +341,56 @@ fn event_loop(
             } else if last_local_poll.elapsed() >= Duration::from_secs(2) {
                 last_local_poll = Instant::now();
                 request_status_refresh(st, tx, false, &poll_inflight);
+            }
+        }
+
+        // Periodic background multi-account quota refresh (strictly deduped across TUI & Tray via quota-cache.json,
+        // and only triggered when Fail-Closed gate is healthy).
+        if !st.busy
+            && !quota_poll_inflight.load(Ordering::Acquire)
+            && last_quota_check.elapsed() >= Duration::from_secs(15)
+        {
+            last_quota_check = Instant::now();
+            let interval = st.config.quota.auto_refresh_interval_mins;
+            let gate_healthy = st.live_proxy.client.route_state == RouteState::On
+                && st.live_proxy.mixed_port_open
+                && matches!(
+                    st.live_proxy.exit_state,
+                    ExitLinkState::Listening | ExitLinkState::Connected
+                );
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if interval > 0
+                && gate_healthy
+                && !st.accounts.accounts.is_empty()
+                && !st.quotas.is_batch_fresh(interval, now_ms)
+                && quota_poll_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let paths = st.paths.clone();
+                let cfg = st.config.clone();
+                let sec = st.secrets.clone();
+                let tx_q = tx.clone();
+                let flag = Arc::clone(&quota_poll_inflight);
+                std::thread::spawn(move || {
+                    let _reset = InflightResetGuard(flag);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        refresh_all_accounts_quota(&paths, &cfg, &sec, false)
+                    }));
+                    drop(_reset);
+                    if let Ok(Ok(rep)) = res
+                        && !rep.skipped_by_dedup
+                    {
+                        let summary = format!(
+                            "[OK] Auto-refreshed quotas (ok={}, skipped={}, failed={})",
+                            rep.refreshed, rep.skipped_inactive_exit, rep.failed
+                        );
+                        let _ = tx_q.send(BgMessage::QuotaUpdated {
+                            cache: rep.cache,
+                            log_line: Some(summary),
+                        });
+                    }
+                });
             }
         }
 
@@ -394,10 +477,11 @@ fn request_status_refresh(
                 cfg.targets.force_http1,
             );
             let tray_status = inspect_tray_status(&paths);
-            (snap, email, powertools, tray_status)
+            let quotas = QuotaCacheFile::load_or_default(&paths);
+            (snap, email, powertools, tray_status, quotas)
         }));
         drop(_reset);
-        if let Ok((snap, email, powertools, tray_status)) = res {
+        if let Ok((snap, email, powertools, tray_status, quotas)) = res {
             let _ = tx.send(BgMessage::StatusRefresh {
                 poll_gen,
                 probe_remote,
@@ -405,6 +489,7 @@ fn request_status_refresh(
                 email,
                 powertools,
                 tray_status,
+                quotas,
             });
         } else {
             let _ = tx.send(BgMessage::LogLine(
@@ -667,6 +752,10 @@ fn handle_mouse(
     if !matches!(st.overlay, Overlay::None) {
         match action {
             HitAction::CloseOverlay => {
+                if matches!(st.overlay, Overlay::OAuthLoginWait(_)) {
+                    cancel_oauth_login_wait(st);
+                    return;
+                }
                 if let Overlay::ThemeDrawer {
                     prev_theme,
                     prev_style,
@@ -756,12 +845,43 @@ fn handle_mouse(
             HitAction::FormSubmit => match st.overlay.clone() {
                 Overlay::ExitForm(form) => submit_exit_form(st, form, tx, poll_inflight),
                 Overlay::OAuthForm(form) => submit_oauth_form(st, form),
+                Overlay::OAuthLoginWait(_) => submit_oauth_wait_manual(st),
                 Overlay::Input { kind, value, .. } => {
                     st.overlay = Overlay::None;
                     submit_input_modal(st, kind, value, tx, poll_inflight);
                 }
                 _ => {}
             },
+            HitAction::OAuthCopyUrl => {
+                if let Overlay::OAuthLoginWait(w) = &st.overlay {
+                    let url = w.auth_url.clone();
+                    st.status_banner = if copy_clipboard_best_effort(&url) {
+                        if st.is_zh() {
+                            "[OK] 已复制 OAuth 授权链接到剪贴板".into()
+                        } else {
+                            "[OK] Copied OAuth authorization URL to clipboard".into()
+                        }
+                    } else {
+                        "[WARN] Clipboard busy (OSC 52 emitted)".into()
+                    };
+                }
+            }
+            HitAction::OAuthOpenBrowser => {
+                if let Overlay::OAuthLoginWait(w) = &st.overlay {
+                    let ok = account_core::open_browser_safe(&w.auth_url);
+                    st.status_banner = if ok {
+                        if st.is_zh() {
+                            "[OK] 已重新拉起默认浏览器打开授权页".into()
+                        } else {
+                            "[OK] Re-opened authorization URL in browser".into()
+                        }
+                    } else if st.is_zh() {
+                        "[WARN] 无法拉起浏览器，请复制上方链接手动打开".into()
+                    } else {
+                        "[WARN] Failed to launch browser; copy the URL above manually".into()
+                    };
+                }
+            }
             HitAction::ReportCopy => {
                 if let Overlay::ReportView { lines, .. } = &st.overlay {
                     let joined = lines.join("\n");
@@ -876,7 +996,12 @@ fn handle_mouse(
                 Section::Accounts => {
                     matches!(
                         st.accounts_items().get(idx),
-                        Some(AccountsItem::HotSwitchToggle)
+                        Some(
+                            AccountsItem::HotSwitchToggle
+                                | AccountsItem::AutoRefreshCycle
+                                | AccountsItem::SortModeCycle
+                                | AccountsItem::DeviceRestoreBaseline
+                        )
                     ) || prev == idx
                 }
                 Section::Patcher => prev == idx,
@@ -974,6 +1099,15 @@ fn activate_current_list_item(
             Some(AccountsItem::HotSwitchToggle) => {
                 dispatch_command(st, "launch.hot_switch", tx, poll_inflight)
             }
+            Some(AccountsItem::AutoRefreshCycle) => {
+                dispatch_command(st, "account.cycle_refresh_interval", tx, poll_inflight)
+            }
+            Some(AccountsItem::SortModeCycle) => {
+                dispatch_command(st, "account.cycle_sort", tx, poll_inflight)
+            }
+            Some(AccountsItem::DeviceRestoreBaseline) => {
+                dispatch_command(st, "account.device.restore", tx, poll_inflight)
+            }
             None => {}
         },
         Section::Patcher => dispatch_command(st, "patch.apply", tx, poll_inflight),
@@ -1023,6 +1157,10 @@ fn handle_key(
         }
         Overlay::OAuthForm(form) => {
             handle_oauth_form_key(st, key, form);
+            return;
+        }
+        Overlay::OAuthLoginWait(wait) => {
+            handle_oauth_wait_key(st, key, wait);
             return;
         }
         Overlay::ReportView {
@@ -1452,8 +1590,27 @@ fn handle_key(
         },
         Section::Accounts => match key.code {
             KeyCode::Enter => activate_current_list_item(st, tx, poll_inflight),
+            KeyCode::Char('f') => dispatch_command(st, "account.refresh_quota", tx, poll_inflight),
+            KeyCode::Char('F') => {
+                dispatch_command(st, "account.refresh_all_quota", tx, poll_inflight)
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                dispatch_command(st, "account.probe_ban", tx, poll_inflight)
+            }
             KeyCode::Char('a') => dispatch_command(st, "account.login.personal", tx, poll_inflight),
             KeyCode::Char('A') => dispatch_command(st, "account.login.gcp", tx, poll_inflight),
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                dispatch_command(st, "account.import_token", tx, poll_inflight)
+            }
+            KeyCode::Char('d') => dispatch_command(st, "account.device.regen", tx, poll_inflight),
+            KeyCode::Char('D') => dispatch_command(st, "account.device.capture", tx, poll_inflight),
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                dispatch_command(st, "account.copy_action_url", tx, poll_inflight)
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                dispatch_command(st, "account.switch_offline", tx, poll_inflight)
+            }
+            KeyCode::Char('s') => dispatch_command(st, "account.cycle_sort", tx, poll_inflight),
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 dispatch_command(st, "account.capture", tx, poll_inflight)
             }
@@ -1825,6 +1982,258 @@ fn submit_oauth_form(st: &mut TuiState, mut form: OAuthFormState) {
     }
 }
 
+fn cancel_oauth_login_wait(st: &mut TuiState) {
+    if let Some(cancel) = st.oauth_cancel.take() {
+        cancel.store(true, Ordering::Release);
+    }
+    st.oauth_manual_tx = None;
+    st.overlay = Overlay::None;
+    st.status_banner = if st.is_zh() {
+        "已取消 OAuth 登录".into()
+    } else {
+        "Cancelled OAuth login".into()
+    };
+}
+
+fn submit_oauth_wait_manual(st: &mut TuiState) {
+    let Overlay::OAuthLoginWait(mut wait) = st.overlay.clone() else {
+        return;
+    };
+    if wait.submitting {
+        return;
+    }
+    let raw = wait.manual_input.trim().to_string();
+    if raw.is_empty() {
+        wait.error = Some(if st.is_zh() {
+            "请先粘贴浏览器回调完整链接（http://127.0.0.1:...）或授权 code".into()
+        } else {
+            "Paste the redirected callback URL (http://127.0.0.1:...) or bare code first".into()
+        });
+        st.overlay = Overlay::OAuthLoginWait(wait);
+        return;
+    }
+    if let Err(e) = account_core::extract_code_from_manual_input(&raw, &wait.expected_state) {
+        wait.error = Some(e.to_string());
+        st.overlay = Overlay::OAuthLoginWait(wait);
+        return;
+    }
+    if let Some(tx_m) = st.oauth_manual_tx.take() {
+        let _ = tx_m.send(raw);
+        wait.submitting = true;
+        wait.error = None;
+        st.overlay = Overlay::OAuthLoginWait(wait);
+        st.status_banner = if st.is_zh() {
+            "已提交回调授权码，正在经本地代理换取令牌...".into()
+        } else {
+            "Submitted authorization code; exchanging token via proxy...".into()
+        };
+    }
+}
+
+fn handle_oauth_wait_key(st: &mut TuiState, key: KeyEvent, mut wait: OAuthLoginWaitState) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('u') {
+        st.status_banner = if copy_clipboard_best_effort(&wait.auth_url) {
+            if st.is_zh() {
+                "[OK] 已复制 OAuth 授权链接到剪贴板".into()
+            } else {
+                "[OK] Copied OAuth authorization URL to clipboard".into()
+            }
+        } else {
+            "[WARN] Clipboard busy (OSC 52 emitted)".into()
+        };
+        st.overlay = Overlay::OAuthLoginWait(wait);
+        return;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('o') {
+        let _ = account_core::open_browser_safe(&wait.auth_url);
+        st.status_banner = if st.is_zh() {
+            "[OK] 已重新拉起默认浏览器打开授权页".into()
+        } else {
+            "[OK] Re-opened authorization URL in browser".into()
+        };
+        st.overlay = Overlay::OAuthLoginWait(wait);
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            cancel_oauth_login_wait(st);
+        }
+        KeyCode::Enter => {
+            st.overlay = Overlay::OAuthLoginWait(wait);
+            submit_oauth_wait_manual(st);
+        }
+        KeyCode::Backspace => {
+            if !wait.submitting {
+                wait.manual_input.pop();
+                wait.error = None;
+            }
+            st.overlay = Overlay::OAuthLoginWait(wait);
+        }
+        KeyCode::Char(c) if !is_ctrl_shortcut_without_alt(key.modifiers) => {
+            if !wait.submitting {
+                wait.manual_input.push(c);
+                wait.error = None;
+            }
+            st.overlay = Overlay::OAuthLoginWait(wait);
+        }
+        _ => {
+            st.overlay = Overlay::OAuthLoginWait(wait);
+        }
+    }
+}
+
+fn start_interactive_oauth_login(st: &mut TuiState, kind: OAuthClientKind, tx: &Sender<BgMessage>) {
+    let is_zh = st.is_zh();
+    let verified_port = match verify_fail_closed_gate(&st.paths, &st.config) {
+        Ok(p) => p,
+        Err(e) => {
+            let msg = format!("[ERR] 防漏门控已拦截登录: {e}");
+            st.push_log(msg.clone());
+            st.status_banner = msg;
+            st.logs_expanded = true;
+            return;
+        }
+    };
+    let creds = match account_core::resolve_oauth_client(kind, &st.secrets) {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("[ERR] {e}");
+            st.push_log(msg.clone());
+            st.status_banner = msg;
+            return;
+        }
+    };
+    let session = match account_core::PreparedOAuthSession::start(kind, creds) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("[ERR] {e}");
+            st.push_log(msg.clone());
+            st.status_banner = msg;
+            return;
+        }
+    };
+
+    let browser_opened = session.open_browser();
+    let auth_url = session.auth_url.clone();
+    let redirect_uri = session.redirect_uri.clone();
+    let expected_state = session.state.clone();
+    st.push_log(format!(
+        "OAuth login ({}) started (callback {redirect_uri}, browser_opened={browser_opened})",
+        kind.as_str()
+    ));
+
+    let (manual_tx, manual_rx) = mpsc::channel::<String>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.oauth_manual_tx = Some(manual_tx);
+    st.oauth_cancel = Some(Arc::clone(&cancel));
+    st.overlay = Overlay::OAuthLoginWait(OAuthLoginWaitState {
+        kind,
+        auth_url,
+        redirect_uri,
+        expected_state,
+        manual_input: String::new(),
+        submitting: false,
+        error: None,
+    });
+    st.busy = true;
+    st.busy_label = format!("account.login.{}", kind.as_str());
+    st.status_banner = if is_zh {
+        "正在等待浏览器授权回调（也可直接粘贴回调链接 / code）...".into()
+    } else {
+        "Waiting for browser OAuth callback (or paste callback URL / code)...".into()
+    };
+
+    let paths = st.paths.clone();
+    let cfg_snapshot = st.config.clone();
+    let sec_snapshot = st.secrets.clone();
+    let tx_bg = tx.clone();
+    std::thread::spawn(move || {
+        let tx_panic = tx_bg.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut logs = Vec::new();
+            let proxy_url = format!("http://127.0.0.1:{verified_port}");
+            let banner = match session
+                .wait_for_code(300, Some(&manual_rx), Some(&cancel))
+                .and_then(|code| session.exchange_code(&code, &proxy_url))
+            {
+                Ok(rec) => (|| -> Result<String> {
+                    let saved = {
+                        let _lock = app_core::acquire_process_lock(&paths)?;
+                        let mut store = account_core::load_vault(&paths)?;
+                        let saved = store.upsert_and_get(rec).clone();
+                        account_core::save_vault(&paths, &store)?;
+                        saved
+                    };
+                    logs.push(format!(
+                        "[OK] Saved account #{} ({}) into DPAPI vault",
+                        saved.index, saved.email
+                    ));
+                    if saved.refresh_token.is_none() {
+                        logs.push("[WARN] 本次授权未返回 refresh_token".into());
+                    }
+                    let q_note = match refresh_single_account_quota(
+                        &paths,
+                        &cfg_snapshot,
+                        &sec_snapshot,
+                        &saved.email,
+                    ) {
+                        Ok(snap) => {
+                            let s = snap.dual_window_summary(is_zh, chrono::Utc::now().timestamp());
+                            logs.push(format!("[OK] Initial quota for {}: {s}", saved.email));
+                            format!(" ({s})")
+                        }
+                        Err(e) => {
+                            logs.push(format!("[WARN] Initial quota skipped: {e}"));
+                            String::new()
+                        }
+                    };
+                    Ok(if is_zh {
+                        format!("[OK] 已登录并保存 {}{q_note}", saved.email)
+                    } else {
+                        format!("[OK] Logged in & saved {}{q_note}", saved.email)
+                    })
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] Vault save failed: {e}"));
+                    format!("[ERR] {e}")
+                }),
+                Err(e) => {
+                    if cancel.load(Ordering::Acquire) {
+                        if is_zh {
+                            "已取消 OAuth 登录".into()
+                        } else {
+                            "Cancelled OAuth login".into()
+                        }
+                    } else {
+                        logs.push(format!("[ERR] {e}"));
+                        format!("[ERR] {e}")
+                    }
+                }
+            };
+            BgMessage::TaskDone {
+                banner,
+                logs,
+                reload_config_and_vault: true,
+                patch_targets: None,
+                clear_probe_failed: false,
+                report: None,
+            }
+        }));
+        let msg = match outcome {
+            Ok(done) => done,
+            Err(_) => BgMessage::TaskDone {
+                banner: "[ERR] OAuth background task panicked unexpectedly".into(),
+                logs: vec!["[ERR] OAuth background task panicked unexpectedly".into()],
+                reload_config_and_vault: true,
+                patch_targets: None,
+                clear_probe_failed: false,
+                report: None,
+            },
+        };
+        let _ = tx_panic.send(msg);
+    });
+}
+
 fn handle_palette_key(
     st: &mut TuiState,
     key: KeyEvent,
@@ -1993,6 +2402,117 @@ fn submit_input_modal(
                 }
             }
         }
+        InputKind::ImportRefreshToken => {
+            if val.is_empty() {
+                st.status_banner = if st.is_zh() {
+                    "[ERR] Refresh Token 不能为空".into()
+                } else {
+                    "[ERR] Refresh Token cannot be empty".into()
+                };
+                return;
+            }
+            let verified_port = match verify_fail_closed_gate(&st.paths, &st.config) {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = format!("[ERR] 防漏门控已拦截导入: {e}");
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                    st.logs_expanded = true;
+                    return;
+                }
+            };
+            let rt = val.to_string();
+            let paths = st.paths.clone();
+            let cfg_snapshot = st.config.clone();
+            let sec_snapshot = st.secrets.clone();
+            let is_zh = st.is_zh();
+            let tx_bg = tx.clone();
+            st.busy = true;
+            st.busy_label = "account.import_token".into();
+            st.push_log("Importing account from refresh_token strictly via local proxy...");
+            std::thread::spawn(move || {
+                let tx_panic = tx_bg.clone();
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut logs = Vec::new();
+                    let proxy_url = format!("http://127.0.0.1:{verified_port}");
+                    let banner = match account_core::import_account_from_refresh_token(
+                        &rt,
+                        OAuthClientKind::Personal,
+                        &sec_snapshot,
+                        &proxy_url,
+                    ) {
+                        Ok(rec) => (|| -> Result<String> {
+                            let saved = {
+                                let _lock = app_core::acquire_process_lock(&paths)?;
+                                let mut store = account_core::load_vault(&paths)?;
+                                let saved = store.upsert_and_get(rec).clone();
+                                account_core::save_vault(&paths, &store)?;
+                                saved
+                            };
+                            logs.push(format!(
+                                "[OK] Imported #{} ({}, {}) into DPAPI vault",
+                                saved.index,
+                                saved.email,
+                                saved.client_kind.as_str()
+                            ));
+                            let q_note = match refresh_single_account_quota(
+                                &paths,
+                                &cfg_snapshot,
+                                &sec_snapshot,
+                                &saved.email,
+                            ) {
+                                Ok(snap) => {
+                                    let s = snap
+                                        .dual_window_summary(is_zh, chrono::Utc::now().timestamp());
+                                    logs.push(format!(
+                                        "[OK] Initial quota for {}: {s}",
+                                        saved.email
+                                    ));
+                                    format!(" ({s})")
+                                }
+                                Err(e) => {
+                                    logs.push(format!("[WARN] Initial quota skipped: {e}"));
+                                    String::new()
+                                }
+                            };
+                            Ok(if is_zh {
+                                format!("[OK] 已导入账号 {}{q_note}", saved.email)
+                            } else {
+                                format!("[OK] Imported account {}{q_note}", saved.email)
+                            })
+                        })()
+                        .unwrap_or_else(|e| {
+                            logs.push(format!("[ERR] Vault save failed: {e}"));
+                            format!("[ERR] {e}")
+                        }),
+                        Err(e) => {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        }
+                    };
+                    BgMessage::TaskDone {
+                        banner,
+                        logs,
+                        reload_config_and_vault: true,
+                        patch_targets: None,
+                        clear_probe_failed: false,
+                        report: None,
+                    }
+                }));
+                let msg = match outcome {
+                    Ok(done) => done,
+                    Err(_) => BgMessage::TaskDone {
+                        banner: "[ERR] Import token task panicked unexpectedly".into(),
+                        logs: vec!["[ERR] Import token task panicked unexpectedly".into()],
+                        reload_config_and_vault: true,
+                        patch_targets: None,
+                        clear_probe_failed: false,
+                        report: None,
+                    },
+                };
+                let _ = tx_panic.send(msg);
+            });
+        }
         InputKind::SetMixedPort => {
             let parsed = if val.is_empty() || val == "0" {
                 None
@@ -2078,12 +2598,13 @@ fn dispatch_command(
             let want_start = match cmd_id {
                 "tray.start" => true,
                 "tray.stop" => false,
-                _ => !st.tray_status.running,
+                _ => !st.tray_status.running || st.tray_status.running_outdated,
             };
             if want_start {
                 match ensure_tray_started(&st.paths, st.custom_data_dir.as_deref(), true) {
-                    Ok(true) => {
+                    Ok(TrayStartOutcome::Started) => {
                         st.tray_status.running = true;
+                        st.tray_status.running_outdated = false;
                         let msg = if is_zh {
                             "[OK] 已启动任务栏系统托盘图标（右键菜单 / 双击打开控制台）"
                         } else {
@@ -2092,12 +2613,23 @@ fn dispatch_command(
                         st.push_log(msg);
                         st.status_banner = msg.into();
                     }
-                    Ok(false) => {
+                    Ok(TrayStartOutcome::ReplacedOutdated) => {
+                        st.tray_status.running = true;
+                        st.tray_status.running_outdated = false;
+                        let msg = if is_zh {
+                            "[OK] 已自动重启并更新任务栏托盘图标为当前版本"
+                        } else {
+                            "[OK] Replaced outdated system tray icon with current build"
+                        };
+                        st.push_log(msg);
+                        st.status_banner = msg.into();
+                    }
+                    Ok(TrayStartOutcome::AlreadyUpToDate) => {
                         st.tray_status = inspect_tray_status(&st.paths);
                         st.status_banner = if is_zh {
-                            "[OK] 系统托盘图标已在任务栏运行中".into()
+                            "[OK] 系统托盘图标已在任务栏运行中（已是最新版本）".into()
                         } else {
-                            "[OK] System tray icon is already running".into()
+                            "[OK] System tray icon is already running (up to date)".into()
                         };
                     }
                     Err(e) => {
@@ -2245,6 +2777,109 @@ fn dispatch_command(
             };
             return;
         }
+        "account.copy_action_url" => {
+            if let Some(url) = st
+                .selected_account_quota()
+                .and_then(|q| q.action_url())
+                .map(str::to_string)
+            {
+                st.status_banner = if copy_clipboard_best_effort(&url) {
+                    if is_zh {
+                        format!("[OK] 已复制验证/申诉链接: {url}")
+                    } else {
+                        format!("[OK] Copied action URL: {url}")
+                    }
+                } else {
+                    format!("[WARN] Clipboard busy (OSC 52 emitted for {url})")
+                };
+            } else {
+                st.status_banner = if is_zh {
+                    "当前选中账号没有需要处理的验证或申诉链接".into()
+                } else {
+                    "Selected account has no verification or appeal URL".into()
+                };
+            }
+            return;
+        }
+        "account.cycle_sort" => {
+            let next = st.config.quota.account_sort.next();
+            match update_config_locked(st, |cfg| {
+                cfg.quota.account_sort = next;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    st.clamp_selections();
+                    let label = match (next, is_zh) {
+                        (app_core::AccountSortMode::Index, true) => "按序号",
+                        (app_core::AccountSortMode::Quota, true) => "按剩余额度优先",
+                        (app_core::AccountSortMode::Tier, true) => "按订阅等级优先",
+                        (app_core::AccountSortMode::Index, false) => "Index",
+                        (app_core::AccountSortMode::Quota, false) => "Quota Desc",
+                        (app_core::AccountSortMode::Tier, false) => "Tier Priority",
+                    };
+                    st.status_banner = if is_zh {
+                        format!("[OK] 账号列表排序 -> {label}")
+                    } else {
+                        format!("[OK] Account sort -> {label}")
+                    };
+                }
+                Err(e) => st.status_banner = format!("[ERR] {e}"),
+            }
+            return;
+        }
+        "account.cycle_refresh_interval" => {
+            let next = match st.config.quota.auto_refresh_interval_mins {
+                0 => 5,
+                1..=5 => 10,
+                6..=10 => 15,
+                11..=15 => 30,
+                _ => 0,
+            };
+            match update_config_locked(st, |cfg| {
+                cfg.quota.auto_refresh_interval_mins = next;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let msg = if next == 0 {
+                        if is_zh {
+                            "[OK] 后台定时额度刷新 -> 已关闭（仅手动刷新）".into()
+                        } else {
+                            "[OK] Auto quota refresh -> OFF (manual only)".into()
+                        }
+                    } else if is_zh {
+                        format!("[OK] 后台定时额度刷新 -> 每 {next} 分钟")
+                    } else {
+                        format!("[OK] Auto quota refresh -> every {next}m")
+                    };
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => st.status_banner = format!("[ERR] {e}"),
+            }
+            return;
+        }
+        "account.import_token" => {
+            st.overlay = Overlay::Input {
+                kind: InputKind::ImportRefreshToken,
+                prompt: st.i18n.text("action.account.import_token").to_string(),
+                hint: if is_zh {
+                    "粘贴 Google OAuth refresh_token（如 1//04...，输入内容自动遮罩，将严格走本地代理验证并自动识别个人/GCP客户端）"
+                } else {
+                    "Paste Google OAuth refresh_token (1//..., masked on screen; verified strictly via local proxy)"
+                }
+                .into(),
+                value: String::new(),
+            };
+            return;
+        }
+        "account.login.personal" => {
+            start_interactive_oauth_login(st, OAuthClientKind::Personal, tx);
+            return;
+        }
+        "account.login.gcp" => {
+            start_interactive_oauth_login(st, OAuthClientKind::Gcp, tx);
+            return;
+        }
         "account.oauth_set" => {
             let (k_id, _) = account_core::oauth::oauth_id_secret_keys(OAuthClientKind::Personal);
             let existing = st.secrets.get(k_id).unwrap_or("").to_string();
@@ -2389,6 +3024,51 @@ fn dispatch_command(
                     "[ERR] 未选中账号".into()
                 } else {
                     "[ERR] No account selected".into()
+                };
+            }
+            return;
+        }
+        "account.switch_offline" => {
+            if let Some(a) = st.selected_account_record() {
+                st.overlay = Overlay::Confirm {
+                    detail: if is_zh {
+                        format!(
+                            "确认跳过联网 Token 刷新，直接使用本地缓存令牌离线切换到 #{} {}？\n（仅建议在临时网络波动无法连接 Google OAuth 时使用）",
+                            a.index, a.email
+                        )
+                    } else {
+                        format!(
+                            "Skip online token refresh and switch offline using cached tokens to #{} {}?",
+                            a.index, a.email
+                        )
+                    },
+                    cmd_id: cmd_id.to_string(),
+                };
+            } else {
+                st.status_banner = if is_zh {
+                    "[ERR] 未选中账号".into()
+                } else {
+                    "[ERR] No account selected".into()
+                };
+            }
+            return;
+        }
+        "account.device.restore" => {
+            if st.device_baseline_exists {
+                st.overlay = Overlay::Confirm {
+                    detail: if is_zh {
+                        "确认将本机所有 Antigravity APP / IDE 的 storage.json 恢复为首次备份的原始设备指纹（device_original.json）？"
+                    } else {
+                        "Restore original machine device fingerprint (device_original.json) to all local Antigravity storage.json files?"
+                    }
+                    .into(),
+                    cmd_id: cmd_id.to_string(),
+                };
+            } else {
+                st.status_banner = if is_zh {
+                    "[WARN] 尚未采集到原始设备基线（首次切号或捕获指纹时会自动保存）".into()
+                } else {
+                    "[WARN] No device_original.json baseline captured yet".into()
                 };
             }
             return;
@@ -2574,6 +3254,9 @@ fn execute_confirmed_command(
                     Ok(())
                 }) {
                     Ok(()) => {
+                        if st.quotas.remove(&a.email) {
+                            let _ = st.quotas.save(&st.paths);
+                        }
                         st.clamp_selections();
                         st.push_log(format!("[OK] Removed #{} {} from vault", a.index, a.email));
                         st.status_banner = format!("[OK] Removed {}", a.email);
@@ -2895,40 +3578,69 @@ fn execute_confirmed_command(
                     }
                 }
                 "account.capture" => (|| -> Result<String> {
-                    let _lock = app_core::acquire_process_lock(&paths)?;
-                    let rec = account_core::capture_active_account()?;
-                    let mut store = account_core::load_vault(&paths)?;
-                    let saved = store.upsert_and_get(rec).clone();
-                    account_core::save_vault(&paths, &store)?;
+                    let saved = {
+                        let _lock = app_core::acquire_process_lock(&paths)?;
+                        let rec = account_core::capture_active_account()?;
+                        let mut store = account_core::load_vault(&paths)?;
+                        let saved = store.upsert_and_get(rec).clone();
+                        account_core::save_vault(&paths, &store)?;
+                        saved
+                    };
                     logs.push(format!(
                         "[OK] Captured active account #{} ({})",
                         saved.index, saved.email
                     ));
                     if saved.refresh_token.is_none() {
                         logs.push(
-                            "[WARN] 捕获的账号缺少 refresh_token，离线切号前请先重新 OAuth 登录"
-                                .into(),
+                            "[WARN] 捕获的账号缺少 refresh_token，切号前请先重新 OAuth 登录".into(),
                         );
                     }
-                    Ok(format!("[OK] 已捕获账号 {} 入库", saved.email))
+                    let q_note = match refresh_single_account_quota(
+                        &paths,
+                        &cfg_snapshot,
+                        &sec_snapshot,
+                        &saved.email,
+                    ) {
+                        Ok(snap) => {
+                            let s = snap.dual_window_summary(is_zh, chrono::Utc::now().timestamp());
+                            logs.push(format!("[OK] Initial quota for {}: {s}", saved.email));
+                            format!(" ({s})")
+                        }
+                        Err(e) => {
+                            logs.push(format!("[WARN] Initial quota skipped: {e}"));
+                            String::new()
+                        }
+                    };
+                    Ok(format!("[OK] 已捕获账号 {} 入库{q_note}", saved.email))
                 })()
                 .unwrap_or_else(|e| {
                     logs.push(format!("[ERR] {e}"));
                     format!("[ERR] {e}")
                 }),
-                "account.switch" => {
+                "account.switch" | "account.switch_offline" => {
+                    let offline = cmd_owned == "account.switch_offline";
                     if let Some(q) = selected_account_query {
                         (|| -> Result<String> {
                             let _lock = app_core::acquire_process_lock(&paths)?;
                             let mut cfg = AppConfig::load_or_default(&paths)?;
                             let sec = SecretStore::load_or_default(&paths)?;
                             let opts = SwitchOptions {
+                                offline,
                                 hot_kill_ls_only: cfg.targets.hot_switch_kill_ls_only,
                                 ..Default::default()
                             };
                             let r = switch_account_fail_closed(&paths, &mut cfg, &sec, &q, &opts)?;
                             logs.extend(r.logs);
-                            Ok(format!("[OK] 已离线切换到账号 {}", r.email))
+                            let q_note = r
+                                .quota_summary
+                                .as_deref()
+                                .map(|s| format!(" ({s})"))
+                                .unwrap_or_default();
+                            Ok(if offline {
+                                format!("[OK] 已离线切换到账号 {}{q_note}", r.email)
+                            } else {
+                                format!("[OK] 已切换到账号 {}{q_note}", r.email)
+                            })
                         })()
                         .unwrap_or_else(|e| {
                             logs.push(format!("[ERR] {e}"));
@@ -2938,69 +3650,238 @@ fn execute_confirmed_command(
                         "[ERR] 请先选中一个已保存账号".into()
                     }
                 }
-                "account.login.personal" | "account.login.gcp" => {
-                    let kind = if cmd_owned.ends_with("gcp") {
-                        OAuthClientKind::Gcp
-                    } else {
-                        OAuthClientKind::Personal
-                    };
-                    match verify_fail_closed_gate(&paths, &cfg_snapshot) {
-                        Err(e) => {
-                            logs.push(format!("[ERR] 防漏门控已拦截登录: {e}"));
-                            format!("[ERR] {e}")
-                        }
-                        Ok(verified_port) => {
-                            match account_core::resolve_oauth_client(kind, &sec_snapshot) {
-                                Ok(creds) => {
-                                    let tx_stream = tx.clone();
-                                    match account_core::run_oauth_login_via_proxy(
-                                        kind,
-                                        &creds,
-                                        verified_port,
-                                        300,
-                                        |url, redir| {
-                                            let _ = tx_stream.send(BgMessage::LogLine(format!(
-                                                "已打开浏览器授权（本地回调 {redir}）"
-                                            )));
-                                            let _ = tx_stream.send(BgMessage::LogLine(format!(
-                                                "授权链接: {url}"
-                                            )));
-                                        },
-                                    ) {
-                                        Ok(rec) => (|| -> Result<String> {
-                                            let _lock = app_core::acquire_process_lock(&paths)?;
-                                            let mut store = account_core::load_vault(&paths)?;
-                                            let saved = store.upsert_and_get(rec).clone();
-                                            account_core::save_vault(&paths, &store)?;
-                                            logs.push(format!(
-                                                "[OK] Saved account #{} ({}) into DPAPI vault",
-                                                saved.index, saved.email
-                                            ));
-                                            if saved.refresh_token.is_none() {
-                                                logs.push(
-                                                    "[WARN] 本次授权未返回 refresh_token".into(),
-                                                );
-                                            }
-                                            Ok(format!("[OK] 已登录并保存 {}", saved.email))
-                                        })()
-                                        .unwrap_or_else(|e| {
-                                            logs.push(format!("[ERR] Vault save failed: {e}"));
-                                            format!("[ERR] {e}")
-                                        }),
-                                        Err(e) => {
-                                            logs.push(format!("[ERR] {e}"));
-                                            format!("[ERR] {e}")
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    logs.push(format!("[ERR] {e}"));
-                                    format!("[ERR] {e}")
-                                }
+                "account.refresh_quota" => {
+                    if let Some(q) = selected_account_query {
+                        match refresh_single_account_quota(&paths, &cfg_snapshot, &sec_snapshot, &q)
+                        {
+                            Ok(snap) => {
+                                let sum =
+                                    snap.dual_window_summary(is_zh, chrono::Utc::now().timestamp());
+                                logs.push(format!("[OK] Quota {} -> {sum}", snap.email));
+                                format!("[OK] 额度已更新: {} ({sum})", snap.email)
                             }
+                            Err(e) => {
+                                logs.push(format!("[ERR] {e}"));
+                                format!("[ERR] {e}")
+                            }
+                        }
+                    } else {
+                        "[ERR] 请先选中一个已保存账号".into()
+                    }
+                }
+                "account.refresh_all_quota" => {
+                    match refresh_all_accounts_quota(&paths, &cfg_snapshot, &sec_snapshot, true) {
+                        Ok(rep) => {
+                            logs.extend(rep.logs);
+                            if is_zh {
+                                format!(
+                                    "[OK] 全部额度刷新完成：成功 {} / 跳过未连出口 {} / 失败 {}",
+                                    rep.refreshed, rep.skipped_inactive_exit, rep.failed
+                                )
+                            } else {
+                                format!(
+                                    "[OK] All quotas refreshed: ok={} skipped={} failed={}",
+                                    rep.refreshed, rep.skipped_inactive_exit, rep.failed
+                                )
+                            }
+                        }
+                        Err(e) => {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
                         }
                     }
                 }
+                "account.probe_ban" => {
+                    if let Some(q) = selected_account_query {
+                        match probe_single_account_ban(&paths, &cfg_snapshot, &sec_snapshot, &q) {
+                            Ok(rep) => {
+                                logs.push(format!(
+                                    "[{}] {} -> {}",
+                                    rep.outcome.to_ascii_uppercase(),
+                                    rep.email,
+                                    rep.detail
+                                ));
+                                if let Some(url) = &rep.appeal_url {
+                                    logs.push(format!("  Action URL: {url}"));
+                                }
+                                match rep.outcome.as_str() {
+                                    "banned" => {
+                                        if is_zh {
+                                            format!(
+                                                "[ERR] {} 检测到 TOS 封禁（按 W 可复制申诉链接）",
+                                                rep.email
+                                            )
+                                        } else {
+                                            format!(
+                                                "[ERR] {} is TOS banned (press W to copy appeal URL)",
+                                                rep.email
+                                            )
+                                        }
+                                    }
+                                    "validation_required" => {
+                                        if is_zh {
+                                            format!(
+                                                "[WARN] {} 需要账号验证（按 W 可复制验证链接）",
+                                                rep.email
+                                            )
+                                        } else {
+                                            format!(
+                                                "[WARN] {} requires validation (press W to copy URL)",
+                                                rep.email
+                                            )
+                                        }
+                                    }
+                                    "ok" => {
+                                        if is_zh {
+                                            format!(
+                                                "[OK] {} 数据面探测正常，未检测到 TOS 封禁",
+                                                rep.email
+                                            )
+                                        } else {
+                                            format!(
+                                                "[OK] {} passed data-plane ban probe",
+                                                rep.email
+                                            )
+                                        }
+                                    }
+                                    _ => format!("[WARN] {} -> {}", rep.email, rep.detail),
+                                }
+                            }
+                            Err(e) => {
+                                logs.push(format!("[ERR] {e}"));
+                                format!("[ERR] {e}")
+                            }
+                        }
+                    } else {
+                        "[ERR] 请先选中一个已保存账号".into()
+                    }
+                }
+                "account.device.regen" => {
+                    if let Some(q) = selected_account_query {
+                        (|| -> Result<String> {
+                            let app_exe =
+                                find_antigravity_app_exe(&cfg_snapshot.targets.antigravity_app_exe);
+                            let ide_exe =
+                                find_antigravity_ide_exe(&cfg_snapshot.targets.antigravity_ide_exe);
+                            let _lock = app_core::acquire_process_lock(&paths)?;
+                            let _ = account_core::ensure_machine_baseline_captured(
+                                &paths,
+                                app_exe.as_deref(),
+                                ide_exe.as_deref(),
+                            );
+                            let mut store = account_core::load_vault(&paths)?;
+                            let profile = account_core::generate_device_profile();
+                            let email = if let Some(rec) = store
+                                .accounts
+                                .iter_mut()
+                                .find(|a| a.email.eq_ignore_ascii_case(&q))
+                            {
+                                account_core::bind_profile_to_account(
+                                    rec,
+                                    profile.clone(),
+                                    "manual_generate",
+                                );
+                                rec.email.clone()
+                            } else {
+                                bail!("Account '{q}' not found");
+                            };
+                            account_core::save_vault(&paths, &store)?;
+                            logs.push(format!(
+                                "[OK] Generated new device profile for {email}: dev={}",
+                                profile.dev_device_id
+                            ));
+                            Ok(if is_zh {
+                                format!("[OK] 已为 {email} 生成新专属指纹（下次切号生效）")
+                            } else {
+                                format!("[OK] Generated isolated device profile for {email}")
+                            })
+                        })()
+                        .unwrap_or_else(|e| {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        })
+                    } else {
+                        "[ERR] 请先选中一个已保存账号".into()
+                    }
+                }
+                "account.device.capture" => {
+                    if let Some(q) = selected_account_query {
+                        (|| -> Result<String> {
+                            let app_exe =
+                                find_antigravity_app_exe(&cfg_snapshot.targets.antigravity_app_exe);
+                            let ide_exe =
+                                find_antigravity_ide_exe(&cfg_snapshot.targets.antigravity_ide_exe);
+                            let _lock = app_core::acquire_process_lock(&paths)?;
+                            let profile = account_core::capture_current_machine_profile(
+                                app_exe.as_deref(),
+                                ide_exe.as_deref(),
+                            )?;
+                            let _ = account_core::save_device_baseline_once(&paths, &profile);
+                            let mut store = account_core::load_vault(&paths)?;
+                            let email = if let Some(rec) = store
+                                .accounts
+                                .iter_mut()
+                                .find(|a| a.email.eq_ignore_ascii_case(&q))
+                            {
+                                account_core::bind_profile_to_account(
+                                    rec,
+                                    profile.clone(),
+                                    "captured_current",
+                                );
+                                rec.email.clone()
+                            } else {
+                                bail!("Account '{q}' not found");
+                            };
+                            account_core::save_vault(&paths, &store)?;
+                            logs.push(format!(
+                                "[OK] Captured current storage.json profile into {email}: dev={}",
+                                profile.dev_device_id
+                            ));
+                            Ok(if is_zh {
+                                format!("[OK] 已捕获本机当前指纹并绑定到 {email}")
+                            } else {
+                                format!("[OK] Captured current machine device profile into {email}")
+                            })
+                        })()
+                        .unwrap_or_else(|e| {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        })
+                    } else {
+                        "[ERR] 请先选中一个已保存账号".into()
+                    }
+                }
+                "account.device.restore" => (|| -> Result<String> {
+                    let app_exe =
+                        find_antigravity_app_exe(&cfg_snapshot.targets.antigravity_app_exe);
+                    let ide_exe =
+                        find_antigravity_ide_exe(&cfg_snapshot.targets.antigravity_ide_exe);
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let (baseline, restored) = account_core::restore_machine_baseline_to_disk(
+                        &paths,
+                        app_exe.as_deref(),
+                        ide_exe.as_deref(),
+                    )?;
+                    for p in &restored {
+                        logs.push(format!("[OK] Restored baseline -> {}", p.display()));
+                    }
+                    Ok(if is_zh {
+                        format!(
+                            "[OK] 已恢复本机原始设备指纹（dev={}，共 {} 处）",
+                            baseline.dev_device_id.chars().take(8).collect::<String>(),
+                            restored.len()
+                        )
+                    } else {
+                        format!(
+                            "[OK] Restored original device baseline to {} file(s)",
+                            restored.len()
+                        )
+                    })
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] {e}"));
+                    format!("[ERR] {e}")
+                }),
                 "account.restore" => (|| -> Result<String> {
                     let _lock = app_core::acquire_process_lock(&paths)?;
                     let cfg = AppConfig::load_or_default(&paths)?;
@@ -3319,6 +4200,15 @@ mod tests {
                 Overlay::ExitForm(ExitFormState::new_ssh()),
                 Overlay::ExitForm(ExitFormState::new_socks5()),
                 Overlay::OAuthForm(OAuthFormState::new(OAuthClientKind::Personal, "cid".into())),
+                Overlay::OAuthLoginWait(OAuthLoginWaitState {
+                    kind: OAuthClientKind::Personal,
+                    auth_url: "https://accounts.google.com/o/oauth2/v2/auth?client_id=test".into(),
+                    redirect_uri: "http://127.0.0.1:51121/oauth-callback".into(),
+                    expected_state: "state-123".into(),
+                    manual_input: String::new(),
+                    submitting: false,
+                    error: None,
+                }),
                 Overlay::ReportView {
                     title: "AI Report".into(),
                     lines: vec!["Line 1".into(), "Line 2".into()],
@@ -3741,5 +4631,202 @@ mod tests {
 
         let existing = vec![ExitProfile::default_ssh("us-vps", "US VPS")];
         assert_eq!(unique_slugify_id("US VPS", &existing), "us-vps-2");
+    }
+
+    #[test]
+    fn accounts_quota_rendering_sorting_and_masked_token_input() {
+        use app_core::{
+            AccountQuotaSnapshot, AccountRecord, AccountSortMode, KeyModelQuotas,
+            QuotaAccountStatus, QuotaBucket, QuotaGroup,
+        };
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let cfg = AppConfig::default();
+        cfg.save(&paths).unwrap();
+        let sec = SecretStore::default();
+        let i18n = I18n::load(Some("zh-CN")).unwrap();
+        let mut st = TuiState::load(paths, None, cfg, sec, i18n, Some("obsidian"), Some("bento"));
+
+        let mk_acc = |idx: u32, email: &str| AccountRecord {
+            index: idx,
+            email: email.into(),
+            alias: None,
+            bound_exit_id: None,
+            refresh_token: Some("1//dummy".into()),
+            access_token: "ya29.dummy".into(),
+            expires_at_ms: chrono::Utc::now().timestamp_millis() + 3_600_000,
+            id_token: None,
+            client_kind: OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
+            project_id: Some("proj-1".into()),
+            device_profile: Some(account_core::generate_device_profile()),
+            device_history: Vec::new(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            last_used_at: None,
+        };
+        st.accounts.accounts.push(mk_acc(1, "free@gmail.com"));
+        st.accounts.accounts.push(mk_acc(2, "pro@gmail.com"));
+        st.accounts.accounts.push(mk_acc(3, "banned@gmail.com"));
+        st.active_keyring_email = Some("pro@gmail.com".into());
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let future_rst = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+        st.quotas.upsert(AccountQuotaSnapshot {
+            email: "free@gmail.com".into(),
+            subscription_tier: Some("FREE".into()),
+            raw_tier: Some("free-tier".into()),
+            project_id: Some("p-free".into()),
+            groups: vec![QuotaGroup {
+                display_name: "Gemini".into(),
+                description: None,
+                buckets: vec![
+                    QuotaBucket {
+                        bucket_id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        remaining_fraction: 0.12,
+                        reset_time: future_rst.clone(),
+                        observed_at_ms: Some(now_ms),
+                        display_name: None,
+                        description: None,
+                    },
+                    QuotaBucket {
+                        bucket_id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_fraction: 0.50,
+                        reset_time: future_rst.clone(),
+                        observed_at_ms: Some(now_ms),
+                        display_name: None,
+                        description: None,
+                    },
+                ],
+            }],
+            key_models: KeyModelQuotas {
+                gemini_pro: Some(12),
+                gemini_flash: Some(40),
+                gemini_image: None,
+                claude: None,
+            },
+            models: Vec::new(),
+            status: QuotaAccountStatus::Healthy,
+            last_success_ms: Some(now_ms),
+            last_attempt_ms: now_ms,
+        });
+        st.quotas.upsert(AccountQuotaSnapshot {
+            email: "pro@gmail.com".into(),
+            subscription_tier: Some("PRO".into()),
+            raw_tier: Some("g1-pro-tier".into()),
+            project_id: Some("p-pro".into()),
+            groups: vec![QuotaGroup {
+                display_name: "Gemini".into(),
+                description: None,
+                buckets: vec![
+                    QuotaBucket {
+                        bucket_id: "gemini-5h".into(),
+                        window: "5h".into(),
+                        remaining_fraction: 0.85,
+                        reset_time: future_rst.clone(),
+                        observed_at_ms: Some(now_ms),
+                        display_name: None,
+                        description: None,
+                    },
+                    QuotaBucket {
+                        bucket_id: "gemini-weekly".into(),
+                        window: "weekly".into(),
+                        remaining_fraction: 0.90,
+                        reset_time: future_rst,
+                        observed_at_ms: Some(now_ms),
+                        display_name: None,
+                        description: None,
+                    },
+                ],
+            }],
+            key_models: KeyModelQuotas {
+                gemini_pro: Some(85),
+                gemini_flash: Some(100),
+                gemini_image: Some(80),
+                claude: Some(70),
+            },
+            models: Vec::new(),
+            status: QuotaAccountStatus::Healthy,
+            last_success_ms: Some(now_ms),
+            last_attempt_ms: now_ms,
+        });
+        st.quotas.upsert(AccountQuotaSnapshot {
+            email: "banned@gmail.com".into(),
+            subscription_tier: Some("ULTRA".into()),
+            raw_tier: None,
+            project_id: None,
+            groups: Vec::new(),
+            key_models: KeyModelQuotas::default(),
+            models: Vec::new(),
+            status: QuotaAccountStatus::Banned {
+                code: "TOS_VIOLATION".into(),
+                message: "Account suspended".into(),
+                appeal_url: Some("https://support.google.com/appeal".into()),
+            },
+            last_success_ms: Some(now_ms),
+            last_attempt_ms: now_ms,
+        });
+
+        // Health counts: pro=ok (85%), free=low (12%), banned=abnormal
+        assert_eq!(st.account_pool_health_counts(), (1, 1, 1));
+
+        // Sort by Quota: pro (85%) -> free (12%) -> banned (abnormal)
+        st.config.quota.account_sort = AccountSortMode::Quota;
+        let by_quota = st.sorted_account_indices();
+        assert_eq!(by_quota, vec![1, 0, 2]);
+
+        // Sort by Tier: ULTRA (banned, rank 0) -> PRO (rank 1) -> FREE (rank 3)
+        st.config.quota.account_sort = AccountSortMode::Tier;
+        let by_tier = st.sorted_account_indices();
+        assert_eq!(by_tier, vec![2, 1, 0]);
+
+        // Render Accounts page with PRO selected and verify 5h/7d progress bars appear!
+        st.config.quota.account_sort = AccountSortMode::Quota;
+        st.section = Section::Accounts;
+        st.sel_account = 0; // pro@gmail.com
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let decode_cjk_buf = |buf: &ratatui::buffer::Buffer, w: u16, h: u16| -> String {
+            use unicode_width::UnicodeWidthStr;
+            (0..h)
+                .map(|y| {
+                    let mut line = String::new();
+                    let mut x = 0u16;
+                    while x < w {
+                        let sym = buf[(x, y)].symbol();
+                        line.push_str(sym);
+                        x += (UnicodeWidthStr::width(sym) as u16).max(1);
+                    }
+                    line
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let rendered = decode_cjk_buf(term.backend().buffer(), 120, 34);
+        assert!(rendered.contains("pro@gmail.com"));
+        assert!(rendered.contains("[PRO]"));
+        assert!(rendered.contains("Gemini"));
+        assert!(rendered.contains("5小时剩余额度"));
+        assert!(rendered.contains("周剩余额度"));
+        assert!(rendered.contains("85%"));
+        assert!(rendered.contains("90%"));
+        assert!(!rendered.contains("G:85%"));
+
+        // Verify ImportRefreshToken input modal masks the raw secret!
+        st.overlay = Overlay::Input {
+            kind: InputKind::ImportRefreshToken,
+            prompt: "Import Refresh Token".into(),
+            hint: "masked".into(),
+            value: "1//04SUPER_SECRET_REFRESH_TOKEN".into(),
+        };
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let masked_screen = decode_cjk_buf(term.backend().buffer(), 120, 34);
+        assert!(
+            !masked_screen.contains("SUPER_SECRET_REFRESH_TOKEN"),
+            "refresh_token must be masked in ImportRefreshToken modal!"
+        );
+        assert!(masked_screen.contains("••••"));
     }
 }

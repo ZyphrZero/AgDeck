@@ -21,15 +21,17 @@ A unified **Rust 2024 + Ratatui 0.30** workbench for the Antigravity suite (**AP
 - **Multi-Exit Fail-Closed Routing + Optional Account Binding**:
   - Supports both **FlClash** (transactional `database.sqlite` + atomic snapshots and portable builds) and **Clash Verge Rev** (chained global `profiles/Script.js`, pre-rule warnings, and Service Mode), protecting **Google / Claude / ChatGPT / shared telemetry** without falling back to airport nodes on disconnect;
   - Save multiple SSH VPS / SOCKS5 exit profiles, optionally bind accounts to dedicated exits, and switch accounts atomically (`precondition check -> graceful stop -> switch & verify bound exit -> lossless DPAPI backup & offline credential write -> TUN-free proxied relaunch`).
-- **TUN-Free Launching & Offline Account Switching**:
+- **TUN-Free Launching, Full-Client Sync Switching & Dual-Window Quota Monitor**:
   - Full TUN-free proxy injection for **Antigravity APP / IDE / CLI (`agy`)** (scrubbed environment + `--proxy-server` + optional `GODEBUG=http2client=0` + offline `agy-powertools` sync + zero-flash desktop `.lnk` shortcuts);
-  - Offline switching writes Windows Credential Manager (`gemini:antigravity`, with 2560-byte payload guard) and `~/.gemini/*`—never contacting the network during switch and never touching IDE `state.vscdb` or device fingerprints. Includes `account capture` to import the currently signed-in account, and proxy-gated OAuth `login` behind the Fail-Closed check.
+  - Account switching activates bound exits first, refreshes tokens online (with explicit `--offline` fallback), binds per-account isolated device profiles (permanently snapshotting `device_original.json` first), and synchronizes Windows Credential Manager (`gemini:antigravity`, 2560-byte guard), `~/.gemini/*`, plus all installed APP/IDE `state.vscdb`, `storage.json`, and `app_storage.json`;
+  - Includes `account capture`, proxy-gated OAuth `login` (supporting parallel loopback callback and manual URL/code paste; OAuth credentials are supplied via `account oauth-set` in local DPAPI storage, `AGDECK_OAUTH_*` runtime env vars, or optional compile-time `AGDECK_BUILTIN_*` env vars — no hardcoded secrets in source), and `account import-token` for direct `refresh_token` import;
+  - Fetches dual-window (5h + 7d) quotas and tiers via strict per-account exit isolation (deduplicated across TUI and Tray via `quota-cache.json`), with manual-only data-plane TOS ban probing (`account probe-ban`).
 - **Cross-Platform Pure-Rust Patcher (`patcher-core`)**:
   - Covers Antigravity APP (auth + `ineligible->inexigible` dual gate + protected-region guard), IDE (`main.js` + 2.9+ bundled backend/loader), CLI `agy` (x64/ARM64 multi-gate + embedded service auth), VS Code extension (1.12/1.13+ compressed loader & legacy fallback), and independent **Orchestrator hidden-model unlock** (in-place equal-length embedded ZIP `main.js` recompression + Go `AtomicGateGroup`);
   - Cached read-only `(path, size, mtime_ns)` drift inspection tracking main files, backups, bundled loaders, and `~/.gemini/bin/agy`, plus integrity-checked backup restores (`--force` override supported).
 - **Modern Desktop TUI & Dynamic System Tray**:
   - `agdeck.exe` (CUI): [CqShell](https://github.com/ZyphrZero/CqShell)-inspired Ratatui 0.30 grouped two-column workbench (organized into **Core Routing / Antigravity Zone / AgDeck System**, full mouse click/wheel + dual-pane 2D keyboard navigation, visual SSH/SOCKS5/OAuth forms, external SSH port takeover, `/` & `Ctrl+K` command palette, live 8-palette × 8-style preview drawer `T` with `Esc` revert, `Shift+S` masked credential card, `?`/`F1` help overlay, 3-stage logs `G`/`F2` & interactive **full-screen log viewer** `V`, Win32 clipboard + OSC 52 copy, instant `zh-CN`/`en-US` toggle `L`) + full `--json` CLI with redacted secrets;
-  - `agdeck-tray.exe` (windowless GUI subsystem): auto-started quietly with `agdeck` by default (controllable from `[5] Tray & Settings` with optional HKCU Windows sign-in autostart), single-instance guard, background-cached grouped context menu (dedicated **Antigravity Zone** section & external SSH takeover), crisp 32x32 HiDPI 3-color status badge icon (**Green**: locked + healthy exit/proxy + 0 patch alerts; **Yellow**: locked + exit issue or patch drift; **Gray**: Fail-Closed unlocked), automatic `TaskbarCreated` recovery, and zero-flash desktop shortcut launcher;
+  - `agdeck-tray.exe` (internal windowless background helper stored under `bin\agdeck-tray.exe` in packaged builds — users only ever open `agdeck.exe`): auto-started quietly with `agdeck.exe` by default and automatically replaces any running tray from an older build or path (while keeping HKCU autostart synced; controllable from `[5] Tray & Settings`), single-instance guard, background-cached grouped context menu (dedicated **Antigravity Zone** with colored dual-window quota bars & external SSH takeover), crisp 32x32 HiDPI 3-color status badge icon (**Green**: locked + healthy exit/proxy + 0 patch alerts; **Yellow**: locked + exit issue or patch drift; **Gray**: Fail-Closed unlocked), automatic `TaskbarCreated` recovery, and zero-flash desktop shortcut launcher;
   - `ag-patcher`: standalone cross-platform patcher CLI for Windows, Linux, and macOS (ARM64 & x64).
 - **Local DPAPI Vault (No OneDrive Sync)**: All configs, vaults, and cross-process locks live under `%LOCALAPPDATA%\AgDeck\` with Windows DPAPI encryption (`secrets.dpapi`, `accounts.vault`) and pre-move ACL tightening. Cross-machine migration uses **PBKDF2-HMAC-SHA256 + AES-256-GCM** `.agbundle` packages with hidden interactive prompts or environment variables so secrets stay out of shell history.
 
@@ -40,11 +42,11 @@ A unified **Rust 2024 + Ratatui 0.30** workbench for the Antigravity suite (**AP
 ```text
 AgDeck/
 ├── crates/
-│   ├── app-core/         # TOML config, Windows DPAPI, PBKDF2+AES-GCM bundles, i18n catalogs, process lock, legacy migration
+│   ├── app-core/         # TOML config, Windows DPAPI, PBKDF2+AES-GCM bundles, i18n catalogs, process lock, quota cache
 │   ├── patcher-core/     # Cross-platform PE64/ELF64/Mach-O patcher, Orchestrator ZIP/Go engine, cached drift watch
 │   ├── proxy-core/       # Multi-exit SSH/SOCKS5 manager, Clash JS renderer, FlClash rusqlite, Clash Verge scripts, Win32 TCP/process & probes
-│   ├── account-core/     # Win32 CredReadW/WriteW, ~/.gemini atomic writers, DPAPI vault & capture, proxy-routed OAuth login
-│   └── runtime-core/     # APP/IDE/CLI TUN-free launcher, agy-powertools sync, zero-flash .lnk shortcuts, on-demand UAC bridge
+│   ├── account-core/     # Win32 CredReadW/WriteW, ~/.gemini atomic writers, state.vscdb sync, device isolation, OAuth & quota fetcher
+│   └── runtime-core/     # APP/IDE/CLI TUN-free launcher, exit-isolated quota service, atomic switcher, zero-flash .lnk shortcuts, UAC bridge
 └── apps/
     ├── ag-cli/           # agdeck.exe (Ratatui 0.30 TUI + --json CLI + hidden _uac-worker)
     ├── ag-tray/          # agdeck-tray.exe (windowless dynamic-icon system tray & shortcut helper)
@@ -60,23 +62,22 @@ AgDeck/
 Requires **Rust 1.88+** (Edition 2024):
 
 ```powershell
+# Build release binaries
 cargo build --release --workspace
+
+# Assemble single-entry package in dist\AgDeck\ (top-level agdeck.exe + internal bin\ helpers)
+.\scripts\package-release.ps1
 ```
 
-Binaries are produced in `target\release\`: `agdeck.exe`, `agdeck-tray.exe`, and `ag-patcher.exe`.
+Once packaged, open **`dist\AgDeck\agdeck.exe`** as the single entry point (`bin\agdeck-tray.exe` auto-starts and auto-replaces stale tray processes automatically; flat `target\release\` layout also remains supported for development):
 
-### Migrate from Legacy Tools
-
-Import existing `FlClash-VPS-Switch` and `switch.js` data into the local DPAPI vault (omitting paths auto-probes common default locations; remove old plaintext files afterwards):
-
-```powershell
-.\target\release\agdeck.exe migrate `
-  --settings-ini "<path-to-FlClash-VPS-Switch>\settings.ini" `
-  --accounts-json "<path-to-legacy-data>\accounts.json" `
-  --switch-js "<path-to-switch-script>\switch.js"
+```text
+dist\AgDeck\
+├── agdeck.exe            # Single user entry point (auto-starts & auto-updates tray)
+└── bin\
+    ├── agdeck-tray.exe   # Internal windowless tray & zero-flash shortcut helper
+    └── ag-patcher.exe    # Standalone patcher CLI (optional)
 ```
-
-> **Note (OAuth Login Prerequisite)**: This repository never embeds Google OAuth client secrets. Before running `agdeck account login`, import your OAuth client credentials via `agdeck migrate --switch-js <path>` or `agdeck account oauth-set --client personal --client-id <ID>`—or use `agdeck account capture` to capture your currently signed-in account with zero OAuth secret configuration.
 
 ### Common Commands
 
@@ -106,11 +107,16 @@ agdeck exit probe
 agdeck exit disable        # Disconnect exit while keeping Fail-Closed lock active
 agdeck exit restore-all    # Disconnect and remove Fail-Closed routing script
 
-# Offline account capture, switching & exit binding
+# Account capture, OAuth/token import, dual-window quotas, device profiles & switching
 agdeck account capture                        # Capture currently active system account
-agdeck account login --client personal        # Requires imported OAuth client; routed via proxy
+agdeck account oauth-set --client personal    # Store OAuth Client ID/Secret encrypted in local DPAPI (or set AGDECK_OAUTH_* env vars)
+agdeck account login --client personal        # Proxy-routed OAuth login (supports --manual callback paste)
+agdeck account import-token                   # Import refresh_token via masked prompt or --stdin
+agdeck account quota --all --refresh          # Refresh 5h/7d quotas with strict per-account exit isolation
+agdeck account probe-ban 1                    # Manual single data-plane TOS ban probe
+agdeck account device show                    # Inspect original baseline & per-account device fingerprints
 agdeck account bind-exit 1 --exit home-us
-agdeck account switch 1                       # Switch exit -> offline credential write -> TUN-free launch
+agdeck account switch 1                       # Switch exit -> refresh token -> sync all clients/device -> TUN-free launch (add --offline to skip refresh)
 agdeck account restore-backup --index 0       # Restore a specific Keyring backup safely
 
 # TUN-free launch & CLI (agy) proxy wrapper

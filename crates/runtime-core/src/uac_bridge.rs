@@ -151,9 +151,8 @@ pub fn run_patch_with_ondemand_uac(
 
 fn resolve_cli_worker_exe() -> Result<PathBuf> {
     if let Ok(cur) = std::env::current_exe() {
-        let sib = cur.with_file_name("agdeck.exe");
-        if sib.is_file() {
-            return Ok(sib);
+        if let Some(found) = crate::tray::find_cli_exe_near(&cur) {
+            return Ok(found);
         }
         // Support renamed agdeck binaries (e.g., agdeck-win64.exe) when not running from tray/patcher.
         let fname = cur
@@ -166,7 +165,7 @@ fn resolve_cli_worker_exe() -> Result<PathBuf> {
         }
     }
     Err(RuntimeError::Uac(
-        "agdeck.exe not found next to current executable; cannot launch elevated UAC worker".into(),
+        "agdeck.exe not found next to or above current executable; cannot launch elevated UAC worker".into(),
     ))
 }
 

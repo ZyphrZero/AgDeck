@@ -12,6 +12,12 @@ pub enum AccountError {
     Keyring(String),
     #[error("OAuth error: {0}")]
     OAuth(String),
+    #[error("Quota error: {0}")]
+    Quota(String),
+    #[error("SQLite/state.vscdb error: {0}")]
+    Db(String),
+    #[error("Device profile error: {0}")]
+    Device(String),
     #[error("Account error: {0}")]
     Account(String),
 }

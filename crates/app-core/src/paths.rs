@@ -68,6 +68,14 @@ impl AppPaths {
         self.root.join("patch-cache.json")
     }
 
+    pub fn quota_cache_file(&self) -> PathBuf {
+        self.root.join("quota-cache.json")
+    }
+
+    pub fn device_baseline_file(&self) -> PathBuf {
+        self.root.join("device_original.json")
+    }
+
     pub fn keyring_backup_dir(&self) -> PathBuf {
         self.root.join("backups").join("keyring")
     }

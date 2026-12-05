@@ -13,6 +13,7 @@ path = "src/main.rs"
 account-core.workspace = true
 anyhow.workspace = true
 app-core.workspace = true
+chrono.workspace = true
 clap.workspace = true
 patcher-core.workspace = true
 proxy-core.workspace = true

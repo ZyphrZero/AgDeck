@@ -21,15 +21,17 @@
 - **多出口配置槽 + 可选账号绑定（严格 Fail-Closed）**：
   - 同时兼容 **FlClash**（`database.sqlite` 事务 + 原子快照与精准还原，支持便携版）与 **Clash Verge Rev**（全局扩展脚本 `profiles/Script.js` 链式保留原用户脚本 + 前置规则告警 + Service Mode 兼容），保护 **Google / Claude / ChatGPT / 共享遥测**，断连即阻断、绝不回落机场节点；
   - 支持多组 SSH VPS / SOCKS5 出口预设与账号专属出口绑定，切换前全量校验前置条件，按「温和关闭客户端 → 切换并校验绑定出口 → DPAPI 无损备份并离线写凭据 → 经免 TUN 启动器拉起」闭环执行。
-- **全端免 TUN 启动与离线切号**：
+- **全端免 TUN 启动、全端同步切号与双窗额度监控**：
   - **Antigravity APP / IDE / CLI (`agy`)** 全量支持免 TUN 代理注入（洁净环境变量 + `--proxy-server` + 可选 `GODEBUG=http2client=0` + `agy-powertools` 离线对齐 + 桌面零黑窗 `.lnk` 快捷方式）；
-  - 离线切号统一写入 Windows 凭据管理器 `gemini:antigravity`（内置 2560 字节上限保护）与 `~/.gemini/*`（同步生效于 APP、CLI 与 IDE 2.9+ 捆绑后端），严守**切号零网络、不碰 IDE `state.vscdb` 与设备指纹**原则；支持 `account capture` 捕获本机已登录账号，OAuth `login` 换 Token 强制走本地代理混合端口并校验 Fail-Closed 门禁。
+  - 切号支持先切绑定出口、切前刷新访问令牌（网络异常时支持显式 `--offline` 离线回退）、每账号隔离设备指纹绑定（首次自动备份 `device_original.json` 基线），并全端同步 Windows 凭据管理器 `gemini:antigravity`（2560 字节上限保护）、`~/.gemini/*`、以及所有已安装的 APP/IDE `state.vscdb` / `storage.json` / `app_storage.json`；
+  - 支持 `account capture` 捕获本机已登录账号、浏览器 OAuth 登录（自动回调与手动粘贴回调 URL/Code 并行；OAuth 凭据通过 `account oauth-set` 写入本地 DPAPI 加密库、`AGDECK_OAUTH_*` 运行期环境变量或可选编译期 `AGDECK_BUILTIN_*` 环境变量提供，源码不含硬编码密钥）及 `account import-token` 直接导入 `refresh_token`；
+  - 严格按账号绑定出口隔离拉取控制面 5h / 7d 双窗额度与订阅等级（TUI 与托盘通过 `quota-cache.json` 共享并自动去重），提供独立的人工 TOS 封禁探测 `account probe-ban`。
 - **跨平台纯 Rust 解限内核（`patcher-core`）**：
   - 完整覆盖 Antigravity APP（认证 + `ineligible->inexigible` 双门控 + 受保护段完整性校验）、IDE（`main.js` + 2.9+ 捆绑后端与加载器）、CLI `agy`（x64/ARM64 全多门控 + 内嵌服务认证门控）、VS Code 扩展（1.12/1.13+ 压缩加载器与旧版兼容）及独立 **Orchestrator 模式隐藏模型解限**（内嵌 ZIP `main.js` 原地等长重压缩 + Go `AtomicGateGroup`）；
   - 基于 `(path, size, mtime_ns)` 的只读缓存巡检（覆盖主文件、备份、捆绑加载器与 `~/.gemini/bin/agy` 后端），文件未变零开销，自动更新导致补丁漂移时立刻提醒；还原备份前强制校验完整性与大小（`--force` 可覆盖）。
 - **现代桌面 TUI 与动态状态系统托盘**：
   - `agdeck.exe`（CUI）：参考 [CqShell](https://github.com/ZyphrZero/CqShell) 的 Ratatui 0.30 分区双栏工作台（侧栏清晰划分为 **通用底座 / Antigravity 专属 / AgDeck 系统** 3 大分区共 6 页，全面支持鼠标点击/滚轮与纯键盘双栏 2D 方向键操控、可视化 SSH/SOCKS5/OAuth 表单、外部 SSH 端口占用检测与确认接管、`/` & `Ctrl+K` 命令面板、8 配色 × 8 UI 样式实时预览抽屉 `T` + `Esc` 撤销、`Shift+S` 脱敏凭据卡、`?`/`F1` 帮助面板、三段式日志展开 `G`/`F2` 与交互式**全屏日志查看器** `V`、Win32 原生剪贴板 + OSC 52 复制、中英实时切换 `L`）+ 全子命令 `--json` 输出（凭据全脱敏）；
-  - `agdeck-tray.exe`（GUI 无黑窗子系统）：启动控制台时默认自动静默拉起（可在 `[5] 托盘与设置` 中控制启停及 Windows 开机自启）、单实例保护、后台异步缓存分组右键菜单（含 **Antigravity 专属**分组与外部 SSH 接管）、32x32 高分屏三色 GDI 徽章状态图标（**绿**：防漏已锁且出口/代理正常且无补丁告警；**黄**：防漏已锁但出口未连通或存在补丁告警；**灰**：防漏未锁）、`explorer.exe` 重启自动恢复、桌面快捷方式零黑窗直启；
+  - `agdeck-tray.exe`（内部无黑窗后台组件，发布包收纳在 `bin\agdeck-tray.exe`，日常无需单独点击）：打开 `agdeck.exe` 时默认自动静默拉起（若检测到旧版本或旧路径的托盘正在运行，会自动无感停止并替换为当前版本，同时自动同步开机自启路径；可在 `[5] 托盘与设置` 中控制启停及 Windows 开机自启）、单实例保护、后台异步缓存分组右键菜单（含 **Antigravity 专属**分组与带进度条的 Gemini / Claude & ChatGPT 双窗额度显示、外部 SSH 接管）、32x32 高分屏三色 GDI 徽章状态图标（**绿**：防漏已锁且出口/代理正常且无补丁告警；**黄**：防漏已锁但出口未连通或存在补丁告警；**灰**：防漏未锁）、`explorer.exe` 重启自动恢复、桌面快捷方式零黑窗直启；
   - `ag-patcher`：独立跨平台（Windows / Linux / macOS x64 & ARM64）纯解限 CLI。
 - **本机 DPAPI 加密存储（不依赖 OneDrive 同步）**：所有配置、账号库与跨进程互斥锁收敛于 `%LOCALAPPDATA%\AgDeck\`，敏感凭据（`refresh_token`、SOCKS5 密码、Keyring 备份）经 Windows DPAPI 加密且在原子替换前收紧 ACL；跨机迁移提供 **PBKDF2-HMAC-SHA256 + AES-256-GCM** 口令加密导入导出（`.agbundle`），口令与密码默认使用无回显交互输入或环境变量，避免残留命令行历史。
 
@@ -40,11 +42,11 @@
 ```text
 AgDeck/
 ├── crates/
-│   ├── app-core/         # 配置 TOML、Windows DPAPI、PBKDF2+AES-GCM 迁移包、双语词典、进程锁与旧数据导入
+│   ├── app-core/         # 配置 TOML、Windows DPAPI、PBKDF2+AES-GCM 迁移包、双语词典、进程锁与双窗额度缓存
 │   ├── patcher-core/     # 跨平台纯 Rust 解限与 Orchestrator ZIP/Go 引擎 + (size, mtime) 缓存巡检
 │   ├── proxy-core/       # 多出口管理、Clash JS 渲染、FlClash rusqlite、Clash Verge 链式脚本、Win32 TCP/进程与探针
-│   ├── account-core/     # Win32 CredReadW/WriteW、~/.gemini 原子写入、DPAPI 账号库、代理 OAuth 登录与捕获
-│   └── runtime-core/     # APP/IDE/CLI 免 TUN 启动、agy-powertools 同步、零黑窗快捷方式、按需 UAC 桥
+│   ├── account-core/     # Win32 CredReadW/WriteW、~/.gemini 原子写入、state.vscdb 双写、设备指纹隔离、代理 OAuth 与额度抓取
+│   └── runtime-core/     # APP/IDE/CLI 免 TUN 启动、分流额度服务、防竞态切号编排、零黑窗快捷方式与按需 UAC 桥
 └── apps/
     ├── ag-cli/           # agdeck.exe（Ratatui 0.30 TUI + --json CLI + 隐藏 _uac-worker）
     ├── ag-tray/          # agdeck-tray.exe（GUI 无黑窗动态图标系统托盘 + 快捷方式静默直启）
@@ -60,23 +62,24 @@ AgDeck/
 需要 **Rust 1.88+**（Edition 2024）：
 
 ```powershell
+# 编译 Release 二进制
 cargo build --release --workspace
+
+# 组装单入口发布目录 dist\AgDeck\（顶层仅 agdeck.exe，后台组件收纳在 bin\）
+.\scripts\package-release.ps1
 ```
 
-产物位于 `target\release\`：`agdeck.exe`、`agdeck-tray.exe`、`ag-patcher.exe`。
+打包完成后，日常只需双击打开 **`dist\AgDeck\agdeck.exe`**（`bin\agdeck-tray.exe` 会自动随控制台启动并在版本更新时自动替换，无需手动打开）：
 
-### 从旧工具一键迁移
-
-如你此前使用过 `FlClash-VPS-Switch` 与 `switch.js`，可一次性导入配置、账号与 OAuth 客户端参数至本机 DPAPI 加密库（不传路径时也会自动探测常见默认位置；导入完成后建议清理旧明文文件）：
-
-```powershell
-.\target\release\agdeck.exe migrate `
-  --settings-ini "<path-to-FlClash-VPS-Switch>\settings.ini" `
-  --accounts-json "<path-to-legacy-data>\accounts.json" `
-  --switch-js "<path-to-switch-script>\switch.js"
+```text
+dist\AgDeck\
+├── agdeck.exe            # 唯一入口（双击打开控制台，自动拉起/更新系统托盘）
+└── bin\
+    ├── agdeck-tray.exe   # 内部无黑窗托盘与零黑窗快捷方式后台组件
+    └── ag-patcher.exe    # 独立解限 CLI（可选）
 ```
 
-> **提示（OAuth 登录前置）**：出于开源安全要求，仓库不包含任何硬编码 Google OAuth Client Secret。使用 `agdeck account login` 前，请先通过 `agdeck migrate --switch-js <path>` 或 `agdeck account oauth-set --client personal --client-id <ID>` 导入你的 OAuth 客户端参数（或直接通过 `agdeck account capture` 捕获本机已登录账号入库，无需 OAuth 客户端密钥）。
+> 开发者在 `target\release\` 或 `target\debug\` 中直接运行平铺产物也同样兼容。
 
 ### 日常使用命令
 
@@ -106,11 +109,16 @@ agdeck exit probe
 agdeck exit disable        # 断通道并保持防漏锁死
 agdeck exit restore-all    # 彻底卸载防漏脚本
 
-# 离线切号、本机捕获与账号绑定出口
+# 账号捕获、登录/导入、双窗额度、指纹隔离与切号
 agdeck account capture                        # 捕获当前系统已登录账号入库
-agdeck account login --client personal        # 需先导入 OAuth 客户端参数，强制走代理
+agdeck account oauth-set --client personal    # 将 OAuth Client ID/Secret 加密存入本机 DPAPI（也可通过 AGDECK_OAUTH_* 环境变量传入）
+agdeck account login --client personal        # 强制走代理的浏览器 OAuth 登录（支持 --manual 手动粘贴回调）
+agdeck account import-token                   # 遮罩输入或 --stdin 直接导入 refresh_token
+agdeck account quota --all --refresh          # 按账号绑定出口严格隔离刷新全部 5h/7d 额度
+agdeck account probe-ban 1                    # 手动执行单次数据面 TOS 封禁探测
+agdeck account device show                    # 查看原始基线与各账号独立设备指纹
 agdeck account bind-exit 1 --exit home-us
-agdeck account switch 1                       # 自动切出口 -> 离线写凭据 -> 免 TUN 启动
+agdeck account switch 1                       # 切出口 -> 刷新令牌 -> 全端双写与指纹同步 -> 免 TUN 启动（加 --offline 可跳过联网刷新）
 agdeck account restore-backup --index 0       # 按编号安全恢复 Keyring 历史备份
 
 # 免 TUN 启动与 CLI (agy) 代理包装
