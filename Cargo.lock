@@ -2942,6 +2942,7 @@ dependencies = [
  "app-core",
  "chrono",
  "fs2",
+ "memchr",
  "patcher-core",
  "proxy-core",
  "semver",
