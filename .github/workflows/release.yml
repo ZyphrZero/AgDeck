@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  build-windows:
+    needs: [verify]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --workspace
+      - name: Package Windows bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/agdeck-windows-x64 | Out-Null
+          Copy-Item target/release/agdeck.exe dist/agdeck-windows-x64/
+          Copy-Item target/release/agdeck-tray.exe dist/agdeck-windows-x64/
+          Copy-Item target/release/ag-patcher.exe dist/agdeck-windows-x64/
+          Copy-Item LICENSE, README.md, README_EN.md dist/agdeck-windows-x64/
+          Compress-Archive -Path dist/agdeck-windows-x64/* -DestinationPath dist/agdeck-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/agdeck-windows-x64.zip
+
+  build-patcher-posix:
+    needs: [verify]
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: ag-patcher-linux-x64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: ag-patcher-macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: ag-patcher-macos-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p app-core -p patcher-core -p ag-patcher-cli --target ${{ matrix.target }} --all-targets -- -D warnings
+      - name: Run native POSIX unit tests
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: cargo test -p app-core -p patcher-core -p ag-patcher-cli
+      - run: cargo build --release -p ag-patcher-cli --target ${{ matrix.target }}
+      - name: Package POSIX tar.gz bundle (GPL-3.0)
+        run: |
+          mkdir -p "dist/${{ matrix.artifact }}"
+          cp "target/${{ matrix.target }}/release/ag-patcher" "dist/${{ matrix.artifact }}/ag-patcher"
+          chmod +x "dist/${{ matrix.artifact }}/ag-patcher"
+          cp LICENSE README.md README_EN.md "dist/${{ matrix.artifact }}/"
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.tar.gz
+
+  publish:
+    needs: [build-windows, build-patcher-posix]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

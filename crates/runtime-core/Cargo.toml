@@ -1,0 +1,25 @@
+[package]
+name = "runtime-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+account-core.workspace = true
+app-core.workspace = true
+chrono.workspace = true
+patcher-core.workspace = true
+proxy-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+winreg.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

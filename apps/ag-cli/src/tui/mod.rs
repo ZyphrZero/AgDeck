@@ -1,0 +1,3745 @@
+pub mod render;
+pub mod state;
+
+use crate::theme::{THEME_IDS, UiStyle};
+use crate::tui::state::{
+    AccountsItem, ExitFormState, ExitsItem, HitAction, InputKind, LaunchItem, OAuthFormState,
+    Overlay, PaneFocus, Section, SettingsItem, TuiState,
+};
+use crate::{target_override_for, target_patch_overrides};
+use anyhow::{Result, bail};
+use app_core::crypto::exit_socks_pass_key;
+use app_core::{
+    AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, I18n, OAuthClientKind, SecretStore,
+};
+use base64::Engine;
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use patcher_core::{PatchCache, TargetInspection, TargetKind};
+use proxy_core::{ExitLinkState, ProxyLiveSnapshot, sample_live_status};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
+use runtime_core::{
+    LaunchOptions, LaunchTarget, PatchOp, PowertoolsStatus, SwitchOptions, TrayStatus,
+    create_desktop_shortcut_at, ensure_tray_started, inspect_tray_status, launch_gui_target,
+    remove_desktop_shortcut, restore_keyring_backup_safe, run_patch_with_ondemand_uac,
+    set_tray_autostart, stop_tray_helper, switch_account_fail_closed, sync_powertools_proxy,
+    verify_fail_closed_gate,
+};
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+enum BgMessage {
+    StatusRefresh {
+        poll_gen: u64,
+        probe_remote: bool,
+        snap: Box<ProxyLiveSnapshot>,
+        email: Option<String>,
+        powertools: PowertoolsStatus,
+        tray_status: TrayStatus,
+    },
+    PatchRefresh {
+        targets: Vec<TargetInspection>,
+        banner: Option<String>,
+    },
+    LogLine(String),
+    TaskDone {
+        banner: String,
+        logs: Vec<String>,
+        reload_config_and_vault: bool,
+        patch_targets: Option<Vec<TargetInspection>>,
+        clear_probe_failed: bool,
+        report: Option<(String, Vec<String>)>,
+    },
+}
+
+struct TerminalGuard;
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        // DisableMouseCapture MUST run before disable_raw_mode on Windows so crossterm restores
+        // the original shell console mode instead of overwriting it back to raw mode.
+        let _ = execute!(
+            out,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+/// RAII guard guaranteeing `poll_inflight` is ALWAYS reset even if a worker panics.
+struct InflightResetGuard(Arc<AtomicBool>);
+impl Drop for InflightResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub fn run_tui(
+    paths: AppPaths,
+    custom_data_dir: Option<PathBuf>,
+    config: AppConfig,
+    secrets: SecretStore,
+    i18n: I18n,
+    theme_override: Option<&str>,
+    style_override: Option<&str>,
+) -> Result<()> {
+    // Prime OSC 11 terminal light/dark detection BEFORE entering raw mode so terminal query
+    // responses never race with crossterm's raw-mode input parser.
+    crate::theme::prime_terminal_theme_detection();
+
+    let mut state = TuiState::load(
+        paths,
+        custom_data_dir,
+        config,
+        secrets,
+        i18n,
+        theme_override,
+        style_override,
+    );
+
+    if state.config.ui.auto_start_tray {
+        match ensure_tray_started(&state.paths, state.custom_data_dir.as_deref(), true) {
+            Ok(true) => {
+                state.tray_status.running = true;
+                state.push_log("[OK] Auto-started Windows system tray icon (agdeck-tray.exe)");
+            }
+            Ok(false) => {
+                state.tray_status = inspect_tray_status(&state.paths);
+            }
+            Err(e) => {
+                state.push_log(format!("[WARN] System tray icon not auto-started: {e}"));
+            }
+        }
+    }
+
+    let mut stdout = io::stdout();
+    // EnableMouseCapture BEFORE enable_raw_mode so Windows snapshots the untouched shell console mode.
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    enable_raw_mode()?;
+    let _guard = TerminalGuard;
+
+    // Gate terminal teardown strictly to main-thread panics so a background worker panic
+    // (caught by catch_unwind) never corrupts the live TUI session.
+    let main_thread_id = std::thread::current().id();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().id() == main_thread_id {
+            let mut out = io::stdout();
+            let _ = execute!(
+                out,
+                DisableMouseCapture,
+                LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            let _ = disable_raw_mode();
+        }
+        prev_hook(info);
+    }));
+
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal = Terminal::new(backend)?;
+
+    let (tx, rx): (Sender<BgMessage>, Receiver<BgMessage>) = mpsc::channel();
+    let res = event_loop(&mut terminal, &mut state, &tx, &rx);
+    let _ = terminal.show_cursor();
+    res
+}
+
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    st: &mut TuiState,
+    tx: &Sender<BgMessage>,
+    rx: &Receiver<BgMessage>,
+) -> Result<()> {
+    let mut last_local_poll = Instant::now();
+    let mut last_remote_poll = Instant::now() - Duration::from_secs(12);
+    let mut last_spinner_tick = Instant::now();
+    let mut needs_redraw = true;
+    let poll_inflight = Arc::new(AtomicBool::new(false));
+
+    while !st.should_quit {
+        while let Ok(msg) = rx.try_recv() {
+            needs_redraw = true;
+            match msg {
+                BgMessage::StatusRefresh {
+                    poll_gen,
+                    probe_remote,
+                    snap,
+                    email,
+                    powertools,
+                    tray_status,
+                } => {
+                    if poll_gen >= st.poll_gen {
+                        let mut next_snap = *snap;
+                        // Preserve 15s remote probe IP & Connected/ProbeFailed across 2s local polls when exit hasn't changed.
+                        if !probe_remote {
+                            let same_exit =
+                                st.live_proxy.active_exit.as_ref().map(|e| e.id.as_str())
+                                    == next_snap.active_exit.as_ref().map(|e| e.id.as_str());
+                            if same_exit && next_snap.exit_state == ExitLinkState::Listening {
+                                if st.live_proxy.exit_state == ExitLinkState::Connected
+                                    && st.live_proxy.direct_ip.is_some()
+                                {
+                                    next_snap.exit_state = ExitLinkState::Connected;
+                                    next_snap.direct_ip = st.live_proxy.direct_ip.clone();
+                                } else if st.live_proxy.exit_state == ExitLinkState::ProbeFailed {
+                                    next_snap.exit_state = ExitLinkState::ProbeFailed;
+                                }
+                            }
+                        }
+                        st.live_proxy = next_snap;
+                        st.active_keyring_email = email;
+                        st.powertools = Some(powertools);
+                        st.tray_status = tray_status;
+                        if st.status_banner == "Refreshing status..."
+                            || st.status_banner == "正在刷新状态..."
+                        {
+                            st.status_banner.clear();
+                        }
+                    }
+                    if !st.busy
+                        && let Some(req_remote) = st.pending_refresh.take()
+                    {
+                        request_status_refresh(st, tx, req_remote, &poll_inflight);
+                    }
+                }
+                BgMessage::PatchRefresh { targets, banner } => {
+                    if !targets.is_empty() {
+                        st.patch_targets = targets;
+                    }
+                    if let Some(b) = banner {
+                        st.status_banner = b;
+                    }
+                    st.busy = false;
+                    st.busy_label.clear();
+                    st.clamp_selections();
+                }
+                BgMessage::LogLine(line) => {
+                    st.push_log(line);
+                }
+                BgMessage::TaskDone {
+                    banner,
+                    logs,
+                    reload_config_and_vault,
+                    patch_targets,
+                    clear_probe_failed,
+                    report,
+                } => {
+                    for l in logs {
+                        st.push_log(l);
+                    }
+                    if let Some(list) = patch_targets {
+                        st.patch_targets = list;
+                    }
+                    if clear_probe_failed && st.live_proxy.exit_state == ExitLinkState::ProbeFailed
+                    {
+                        st.live_proxy.exit_state = ExitLinkState::Listening;
+                    }
+                    let is_err = banner.starts_with("[ERR]");
+                    st.status_banner = banner;
+                    st.busy = false;
+                    st.busy_label.clear();
+                    if let Some((title, lines)) = report {
+                        st.overlay = Overlay::ReportView {
+                            title,
+                            lines,
+                            scroll: 0,
+                        };
+                    } else if is_err {
+                        // Auto-expand log drawer on failure so the user immediately sees error context.
+                        st.logs_expanded = true;
+                    }
+                    if reload_config_and_vault {
+                        if let Ok(c) = AppConfig::load_or_default(&st.paths) {
+                            st.config = c;
+                        }
+                        if let Ok(s) = SecretStore::load_or_default(&st.paths) {
+                            st.secrets = s;
+                        }
+                        if let Ok(v) = account_core::load_vault(&st.paths) {
+                            st.accounts = v;
+                        }
+                        st.active_keyring_email = account_core::read_active_email();
+                        st.app_shortcut = runtime_core::inspect_shortcut(LaunchTarget::App).ok();
+                        st.ide_shortcut = runtime_core::inspect_shortcut(LaunchTarget::Ide).ok();
+                        st.clamp_selections();
+                        st.poll_gen = st.poll_gen.wrapping_add(1);
+                        request_status_refresh(st, tx, false, &poll_inflight);
+                    }
+                }
+            }
+        }
+
+        if st.busy
+            && !st.config.ui.reduced_motion
+            && last_spinner_tick.elapsed() >= Duration::from_millis(120)
+        {
+            st.spinner_tick = st.spinner_tick.wrapping_add(1);
+            last_spinner_tick = Instant::now();
+            needs_redraw = true;
+        }
+
+        // Background non-blocking polling: drain queued refresh first, then 15s remote / 2s local.
+        if !st.busy && !poll_inflight.load(Ordering::Acquire) {
+            if let Some(req_remote) = st.pending_refresh.take() {
+                last_local_poll = Instant::now();
+                if req_remote {
+                    last_remote_poll = Instant::now();
+                }
+                request_status_refresh(st, tx, req_remote, &poll_inflight);
+            } else if last_remote_poll.elapsed() >= Duration::from_secs(15) {
+                last_remote_poll = Instant::now();
+                last_local_poll = Instant::now();
+                request_status_refresh(st, tx, true, &poll_inflight);
+            } else if last_local_poll.elapsed() >= Duration::from_secs(2) {
+                last_local_poll = Instant::now();
+                request_status_refresh(st, tx, false, &poll_inflight);
+            }
+        }
+
+        if needs_redraw {
+            terminal.draw(|f| render::draw(f, st))?;
+            needs_redraw = false;
+        }
+
+        if event::poll(Duration::from_millis(120))? {
+            // Drain queued no-op events (especially Windows MouseEventKind::Moved bursts and
+            // KeyEventKind::Release) in one batch without redrawing, stopping immediately once
+            // a real stateful event arrives so hitboxes refresh before any subsequent click.
+            let mut drained = 0usize;
+            loop {
+                let handled = match event::read()? {
+                    Event::Key(key) => {
+                        if key.kind == KeyEventKind::Press {
+                            handle_key(st, key, tx, &poll_inflight);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Event::Mouse(mouse) => {
+                        if matches!(
+                            mouse.kind,
+                            MouseEventKind::Down(MouseButton::Left)
+                                | MouseEventKind::ScrollUp
+                                | MouseEventKind::ScrollDown
+                        ) {
+                            handle_mouse(st, mouse, tx, &poll_inflight);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Event::Resize(_, _) | Event::FocusGained => true,
+                    _ => false,
+                };
+                if handled {
+                    needs_redraw = true;
+                    break;
+                }
+                drained += 1;
+                if drained >= 256 || !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Queue or immediately launch a background status refresh so user `R` presses and post-action
+/// refreshes are never silently dropped while another poll is in-flight.
+fn request_status_refresh(
+    st: &mut TuiState,
+    tx: &Sender<BgMessage>,
+    probe_remote: bool,
+    inflight: &Arc<AtomicBool>,
+) {
+    if inflight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        st.pending_refresh = Some(st.pending_refresh.unwrap_or(false) || probe_remote);
+        return;
+    }
+    let poll_gen = st.poll_gen;
+    let paths = st.paths.clone();
+    let cfg = st.config.clone();
+    let sec = st.secrets.clone();
+    let tx = tx.clone();
+    let flag = Arc::clone(inflight);
+    std::thread::spawn(move || {
+        let _reset = InflightResetGuard(flag);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let snap = sample_live_status(&paths, &cfg, &sec, probe_remote);
+            let email = account_core::read_active_email();
+            let proxy_url = format!("http://127.0.0.1:{}", snap.client.mixed_port);
+            let powertools = runtime_core::inspect_powertools_proxy(
+                &proxy_url,
+                runtime_core::BYPASS_CSV,
+                cfg.targets.force_http1,
+            );
+            let tray_status = inspect_tray_status(&paths);
+            (snap, email, powertools, tray_status)
+        }));
+        drop(_reset);
+        if let Ok((snap, email, powertools, tray_status)) = res {
+            let _ = tx.send(BgMessage::StatusRefresh {
+                poll_gen,
+                probe_remote,
+                snap: Box::new(snap),
+                email,
+                powertools,
+                tray_status,
+            });
+        } else {
+            let _ = tx.send(BgMessage::LogLine(
+                "[ERR] Background status refresh panicked unexpectedly".into(),
+            ));
+        }
+    });
+}
+
+fn copy_clipboard_best_effort(text: &str) -> bool {
+    #[cfg(windows)]
+    let native_ok = {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::GlobalFree;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        };
+        const CF_UNICODETEXT: u32 = 13;
+
+        let mut ok = false;
+        let wide: Vec<u16> = OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                if EmptyClipboard() != 0 {
+                    let bytes = wide.len() * std::mem::size_of::<u16>();
+                    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+                    if !hmem.is_null() {
+                        let dst = GlobalLock(hmem) as *mut u16;
+                        if dst.is_null() {
+                            GlobalFree(hmem);
+                        } else {
+                            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                            GlobalUnlock(hmem);
+                            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                                GlobalFree(hmem);
+                            } else {
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+                CloseClipboard();
+            }
+        }
+        ok
+    };
+    #[cfg(not(windows))]
+    let native_ok = true;
+
+    let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+    let _ = write!(io::stdout(), "\x1b]52;c;{encoded}\x07");
+    let _ = io::stdout().flush();
+    native_ok
+}
+
+fn is_ctrl_shortcut_without_alt(mods: KeyModifiers) -> bool {
+    mods.contains(KeyModifiers::CONTROL) && !mods.contains(KeyModifiers::ALT)
+}
+
+fn toggle_logs_drawer(st: &mut TuiState) {
+    if matches!(st.overlay, Overlay::PlainCopyView) {
+        st.overlay = Overlay::None;
+        st.logs_expanded = false;
+    } else if !st.logs_expanded {
+        st.logs_expanded = true;
+        st.log_scroll = 0;
+    } else {
+        st.overlay = Overlay::PlainCopyView;
+        st.log_scroll = 0;
+    }
+}
+
+fn open_full_logs(st: &mut TuiState) {
+    st.overlay = Overlay::PlainCopyView;
+    st.log_scroll = 0;
+}
+
+fn load_runtime_log_history(st: &mut TuiState) {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = st.paths.runtime_log_file();
+    let res: Result<Vec<String>> = (|| {
+        let mut f = std::fs::File::open(&path)?;
+        let len = f.metadata()?.len();
+        const MAX_TAIL_BYTES: u64 = 512 * 1024;
+        if len > MAX_TAIL_BYTES {
+            f.seek(SeekFrom::End(-(MAX_TAIL_BYTES as i64)))?;
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(ToString::to_string)
+            .collect();
+        if len > MAX_TAIL_BYTES && !lines.is_empty() {
+            // Drop first potentially partial UTF-8/line slice after seeking into the middle of the file.
+            lines.remove(0);
+        }
+        if lines.len() > 800 {
+            let drop_n = lines.len() - 800;
+            lines.drain(0..drop_n);
+        }
+        Ok(lines)
+    })();
+    match res {
+        Ok(lines) => {
+            let count = lines.len();
+            if count > 0 {
+                st.logs = lines;
+                st.log_scroll = 0;
+            }
+            st.status_banner = if st.is_zh() {
+                format!("[OK] 已从 runtime.log 加载最近 {count} 条历史日志")
+            } else {
+                format!("[OK] Loaded latest {count} history lines from runtime.log")
+            };
+        }
+        Err(e) => {
+            st.status_banner = if st.is_zh() {
+                format!("[WARN] 尚未找到磁盘日志文件或读取失败: {e}")
+            } else {
+                format!("[WARN] Could not read runtime.log: {e}")
+            };
+        }
+    }
+}
+
+fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
+    col >= r.x
+        && col < r.x.saturating_add(r.width)
+        && row >= r.y
+        && row < r.y.saturating_add(r.height)
+}
+
+fn update_config_locked<F>(st: &mut TuiState, mutate: F) -> Result<()>
+where
+    F: FnOnce(&mut AppConfig) -> Result<()>,
+{
+    let _lock = app_core::acquire_process_lock(&st.paths)?;
+    let mut fresh = AppConfig::load_or_default(&st.paths)?;
+    mutate(&mut fresh)?;
+    fresh.save(&st.paths)?;
+    st.config = fresh;
+    Ok(())
+}
+
+fn update_vault_locked<F>(st: &mut TuiState, mutate: F) -> Result<()>
+where
+    F: FnOnce(&mut app_core::AccountStore) -> Result<()>,
+{
+    let _lock = app_core::acquire_process_lock(&st.paths)?;
+    let mut fresh = account_core::load_vault(&st.paths)?;
+    mutate(&mut fresh)?;
+    account_core::save_vault(&st.paths, &fresh)?;
+    st.accounts = fresh;
+    Ok(())
+}
+
+fn open_theme_drawer(st: &mut TuiState) {
+    st.theme_idx = THEME_IDS
+        .iter()
+        .position(|&t| t == st.theme.theme_id)
+        .unwrap_or(1);
+    st.style_idx = UiStyle::ALL
+        .iter()
+        .position(|&s| s == st.theme.style)
+        .unwrap_or(0);
+    st.overlay = Overlay::ThemeDrawer {
+        prev_theme: st.theme.theme_id.clone(),
+        prev_style: st.theme.style.id().to_string(),
+        prev_transparent: st.config.ui.transparent_bg,
+    };
+}
+
+fn toggle_language(st: &mut TuiState) {
+    st.i18n.toggle();
+    let loc = st.i18n.locale().to_string();
+    if let Err(e) = update_config_locked(st, |cfg| {
+        cfg.ui.language = Some(loc);
+        Ok(())
+    }) {
+        st.status_banner = format!("[ERR] Failed to save language: {e}");
+    } else {
+        st.status_banner = format!("Language -> {}", st.i18n.language_name());
+    }
+}
+
+fn handle_mouse(
+    st: &mut TuiState,
+    mouse: MouseEvent,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    let col = mouse.column;
+    let row = mouse.row;
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp => {
+            if let Overlay::ReportView { scroll, .. } = &mut st.overlay {
+                *scroll = scroll.saturating_sub(3);
+                return;
+            }
+            if matches!(st.overlay, Overlay::PlainCopyView)
+                || st.log_area.is_some_and(|r| rect_contains(r, col, row))
+            {
+                st.log_scroll = (st.log_scroll + 3).min(st.logs.len().saturating_sub(1));
+                return;
+            }
+            if matches!(st.overlay, Overlay::None)
+                && st.list_area.is_some_and(|r| rect_contains(r, col, row))
+            {
+                st.move_selection(-1);
+            }
+            return;
+        }
+        MouseEventKind::ScrollDown => {
+            if let Overlay::ReportView { lines, scroll, .. } = &mut st.overlay {
+                let max_s = lines.len().saturating_sub(1);
+                *scroll = (*scroll + 3).min(max_s);
+                return;
+            }
+            if matches!(st.overlay, Overlay::PlainCopyView)
+                || st.log_area.is_some_and(|r| rect_contains(r, col, row))
+            {
+                st.log_scroll = st.log_scroll.saturating_sub(3);
+                return;
+            }
+            if matches!(st.overlay, Overlay::None)
+                && st.list_area.is_some_and(|r| rect_contains(r, col, row))
+            {
+                st.move_selection(1);
+            }
+            return;
+        }
+        MouseEventKind::Down(MouseButton::Left) => {}
+        _ => return,
+    }
+
+    // Search registered hitboxes in reverse so overlays/modals take priority over underlying widgets.
+    let hit = st
+        .click_regions
+        .iter()
+        .rev()
+        .find(|cr| rect_contains(cr.rect, col, row))
+        .map(|cr| cr.action.clone());
+
+    let Some(action) = hit else {
+        return;
+    };
+
+    // If an overlay is active, only process overlay-scoped actions so clicks never leak behind modals.
+    if !matches!(st.overlay, Overlay::None) {
+        match action {
+            HitAction::CloseOverlay => {
+                if let Overlay::ThemeDrawer {
+                    prev_theme,
+                    prev_style,
+                    prev_transparent,
+                } = st.overlay.clone()
+                {
+                    st.revert_theme(&prev_theme, &prev_style, prev_transparent);
+                }
+                if matches!(st.overlay, Overlay::PlainCopyView) {
+                    st.logs_expanded = false;
+                }
+                st.overlay = Overlay::None;
+            }
+            HitAction::LogBackToDrawer => {
+                st.overlay = Overlay::None;
+                st.logs_expanded = true;
+            }
+            HitAction::LogScrollTop => {
+                st.log_scroll = st.logs.len().saturating_sub(1);
+            }
+            HitAction::LogScrollBottom => {
+                st.log_scroll = 0;
+            }
+            HitAction::LogCopyAll => {
+                let joined = st.logs.join("\n");
+                st.status_banner = if copy_clipboard_best_effort(&joined) {
+                    if st.is_zh() {
+                        format!("[OK] 已复制 {} 条日志到剪贴板", st.logs.len())
+                    } else {
+                        format!("[OK] Copied {} log lines to clipboard", st.logs.len())
+                    }
+                } else {
+                    "[WARN] Clipboard busy (OSC 52 emitted)".into()
+                };
+            }
+            HitAction::LogLoadHistory => {
+                load_runtime_log_history(st);
+            }
+            HitAction::LogClear => {
+                st.logs.clear();
+                st.log_scroll = 0;
+                st.status_banner = if st.is_zh() {
+                    "[OK] 已清空当前屏幕日志（磁盘 runtime.log 保持完整）".into()
+                } else {
+                    "[OK] Cleared screen logs (disk runtime.log preserved)".into()
+                };
+            }
+            HitAction::ConfirmYes => {
+                if let Overlay::Confirm { cmd_id, .. } = st.overlay.clone() {
+                    st.overlay = Overlay::None;
+                    execute_confirmed_command(st, &cmd_id, tx, poll_inflight);
+                }
+            }
+            HitAction::ConfirmNo => {
+                st.overlay = Overlay::None;
+                st.status_banner = if st.is_zh() {
+                    "已取消操作".into()
+                } else {
+                    "Cancelled".into()
+                };
+            }
+            HitAction::FormFocusField(idx) => match &mut st.overlay {
+                Overlay::ExitForm(f) => f.focus = idx.min(4),
+                Overlay::OAuthForm(f) => f.focus = idx.min(1),
+                _ => {}
+            },
+            HitAction::FormToggleClearPass => {
+                if let Overlay::ExitForm(f) = &mut st.overlay {
+                    f.clear_existing_secret = !f.clear_existing_secret;
+                    if f.clear_existing_secret {
+                        f.fields[4].clear();
+                    }
+                }
+            }
+            HitAction::FormToggleOAuthKind => {
+                if let Overlay::OAuthForm(f) = &mut st.overlay {
+                    f.kind = match f.kind {
+                        OAuthClientKind::Personal => OAuthClientKind::Gcp,
+                        OAuthClientKind::Gcp => OAuthClientKind::Personal,
+                    };
+                    let (k_id, _) = account_core::oauth::oauth_id_secret_keys(f.kind);
+                    f.fields[0] = st.secrets.get(k_id).unwrap_or("").to_string();
+                    f.fields[1].clear();
+                    f.error = None;
+                }
+            }
+            HitAction::FormSubmit => match st.overlay.clone() {
+                Overlay::ExitForm(form) => submit_exit_form(st, form, tx, poll_inflight),
+                Overlay::OAuthForm(form) => submit_oauth_form(st, form),
+                Overlay::Input { kind, value, .. } => {
+                    st.overlay = Overlay::None;
+                    submit_input_modal(st, kind, value, tx, poll_inflight);
+                }
+                _ => {}
+            },
+            HitAction::ReportCopy => {
+                if let Overlay::ReportView { lines, .. } = &st.overlay {
+                    let joined = lines.join("\n");
+                    st.status_banner = if copy_clipboard_best_effort(&joined) {
+                        if st.is_zh() {
+                            "[OK] 已复制完整报告到剪贴板".into()
+                        } else {
+                            "[OK] Copied full report to clipboard".into()
+                        }
+                    } else {
+                        "[WARN] Clipboard busy (OSC 52 emitted)".into()
+                    };
+                }
+            }
+            HitAction::PaletteSelect(idx) => {
+                let cmds = st.filtered_palette_commands();
+                if let Some(cmd) = cmds.get(idx) {
+                    let id = cmd.id;
+                    st.overlay = Overlay::None;
+                    if st.busy && !id.starts_with("ui.") && !id.starts_with("nav.") {
+                        st.status_banner = format!("Busy: {}...", st.busy_label);
+                    } else {
+                        dispatch_command(st, id, tx, poll_inflight);
+                    }
+                }
+            }
+            HitAction::ThemeSelectPalette(idx) => {
+                st.theme_idx = idx % THEME_IDS.len();
+                st.theme_tab_style = false;
+                st.preview_selected_theme();
+            }
+            HitAction::ThemeSelectStyle(idx) => {
+                st.style_idx = idx % UiStyle::ALL.len();
+                st.theme_tab_style = true;
+                st.preview_selected_theme();
+            }
+            HitAction::ThemeToggleTransparent => {
+                st.config.ui.transparent_bg = !st.config.ui.transparent_bg;
+                st.preview_selected_theme();
+            }
+            HitAction::ThemeSave => {
+                if let Err(e) = st.commit_selected_theme() {
+                    st.push_log(format!("[ERR] Failed to save theme: {e}"));
+                    st.status_banner = format!("[ERR] Failed to save theme: {e}");
+                } else {
+                    st.status_banner = format!(
+                        "[OK] Theme={} Style={}",
+                        st.theme.theme_id,
+                        st.theme.style.id()
+                    );
+                }
+                st.overlay = Overlay::None;
+            }
+            _ => {}
+        }
+        return;
+    }
+
+    match action {
+        HitAction::Nav(sec) => {
+            st.set_section(sec);
+        }
+        HitAction::ToggleLogs => {
+            toggle_logs_drawer(st);
+        }
+        HitAction::OpenFullLogs => {
+            open_full_logs(st);
+        }
+        HitAction::CollapseLogs => {
+            st.logs_expanded = false;
+        }
+        HitAction::OpenPalette => {
+            st.overlay = Overlay::CommandPalette;
+            st.palette_query.clear();
+            st.palette_idx = 0;
+        }
+        HitAction::OpenTheme => open_theme_drawer(st),
+        HitAction::ToggleLang => toggle_language(st),
+        HitAction::RefreshNow => {
+            st.status_banner = if st.is_zh() {
+                "正在刷新状态...".into()
+            } else {
+                "Refreshing status...".into()
+            };
+            request_status_refresh(st, tx, true, poll_inflight);
+        }
+        HitAction::OpenHelp => {
+            st.overlay = Overlay::Help;
+        }
+        HitAction::Quit => {
+            st.should_quit = true;
+        }
+        HitAction::SelectItem(idx) => {
+            st.pane_focus = PaneFocus::List;
+            let prev = match st.section {
+                Section::Overview => st.sel_overview,
+                Section::Exits => st.sel_exit,
+                Section::Accounts => st.sel_account,
+                Section::Patcher => st.sel_patch,
+                Section::Launch => st.sel_launch,
+                Section::Settings => st.sel_settings,
+            };
+            st.set_current_selection(idx);
+            // Clicking an Overview quick action or a toggle item activates immediately;
+            // clicking an already-selected item in other lists also triggers Enter cleanly!
+            let auto_trigger = match st.section {
+                Section::Overview => true,
+                Section::Exits => {
+                    !matches!(st.exits_items().get(idx), Some(ExitsItem::ExitProfile(_)))
+                        || prev == idx
+                }
+                Section::Accounts => {
+                    matches!(
+                        st.accounts_items().get(idx),
+                        Some(AccountsItem::HotSwitchToggle)
+                    ) || prev == idx
+                }
+                Section::Patcher => prev == idx,
+                Section::Launch => prev == idx,
+                Section::Settings => prev == idx,
+            };
+            if auto_trigger {
+                activate_current_list_item(st, tx, poll_inflight);
+            }
+        }
+        HitAction::RunCommand(cmd_id) => {
+            if let Some(idx) = st
+                .current_action_buttons()
+                .iter()
+                .position(|b| b.cmd_id == cmd_id)
+            {
+                st.sel_action_btn = idx;
+            }
+            if st.busy && !cmd_id.starts_with("ui.") && !cmd_id.starts_with("nav.") {
+                st.status_banner = format!("Busy: {}...", st.busy_label);
+            } else {
+                dispatch_command(st, &cmd_id, tx, poll_inflight);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn activate_current_list_item(
+    st: &mut TuiState,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    if st.busy {
+        st.status_banner = format!("Busy: {}...", st.busy_label);
+        return;
+    }
+    match st.section {
+        Section::Overview => {
+            let actions = st.overview_quick_actions();
+            if let Some((cmd_id, _)) = actions.get(st.sel_overview) {
+                dispatch_command(st, cmd_id, tx, poll_inflight);
+            }
+        }
+        Section::Exits => match st.exits_items().get(st.sel_exit).cloned() {
+            Some(ExitsItem::ExitProfile(i)) => {
+                if let Some(e) = st.config.exits.get(i).cloned() {
+                    let exit_id = e.id.clone();
+                    match update_config_locked(st, |cfg| {
+                        cfg.set_active_exit(&exit_id)?;
+                        Ok(())
+                    }) {
+                        Ok(()) => {
+                            st.push_log(format!("[OK] Selected active exit '{}'", e.name));
+                            st.status_banner = if st.is_zh() {
+                                format!(
+                                    "[OK] 已选中活跃出口「{}」（点击「开启出口」立即连接）",
+                                    e.name
+                                )
+                            } else {
+                                format!("[OK] Active exit -> {} (click Enable to connect)", e.name)
+                            };
+                            st.poll_gen = st.poll_gen.wrapping_add(1);
+                            request_status_refresh(st, tx, false, poll_inflight);
+                        }
+                        Err(err) => {
+                            st.push_log(format!("[ERR] Failed to select exit: {err}"));
+                            st.status_banner = format!("[ERR] {err}");
+                        }
+                    }
+                }
+            }
+            Some(ExitsItem::PinGoogle) => {
+                dispatch_command(st, "exit.pin.google", tx, poll_inflight)
+            }
+            Some(ExitsItem::PinClaude) => {
+                dispatch_command(st, "exit.pin.claude", tx, poll_inflight)
+            }
+            Some(ExitsItem::PinChatGpt) => {
+                dispatch_command(st, "exit.pin.chatgpt", tx, poll_inflight)
+            }
+            Some(ExitsItem::PinSaas) => dispatch_command(st, "exit.pin.saas", tx, poll_inflight),
+            Some(ExitsItem::ClientTypeCycle) => {
+                dispatch_command(st, "exit.client_type", tx, poll_inflight)
+            }
+            Some(ExitsItem::MixedPortConfig) => {
+                dispatch_command(st, "exit.mixed_port", tx, poll_inflight)
+            }
+            None => {}
+        },
+        Section::Accounts => match st.accounts_items().get(st.sel_account).cloned() {
+            Some(AccountsItem::Account(_)) => {
+                dispatch_command(st, "account.switch", tx, poll_inflight)
+            }
+            Some(AccountsItem::HotSwitchToggle) => {
+                dispatch_command(st, "launch.hot_switch", tx, poll_inflight)
+            }
+            None => {}
+        },
+        Section::Patcher => dispatch_command(st, "patch.apply", tx, poll_inflight),
+        Section::Launch => {
+            if let Some(item) = LaunchItem::ALL.get(st.sel_launch) {
+                dispatch_command(st, item.cmd_id(), tx, poll_inflight);
+            }
+        }
+        Section::Settings => {
+            if let Some(item) = SettingsItem::ALL.get(st.sel_settings) {
+                dispatch_command(st, item.cmd_id(), tx, poll_inflight);
+            }
+        }
+    }
+}
+
+fn handle_key(
+    st: &mut TuiState,
+    key: KeyEvent,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    if key.kind != KeyEventKind::Press {
+        return;
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        st.should_quit = true;
+        return;
+    }
+
+    match st.overlay.clone() {
+        Overlay::CommandPalette => {
+            handle_palette_key(st, key, tx, poll_inflight);
+            return;
+        }
+        Overlay::ThemeDrawer {
+            prev_theme,
+            prev_style,
+            prev_transparent,
+        } => {
+            handle_theme_drawer_key(st, key, &prev_theme, &prev_style, prev_transparent);
+            return;
+        }
+        Overlay::ExitForm(form) => {
+            handle_exit_form_key(st, key, form, tx, poll_inflight);
+            return;
+        }
+        Overlay::OAuthForm(form) => {
+            handle_oauth_form_key(st, key, form);
+            return;
+        }
+        Overlay::ReportView {
+            title,
+            lines,
+            mut scroll,
+        } => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Enter => {
+                    st.overlay = Overlay::None;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    st.overlay = Overlay::ReportView {
+                        title,
+                        lines,
+                        scroll,
+                    };
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = (scroll + 1).min(lines.len().saturating_sub(1));
+                    st.overlay = Overlay::ReportView {
+                        title,
+                        lines,
+                        scroll,
+                    };
+                }
+                KeyCode::PageUp => {
+                    scroll = scroll.saturating_sub(10);
+                    st.overlay = Overlay::ReportView {
+                        title,
+                        lines,
+                        scroll,
+                    };
+                }
+                KeyCode::PageDown => {
+                    scroll = (scroll + 10).min(lines.len().saturating_sub(1));
+                    st.overlay = Overlay::ReportView {
+                        title,
+                        lines,
+                        scroll,
+                    };
+                }
+                KeyCode::Char('c')
+                | KeyCode::Char('C')
+                | KeyCode::Char('y')
+                | KeyCode::Char('Y') => {
+                    let joined = lines.join("\n");
+                    st.status_banner = if copy_clipboard_best_effort(&joined) {
+                        if st.is_zh() {
+                            "[OK] 已复制完整报告到剪贴板".into()
+                        } else {
+                            "[OK] Copied full report to clipboard".into()
+                        }
+                    } else {
+                        "[WARN] Clipboard busy (OSC 52 emitted)".into()
+                    };
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::SecretCard => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('S') | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    st.overlay = Overlay::None;
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    let proxy = format!("http://127.0.0.1:{}", st.live_proxy.client.mixed_port);
+                    if copy_clipboard_best_effort(&proxy) {
+                        st.status_banner = format!("[OK] Copied {proxy}");
+                    } else {
+                        st.status_banner =
+                            format!("[WARN] Clipboard busy (OSC 52 emitted for {proxy})");
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::PlainCopyView => {
+            match key.code {
+                KeyCode::Esc
+                | KeyCode::F(2)
+                | KeyCode::Char('v')
+                | KeyCode::Char('V')
+                | KeyCode::Char('g')
+                | KeyCode::Char('G')
+                | KeyCode::Char('q')
+                | KeyCode::Char('Q') => {
+                    st.overlay = Overlay::None;
+                    st.logs_expanded = false;
+                }
+                KeyCode::Char('b') | KeyCode::Char('B') => {
+                    st.overlay = Overlay::None;
+                    st.logs_expanded = true;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    st.log_scroll = (st.log_scroll + 1).min(st.logs.len().saturating_sub(1));
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    st.log_scroll = st.log_scroll.saturating_sub(1);
+                }
+                KeyCode::PageUp => {
+                    st.log_scroll = (st.log_scroll + 15).min(st.logs.len().saturating_sub(1));
+                }
+                KeyCode::PageDown => {
+                    st.log_scroll = st.log_scroll.saturating_sub(15);
+                }
+                KeyCode::Home => {
+                    st.log_scroll = st.logs.len().saturating_sub(1);
+                }
+                KeyCode::End => {
+                    st.log_scroll = 0;
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    let joined = st.logs.join("\n");
+                    if copy_clipboard_best_effort(&joined) {
+                        st.status_banner = if st.is_zh() {
+                            format!("[OK] 已复制 {} 条日志到剪贴板", st.logs.len())
+                        } else {
+                            format!("[OK] Copied {} log lines to clipboard", st.logs.len())
+                        };
+                    } else {
+                        st.status_banner = "[WARN] Clipboard busy (OSC 52 emitted)".into();
+                    }
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    load_runtime_log_history(st);
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') => {
+                    st.logs.clear();
+                    st.log_scroll = 0;
+                    st.status_banner = if st.is_zh() {
+                        "[OK] 已清空当前屏幕日志（磁盘 runtime.log 保持完整）".into()
+                    } else {
+                        "[OK] Cleared screen logs (disk runtime.log preserved)".into()
+                    };
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::Help => {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) | KeyCode::Char('q')
+            ) {
+                st.overlay = Overlay::None;
+            }
+            return;
+        }
+        Overlay::Confirm { cmd_id, .. } => {
+            match key.code {
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    st.overlay = Overlay::None;
+                    execute_confirmed_command(st, &cmd_id, tx, poll_inflight);
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    st.overlay = Overlay::None;
+                    st.status_banner = if st.is_zh() {
+                        "已取消操作".into()
+                    } else {
+                        "Cancelled".into()
+                    };
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::Input {
+            kind,
+            prompt,
+            hint,
+            mut value,
+        } => {
+            match key.code {
+                KeyCode::Esc => {
+                    st.overlay = Overlay::None;
+                }
+                KeyCode::Backspace => {
+                    value.pop();
+                    st.overlay = Overlay::Input {
+                        kind,
+                        prompt,
+                        hint,
+                        value,
+                    };
+                }
+                KeyCode::Enter => {
+                    st.overlay = Overlay::None;
+                    submit_input_modal(st, kind, value, tx, poll_inflight);
+                }
+                KeyCode::Char(c) if !is_ctrl_shortcut_without_alt(key.modifiers) => {
+                    value.push(c);
+                    st.overlay = Overlay::Input {
+                        kind,
+                        prompt,
+                        hint,
+                        value,
+                    };
+                }
+                _ => {}
+            }
+            return;
+        }
+        Overlay::None => {}
+    }
+
+    // Global shortcuts
+    match (key.modifiers, key.code) {
+        (KeyModifiers::CONTROL, KeyCode::Char('k')) | (_, KeyCode::Char('/')) => {
+            st.overlay = Overlay::CommandPalette;
+            st.palette_query.clear();
+            st.palette_idx = 0;
+            return;
+        }
+        (_, KeyCode::Char('?')) | (_, KeyCode::F(1)) => {
+            st.overlay = Overlay::Help;
+            return;
+        }
+        (_, KeyCode::F(2)) | (_, KeyCode::Char('g')) | (_, KeyCode::Char('G')) => {
+            toggle_logs_drawer(st);
+            return;
+        }
+        (_, KeyCode::PageUp) => {
+            st.log_scroll = (st.log_scroll + 4).min(st.logs.len().saturating_sub(1));
+            return;
+        }
+        (_, KeyCode::PageDown) => {
+            st.log_scroll = st.log_scroll.saturating_sub(4);
+            return;
+        }
+        (_, KeyCode::Char('q')) | (_, KeyCode::Char('Q')) => {
+            st.should_quit = true;
+            return;
+        }
+        (_, KeyCode::Char('h')) | (_, KeyCode::Char('H')) => {
+            st.set_section(Section::Overview);
+            return;
+        }
+        (_, KeyCode::Char('1')) => {
+            st.set_section(Section::Exits);
+            return;
+        }
+        (_, KeyCode::Char('2')) => {
+            st.set_section(Section::Accounts);
+            return;
+        }
+        (_, KeyCode::Char('3')) => {
+            st.set_section(Section::Patcher);
+            return;
+        }
+        (_, KeyCode::Char('4')) => {
+            st.set_section(Section::Launch);
+            return;
+        }
+        (_, KeyCode::Char('5')) => {
+            st.set_section(Section::Settings);
+            return;
+        }
+        (_, KeyCode::Tab) => {
+            let idx = Section::ALL
+                .iter()
+                .position(|&s| s == st.section)
+                .unwrap_or(0);
+            st.set_section(Section::ALL[(idx + 1) % Section::ALL.len()]);
+            return;
+        }
+        (_, KeyCode::BackTab) => {
+            let idx = Section::ALL
+                .iter()
+                .position(|&s| s == st.section)
+                .unwrap_or(0);
+            let prev = (idx + Section::ALL.len() - 1) % Section::ALL.len();
+            st.set_section(Section::ALL[prev]);
+            return;
+        }
+        (_, KeyCode::Esc) if st.pane_focus == PaneFocus::Actions => {
+            st.pane_focus = PaneFocus::List;
+            return;
+        }
+        (_, KeyCode::Right) => {
+            if st.pane_focus == PaneFocus::List {
+                if !st.current_action_buttons().is_empty() {
+                    st.pane_focus = PaneFocus::Actions;
+                    st.clamp_selections();
+                }
+            } else {
+                st.move_action_horizontal(1);
+            }
+            return;
+        }
+        (_, KeyCode::Left) => {
+            if st.pane_focus == PaneFocus::Actions {
+                st.move_action_horizontal(-1);
+            }
+            return;
+        }
+        (_, KeyCode::Char('[')) => {
+            let next_collapsed = !st.sidebar_collapsed;
+            st.sidebar_collapsed = next_collapsed;
+            if let Err(e) = update_config_locked(st, |cfg| {
+                cfg.ui.sidebar_collapsed = next_collapsed;
+                Ok(())
+            }) {
+                st.status_banner = format!("[ERR] Failed to save layout: {e}");
+            }
+            return;
+        }
+        (_, KeyCode::Char('t')) | (_, KeyCode::Char('T')) => {
+            open_theme_drawer(st);
+            return;
+        }
+        (_, KeyCode::Char('S')) => {
+            st.overlay = Overlay::SecretCard;
+            return;
+        }
+        (_, KeyCode::Char('v')) | (_, KeyCode::Char('V')) => {
+            open_full_logs(st);
+            return;
+        }
+        (_, KeyCode::Char('y')) | (_, KeyCode::Char('Y')) => {
+            let joined = st.logs.join("\n");
+            if copy_clipboard_best_effort(&joined) {
+                st.status_banner = "[OK] Copied logs to clipboard".into();
+            } else {
+                st.status_banner = "[WARN] Clipboard busy (OSC 52 emitted)".into();
+            }
+            return;
+        }
+        (_, KeyCode::Char('l')) | (_, KeyCode::Char('L')) => {
+            toggle_language(st);
+            return;
+        }
+        (_, KeyCode::Char('r')) | (_, KeyCode::Char('R')) => {
+            st.status_banner = if st.is_zh() {
+                "正在刷新状态...".into()
+            } else {
+                "Refreshing status...".into()
+            };
+            request_status_refresh(st, tx, true, poll_inflight);
+            return;
+        }
+        (_, KeyCode::Up) | (_, KeyCode::Char('k')) => {
+            if st.pane_focus == PaneFocus::Actions {
+                st.move_action_vertical(-1);
+            } else {
+                st.move_selection(-1);
+            }
+            return;
+        }
+        (_, KeyCode::Down) | (_, KeyCode::Char('j')) => {
+            if st.pane_focus == PaneFocus::Actions {
+                st.move_action_vertical(1);
+            } else {
+                st.move_selection(1);
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    // When focus is inside the right-pane action buttons (or Overview top banner button),
+    // Enter or Space executes the highlighted button directly.
+    if st.pane_focus == PaneFocus::Actions
+        && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+    {
+        if let Some(btn) = st.current_action_buttons().get(st.sel_action_btn).cloned() {
+            if st.busy && !btn.cmd_id.starts_with("ui.") && !btn.cmd_id.starts_with("nav.") {
+                st.status_banner = format!("Busy: {}...", st.busy_label);
+            } else {
+                dispatch_command(st, &btn.cmd_id, tx, poll_inflight);
+            }
+        }
+        return;
+    }
+
+    if st.busy {
+        st.status_banner = format!("Busy: {}...", st.busy_label);
+        return;
+    }
+
+    // Section-specific actions (all preserved + new ones)
+    match st.section {
+        Section::Overview => {
+            if key.code == KeyCode::Enter {
+                activate_current_list_item(st, tx, poll_inflight);
+            }
+        }
+        Section::Exits => match key.code {
+            KeyCode::Enter => activate_current_list_item(st, tx, poll_inflight),
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                if st.live_proxy.is_external_ssh_only_occupier() {
+                    dispatch_command(st, "exit.takeover", tx, poll_inflight);
+                } else {
+                    dispatch_command(st, "exit.enable", tx, poll_inflight);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Char('D') => {
+                dispatch_command(st, "exit.disable", tx, poll_inflight)
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                dispatch_command(st, "exit.probe", tx, poll_inflight)
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                dispatch_command(st, "exit.aicheck", tx, poll_inflight)
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                dispatch_command(st, "exit.restore", tx, poll_inflight)
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                dispatch_command(st, "exit.add_ssh", tx, poll_inflight)
+            }
+            KeyCode::Char('m') | KeyCode::Char('M') => {
+                dispatch_command(st, "exit.add_socks5", tx, poll_inflight)
+            }
+            KeyCode::Char('w') | KeyCode::Char('W') => {
+                dispatch_command(st, "exit.edit", tx, poll_inflight)
+            }
+            KeyCode::Char('K') => dispatch_command(st, "exit.init_ssh_key", tx, poll_inflight),
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                dispatch_command(st, "exit.rules", tx, poll_inflight)
+            }
+            KeyCode::Delete => dispatch_command(st, "exit.delete", tx, poll_inflight),
+            _ => {}
+        },
+        Section::Accounts => match key.code {
+            KeyCode::Enter => activate_current_list_item(st, tx, poll_inflight),
+            KeyCode::Char('a') => dispatch_command(st, "account.login.personal", tx, poll_inflight),
+            KeyCode::Char('A') => dispatch_command(st, "account.login.gcp", tx, poll_inflight),
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                dispatch_command(st, "account.capture", tx, poll_inflight)
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') => {
+                dispatch_command(st, "account.rename", tx, poll_inflight)
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                dispatch_command(st, "account.bind_exit", tx, poll_inflight)
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                dispatch_command(st, "account.oauth_set", tx, poll_inflight)
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                dispatch_command(st, "account.restore", tx, poll_inflight)
+            }
+            KeyCode::Delete => dispatch_command(st, "account.delete", tx, poll_inflight),
+            _ => {}
+        },
+        Section::Patcher => match key.code {
+            KeyCode::Enter => dispatch_command(st, "patch.apply", tx, poll_inflight),
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                dispatch_command(st, "patch.orch", tx, poll_inflight)
+            }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                dispatch_command(st, "patch.restore", tx, poll_inflight)
+            }
+            KeyCode::Char('p') | KeyCode::Char('P') => {
+                dispatch_command(st, "patch.apply_all", tx, poll_inflight)
+            }
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                dispatch_command(st, "patch.refresh", tx, poll_inflight)
+            }
+            _ => {}
+        },
+        Section::Launch => {
+            if key.code == KeyCode::Enter {
+                activate_current_list_item(st, tx, poll_inflight);
+            }
+        }
+        Section::Settings => match key.code {
+            KeyCode::Enter => activate_current_list_item(st, tx, poll_inflight),
+            KeyCode::Char('e') | KeyCode::Char('E') => {
+                dispatch_command(st, "tray.toggle_running", tx, poll_inflight)
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                dispatch_command(st, "tray.toggle_auto", tx, poll_inflight)
+            }
+            KeyCode::Char('b') | KeyCode::Char('B') => {
+                dispatch_command(st, "tray.toggle_autostart", tx, poll_inflight)
+            }
+            _ => {}
+        },
+    }
+}
+
+fn handle_exit_form_key(
+    st: &mut TuiState,
+    key: KeyEvent,
+    mut form: ExitFormState,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+        submit_exit_form(st, form, tx, poll_inflight);
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            st.overlay = Overlay::None;
+        }
+        KeyCode::Tab | KeyCode::Down => {
+            form.focus = (form.focus + 1) % 5;
+            st.overlay = Overlay::ExitForm(form);
+        }
+        KeyCode::BackTab | KeyCode::Up => {
+            form.focus = (form.focus + 4) % 5;
+            st.overlay = Overlay::ExitForm(form);
+        }
+        KeyCode::Enter => {
+            if form.focus < 4 {
+                form.focus += 1;
+                st.overlay = Overlay::ExitForm(form);
+            } else {
+                submit_exit_form(st, form, tx, poll_inflight);
+            }
+        }
+        KeyCode::Backspace => {
+            form.fields[form.focus].pop();
+            form.error = None;
+            st.overlay = Overlay::ExitForm(form);
+        }
+        KeyCode::Char(c) if !is_ctrl_shortcut_without_alt(key.modifiers) => {
+            if form.mode == ExitMode::Socks5 && form.focus == 4 {
+                form.clear_existing_secret = false;
+            }
+            form.fields[form.focus].push(c);
+            form.error = None;
+            st.overlay = Overlay::ExitForm(form);
+        }
+        _ => {
+            st.overlay = Overlay::ExitForm(form);
+        }
+    }
+}
+
+fn submit_exit_form(
+    st: &mut TuiState,
+    mut form: ExitFormState,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    let is_zh = st.is_zh();
+    let name = form.fields[0].trim().to_string();
+    let host = form.fields[1].trim().to_string();
+    let port_raw = form.fields[2].trim();
+
+    if name.is_empty() {
+        form.error = Some(if is_zh {
+            "请填写出口名称".into()
+        } else {
+            "Profile name cannot be empty".into()
+        });
+        form.focus = 0;
+        st.overlay = Overlay::ExitForm(form);
+        return;
+    }
+    if host.is_empty() {
+        form.error = Some(if is_zh {
+            "请填写服务器地址或 IP".into()
+        } else {
+            "Host / IP cannot be empty".into()
+        });
+        form.focus = 1;
+        st.overlay = Overlay::ExitForm(form);
+        return;
+    }
+    if let Err(e) = proxy_core::tunnel::validate_ssh_host(&host) {
+        form.error = Some(e.to_string());
+        form.focus = 1;
+        st.overlay = Overlay::ExitForm(form);
+        return;
+    }
+    let port = match port_raw.parse::<u16>() {
+        Ok(p) if p > 0 => p,
+        _ => {
+            form.error = Some(if is_zh {
+                format!("端口 '{port_raw}' 无效（需为 1..=65535）")
+            } else {
+                format!("Invalid port '{port_raw}' (expected 1..=65535)")
+            });
+            form.focus = 2;
+            st.overlay = Overlay::ExitForm(form);
+            return;
+        }
+    };
+
+    match form.mode {
+        ExitMode::Ssh => {
+            let user = if form.fields[3].trim().is_empty() {
+                "root".to_string()
+            } else {
+                form.fields[3].trim().to_string()
+            };
+            if let Err(e) = proxy_core::tunnel::validate_ssh_user(&user) {
+                form.error = Some(e.to_string());
+                form.focus = 3;
+                st.overlay = Overlay::ExitForm(form);
+                return;
+            }
+            let local_port = match form.fields[4].trim().parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    form.error = Some(if is_zh {
+                        "本地转发端口无效（需为 1..=65535，例如 17891）".into()
+                    } else {
+                        "Invalid local port (expected 1..=65535, e.g. 17891)".into()
+                    });
+                    form.focus = 4;
+                    st.overlay = Overlay::ExitForm(form);
+                    return;
+                }
+            };
+            let editing_id = form.editing_id.clone();
+            let mut saved_profile: Option<ExitProfile> = None;
+            match update_config_locked(st, |cfg| {
+                let id = editing_id
+                    .clone()
+                    .unwrap_or_else(|| unique_slugify_id(&name, &cfg.exits));
+                let mut p = ExitProfile::default_ssh(&id, &name);
+                p.host = host.clone();
+                p.port = port;
+                p.user = user.clone();
+                p.local_port = local_port;
+                saved_profile = Some(p.clone());
+                cfg.upsert_exit(p);
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let p = saved_profile.unwrap();
+                    st.overlay = Overlay::None;
+                    st.push_log(format!(
+                        "[OK] Saved SSH exit '{}' ({})",
+                        p.name,
+                        p.display_endpoint()
+                    ));
+                    st.status_banner = if is_zh {
+                        format!("[OK] 已保存 SSH 出口「{}」", p.name)
+                    } else {
+                        format!("[OK] Saved SSH exit '{}'", p.name)
+                    };
+                    st.clamp_selections();
+                    request_status_refresh(st, tx, false, poll_inflight);
+                }
+                Err(e) => {
+                    form.error = Some(e.to_string());
+                    st.overlay = Overlay::ExitForm(form);
+                }
+            }
+        }
+        ExitMode::Socks5 => {
+            let user = form.fields[3].trim().to_string();
+            let pass = form.fields[4].clone();
+            let editing_id = form.editing_id.clone();
+            let clear_secret = form.clear_existing_secret;
+            let res: Result<ExitProfile> = (|| {
+                let _lock = app_core::acquire_process_lock(&st.paths)?;
+                let mut cfg = AppConfig::load_or_default(&st.paths)?;
+                let mut sec = SecretStore::load_or_default(&st.paths)?;
+                let id = editing_id
+                    .clone()
+                    .unwrap_or_else(|| unique_slugify_id(&name, &cfg.exits));
+                let secret_key = exit_socks_pass_key(&id);
+                let mut p = ExitProfile::default_socks5(&id, &name);
+                p.host = host.clone();
+                p.port = port;
+                p.user = user.clone();
+                if clear_secret {
+                    sec.remove(&secret_key);
+                    p.has_secret = false;
+                } else if !pass.is_empty() {
+                    sec.set(&secret_key, pass);
+                    p.has_secret = true;
+                } else if editing_id.is_some() {
+                    // Leave blank during Edit -> preserve existing DPAPI secret!
+                    p.has_secret = sec.get(&secret_key).is_some();
+                } else {
+                    sec.remove(&secret_key);
+                    p.has_secret = false;
+                }
+                sec.save(&st.paths)?;
+                cfg.upsert_exit(p.clone());
+                cfg.save(&st.paths)?;
+                st.secrets = sec;
+                st.config = cfg;
+                Ok(p)
+            })();
+            match res {
+                Ok(p) => {
+                    st.overlay = Overlay::None;
+                    st.push_log(format!(
+                        "[OK] Saved SOCKS5 exit '{}' ({})",
+                        p.name,
+                        p.display_endpoint()
+                    ));
+                    st.status_banner = if is_zh {
+                        format!("[OK] 已保存 SOCKS5 出口「{}」", p.name)
+                    } else {
+                        format!("[OK] Saved SOCKS5 exit '{}'", p.name)
+                    };
+                    st.clamp_selections();
+                    request_status_refresh(st, tx, false, poll_inflight);
+                }
+                Err(e) => {
+                    form.error = Some(e.to_string());
+                    st.overlay = Overlay::ExitForm(form);
+                }
+            }
+        }
+    }
+}
+
+fn handle_oauth_form_key(st: &mut TuiState, key: KeyEvent, mut form: OAuthFormState) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
+        submit_oauth_form(st, form);
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => {
+            st.overlay = Overlay::None;
+        }
+        KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+            form.focus = (form.focus + 1) % 2;
+            st.overlay = Overlay::OAuthForm(form);
+        }
+        KeyCode::Left | KeyCode::Right => {
+            form.kind = match form.kind {
+                OAuthClientKind::Personal => OAuthClientKind::Gcp,
+                OAuthClientKind::Gcp => OAuthClientKind::Personal,
+            };
+            let (k_id, _) = account_core::oauth::oauth_id_secret_keys(form.kind);
+            form.fields[0] = st.secrets.get(k_id).unwrap_or("").to_string();
+            form.fields[1].clear();
+            form.error = None;
+            st.overlay = Overlay::OAuthForm(form);
+        }
+        KeyCode::Enter => {
+            if form.focus == 0 {
+                form.focus = 1;
+                st.overlay = Overlay::OAuthForm(form);
+            } else {
+                submit_oauth_form(st, form);
+            }
+        }
+        KeyCode::Backspace => {
+            form.fields[form.focus].pop();
+            form.error = None;
+            st.overlay = Overlay::OAuthForm(form);
+        }
+        KeyCode::Char(c) if !is_ctrl_shortcut_without_alt(key.modifiers) => {
+            form.fields[form.focus].push(c);
+            form.error = None;
+            st.overlay = Overlay::OAuthForm(form);
+        }
+        _ => {
+            st.overlay = Overlay::OAuthForm(form);
+        }
+    }
+}
+
+fn submit_oauth_form(st: &mut TuiState, mut form: OAuthFormState) {
+    let cid = form.fields[0].trim().to_string();
+    let csec = form.fields[1].trim().to_string();
+    if cid.is_empty() || csec.is_empty() {
+        form.error = Some(if st.is_zh() {
+            "Client ID 与 Client Secret 均不能为空".into()
+        } else {
+            "Both Client ID and Client Secret are required".into()
+        });
+        st.overlay = Overlay::OAuthForm(form);
+        return;
+    }
+    let res: Result<()> = (|| {
+        let _lock = app_core::acquire_process_lock(&st.paths)?;
+        let mut sec = SecretStore::load_or_default(&st.paths)?;
+        let (k_id, k_sec) = account_core::oauth::oauth_id_secret_keys(form.kind);
+        sec.set(k_id, cid);
+        sec.set(k_sec, csec);
+        sec.save(&st.paths)?;
+        st.secrets = sec;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            st.overlay = Overlay::None;
+            st.push_log(format!(
+                "[OK] Saved {} OAuth client credentials into DPAPI vault",
+                form.kind.as_str()
+            ));
+            st.status_banner = if st.is_zh() {
+                format!("[OK] 已加密保存 {} OAuth 客户端凭据", form.kind.as_str())
+            } else {
+                format!("[OK] Saved {} OAuth credentials", form.kind.as_str())
+            };
+        }
+        Err(e) => {
+            form.error = Some(e.to_string());
+            st.overlay = Overlay::OAuthForm(form);
+        }
+    }
+}
+
+fn handle_palette_key(
+    st: &mut TuiState,
+    key: KeyEvent,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
+        st.overlay = Overlay::None;
+        return;
+    }
+    match key.code {
+        KeyCode::Esc => st.overlay = Overlay::None,
+        KeyCode::Up => {
+            let n = st.filtered_palette_commands().len();
+            if n > 0 {
+                st.palette_idx = (st.palette_idx + n - 1) % n;
+            }
+        }
+        KeyCode::Down => {
+            let n = st.filtered_palette_commands().len();
+            if n > 0 {
+                st.palette_idx = (st.palette_idx + 1) % n;
+            }
+        }
+        KeyCode::Backspace => {
+            st.palette_query.pop();
+            st.palette_idx = 0;
+        }
+        KeyCode::Char(c) if !is_ctrl_shortcut_without_alt(key.modifiers) => {
+            st.palette_query.push(c);
+            st.palette_idx = 0;
+        }
+        KeyCode::Enter => {
+            let cmds = st.filtered_palette_commands();
+            if let Some(cmd) = cmds.get(st.palette_idx) {
+                let id = cmd.id;
+                st.overlay = Overlay::None;
+                if st.busy && !id.starts_with("ui.") && !id.starts_with("nav.") {
+                    st.status_banner = format!("Busy: {}...", st.busy_label);
+                    return;
+                }
+                dispatch_command(st, id, tx, poll_inflight);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_theme_drawer_key(
+    st: &mut TuiState,
+    key: KeyEvent,
+    prev_theme: &str,
+    prev_style: &str,
+    prev_transparent: bool,
+) {
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('t') | KeyCode::Char('T') => {
+            st.revert_theme(prev_theme, prev_style, prev_transparent);
+            st.overlay = Overlay::None;
+        }
+        KeyCode::Enter => {
+            if let Err(e) = st.commit_selected_theme() {
+                st.push_log(format!("[ERR] Failed to save theme: {e}"));
+                st.status_banner = format!("[ERR] Failed to save theme: {e}");
+            } else {
+                st.status_banner = format!(
+                    "[OK] Theme={} Style={}",
+                    st.theme.theme_id,
+                    st.theme.style.id()
+                );
+            }
+            st.overlay = Overlay::None;
+        }
+        KeyCode::Tab | KeyCode::Left | KeyCode::Right => {
+            st.theme_tab_style = !st.theme_tab_style;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if st.theme_tab_style {
+                st.style_idx = (st.style_idx + UiStyle::ALL.len() - 1) % UiStyle::ALL.len();
+            } else {
+                st.theme_idx = (st.theme_idx + THEME_IDS.len() - 1) % THEME_IDS.len();
+            }
+            st.preview_selected_theme();
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if st.theme_tab_style {
+                st.style_idx = (st.style_idx + 1) % UiStyle::ALL.len();
+            } else {
+                st.theme_idx = (st.theme_idx + 1) % THEME_IDS.len();
+            }
+            st.preview_selected_theme();
+        }
+        KeyCode::Char('b') | KeyCode::Char('B') => {
+            st.config.ui.transparent_bg = !st.config.ui.transparent_bg;
+            st.preview_selected_theme();
+        }
+        _ => {}
+    }
+}
+
+fn submit_input_modal(
+    st: &mut TuiState,
+    kind: InputKind,
+    value: String,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    let val = value.trim();
+    match kind {
+        InputKind::RenameAccount { email } => {
+            let new_alias = (!val.is_empty()).then(|| val.to_string());
+            match update_vault_locked(st, |store| {
+                if let Some(rec) = store
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.email.eq_ignore_ascii_case(&email))
+                {
+                    rec.alias = new_alias.clone();
+                } else {
+                    bail!("Account '{email}' not found");
+                }
+                Ok(())
+            }) {
+                Ok(()) => {
+                    st.push_log(format!("[OK] Alias for {email} -> {new_alias:?}"));
+                    st.status_banner = format!("[OK] Updated alias for {email}");
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] Failed to save vault: {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+        }
+        InputKind::BindAccountExit { email } => {
+            let bound = if val.is_empty() || val.eq_ignore_ascii_case("clear") || val == "-" {
+                None
+            } else {
+                match st.config.find_exit(val) {
+                    Some(hit) => Some(hit.id.clone()),
+                    None => {
+                        st.status_banner = format!("[ERR] Exit '{val}' not found");
+                        st.push_log(format!("[ERR] Exit '{val}' not found"));
+                        return;
+                    }
+                }
+            };
+            match update_vault_locked(st, |store| {
+                if let Some(rec) = store
+                    .accounts
+                    .iter_mut()
+                    .find(|a| a.email.eq_ignore_ascii_case(&email))
+                {
+                    rec.bound_exit_id = bound.clone();
+                } else {
+                    bail!("Account '{email}' not found");
+                }
+                Ok(())
+            }) {
+                Ok(()) => {
+                    st.push_log(format!("[OK] Bound exit for {email} -> {bound:?}"));
+                    st.status_banner = format!("[OK] Bound exit updated for {email}");
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] Failed to save vault: {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+        }
+        InputKind::SetMixedPort => {
+            let parsed = if val.is_empty() || val == "0" {
+                None
+            } else {
+                match val.parse::<u16>() {
+                    Ok(p) if p > 0 => Some(p),
+                    _ => {
+                        st.status_banner = if st.is_zh() {
+                            format!("[ERR] 端口 '{val}' 无效（输入 0 或留空表示自动检测）")
+                        } else {
+                            format!("[ERR] Invalid port '{val}' (0 or empty for auto)")
+                        };
+                        return;
+                    }
+                }
+            };
+            match update_config_locked(st, |cfg| {
+                cfg.proxy.mixed_port = parsed;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    st.status_banner = match parsed {
+                        Some(p) => format!("[OK] 本地代理混合端口已设为 {p}"),
+                        None => "[OK] 已恢复自动检测本地代理端口".into(),
+                    };
+                    st.poll_gen = st.poll_gen.wrapping_add(1);
+                    request_status_refresh(st, tx, false, poll_inflight);
+                }
+                Err(e) => {
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn unique_slugify_id(name: &str, existing: &[ExitProfile]) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    let base = if trimmed.is_empty() {
+        format!("exit-{}", chrono::Utc::now().timestamp() % 100_000)
+    } else {
+        trimmed.to_string()
+    };
+    if !existing.iter().any(|e| e.id.eq_ignore_ascii_case(&base)) {
+        return base;
+    }
+    for n in 2..=9999 {
+        let cand = format!("{base}-{n}");
+        if !existing.iter().any(|e| e.id.eq_ignore_ascii_case(&cand)) {
+            return cand;
+        }
+    }
+    format!("{base}-{}", chrono::Utc::now().timestamp_millis() % 100_000)
+}
+
+fn dispatch_command(
+    st: &mut TuiState,
+    cmd_id: &str,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    let is_zh = st.is_zh();
+    match cmd_id {
+        "ui.toggle_logs" => {
+            toggle_logs_drawer(st);
+            return;
+        }
+        "ui.full_logs" => {
+            open_full_logs(st);
+            return;
+        }
+        "tray.start" | "tray.stop" | "tray.toggle_running" => {
+            let want_start = match cmd_id {
+                "tray.start" => true,
+                "tray.stop" => false,
+                _ => !st.tray_status.running,
+            };
+            if want_start {
+                match ensure_tray_started(&st.paths, st.custom_data_dir.as_deref(), true) {
+                    Ok(true) => {
+                        st.tray_status.running = true;
+                        let msg = if is_zh {
+                            "[OK] 已启动任务栏系统托盘图标（右键菜单 / 双击打开控制台）"
+                        } else {
+                            "[OK] Started Windows system tray icon"
+                        };
+                        st.push_log(msg);
+                        st.status_banner = msg.into();
+                    }
+                    Ok(false) => {
+                        st.tray_status = inspect_tray_status(&st.paths);
+                        st.status_banner = if is_zh {
+                            "[OK] 系统托盘图标已在任务栏运行中".into()
+                        } else {
+                            "[OK] System tray icon is already running".into()
+                        };
+                    }
+                    Err(e) => {
+                        st.push_log(format!("[ERR] {e}"));
+                        st.status_banner = format!("[ERR] {e}");
+                    }
+                }
+            } else {
+                match stop_tray_helper(&st.paths) {
+                    Ok(true) => {
+                        st.tray_status = inspect_tray_status(&st.paths);
+                        let msg = if is_zh {
+                            "[OK] 已退出系统托盘图标（防漏规则与出口隧道不受影响）"
+                        } else {
+                            "[OK] Stopped system tray icon (Fail-Closed state preserved)"
+                        };
+                        st.push_log(msg);
+                        st.status_banner = msg.into();
+                    }
+                    Ok(false) => {
+                        st.tray_status = inspect_tray_status(&st.paths);
+                        st.status_banner = if is_zh {
+                            "系统托盘当前未运行".into()
+                        } else {
+                            "System tray is not running".into()
+                        };
+                    }
+                    Err(e) => {
+                        st.push_log(format!("[ERR] {e}"));
+                        st.status_banner = format!("[ERR] {e}");
+                    }
+                }
+            }
+            request_status_refresh(st, tx, false, poll_inflight);
+            return;
+        }
+        "tray.toggle_auto" => {
+            match update_config_locked(st, |cfg| {
+                cfg.ui.auto_start_tray = !cfg.ui.auto_start_tray;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let s = if st.config.ui.auto_start_tray {
+                        st.i18n.text("common.enabled")
+                    } else {
+                        st.i18n.text("common.disabled")
+                    };
+                    let msg = format!("[OK] {} -> {s}", st.i18n.text("action.tray.toggle_auto"));
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
+        "tray.toggle_autostart" => {
+            let next = !st.tray_status.autostart_enabled;
+            match set_tray_autostart(st.custom_data_dir.as_deref(), next) {
+                Ok(()) => {
+                    st.tray_status = inspect_tray_status(&st.paths);
+                    let s = if st.tray_status.autostart_enabled {
+                        st.i18n.text("common.enabled")
+                    } else {
+                        st.i18n.text("common.disabled")
+                    };
+                    let msg = format!(
+                        "[OK] {} -> {s}",
+                        st.i18n.text("action.tray.toggle_autostart")
+                    );
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
+        "ui.theme" => {
+            open_theme_drawer(st);
+            return;
+        }
+        "ui.lang" => {
+            toggle_language(st);
+            return;
+        }
+        "ui.secret_card" => {
+            st.overlay = Overlay::SecretCard;
+            return;
+        }
+        "ui.refresh" => {
+            st.status_banner = if is_zh {
+                "正在刷新状态...".into()
+            } else {
+                "Refreshing status...".into()
+            };
+            request_status_refresh(st, tx, true, poll_inflight);
+            return;
+        }
+        "nav.exits" => {
+            st.set_section(Section::Exits);
+            return;
+        }
+        "exit.add_ssh" => {
+            st.overlay = Overlay::ExitForm(ExitFormState::new_ssh());
+            return;
+        }
+        "exit.add_socks5" => {
+            st.overlay = Overlay::ExitForm(ExitFormState::new_socks5());
+            return;
+        }
+        "exit.edit" => {
+            if let Some(exit) = st.selected_exit_profile().cloned() {
+                st.overlay = Overlay::ExitForm(ExitFormState::from_existing(&exit));
+            } else {
+                st.status_banner = if is_zh {
+                    "[ERR] 当前没有可编辑的出口，请先新增 SSH 或 SOCKS5 出口".into()
+                } else {
+                    "[ERR] No exit profile to edit; add one first".into()
+                };
+            }
+            return;
+        }
+        "exit.mixed_port" => {
+            let cur = st
+                .config
+                .proxy
+                .mixed_port
+                .map(|p| p.to_string())
+                .unwrap_or_default();
+            st.overlay = Overlay::Input {
+                kind: InputKind::SetMixedPort,
+                prompt: st.i18n.text("action.exit.mixed_port").to_string(),
+                hint: if is_zh {
+                    "输入 FlClash / Clash Verge 混合端口（如 7890 / 7897），留空或填 0 恢复自动检测"
+                } else {
+                    "Enter mixed port (e.g. 7890 / 7897), or 0 / empty for auto-detection"
+                }
+                .into(),
+                value: cur,
+            };
+            return;
+        }
+        "account.oauth_set" => {
+            let (k_id, _) = account_core::oauth::oauth_id_secret_keys(OAuthClientKind::Personal);
+            let existing = st.secrets.get(k_id).unwrap_or("").to_string();
+            st.overlay =
+                Overlay::OAuthForm(OAuthFormState::new(OAuthClientKind::Personal, existing));
+            return;
+        }
+        "account.rename" => {
+            if let Some(acc) = st.selected_account_record().cloned() {
+                st.overlay = Overlay::Input {
+                    kind: InputKind::RenameAccount {
+                        email: acc.email.clone(),
+                    },
+                    prompt: format!("{} ({})", st.i18n.text("action.account.rename"), acc.email),
+                    hint: if is_zh {
+                        "输入新的中文/英文别名（留空则清除别名）"
+                    } else {
+                        "Enter new alias (leave empty to clear)"
+                    }
+                    .into(),
+                    value: acc.alias.unwrap_or_default(),
+                };
+            } else {
+                st.status_banner = if is_zh {
+                    "[ERR] 请先选中一个已保存的账号".into()
+                } else {
+                    "[ERR] No account selected".into()
+                };
+            }
+            return;
+        }
+        "account.bind_exit" => {
+            if let Some(acc) = st.selected_account_record().cloned() {
+                let ids = st
+                    .config
+                    .exits
+                    .iter()
+                    .map(|e| format!("{}({})", e.name, e.id))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                st.overlay = Overlay::Input {
+                    kind: InputKind::BindAccountExit {
+                        email: acc.email.clone(),
+                    },
+                    prompt: format!(
+                        "{} ({})",
+                        st.i18n.text("action.account.bind_exit"),
+                        acc.email
+                    ),
+                    hint: if is_zh {
+                        format!("输入出口名称或 ID（留空恢复跟随全局）。可用：{ids}")
+                    } else {
+                        format!("Exit ID/name (empty for global). Available: {ids}")
+                    },
+                    value: acc.bound_exit_id.unwrap_or_default(),
+                };
+            } else {
+                st.status_banner = if is_zh {
+                    "[ERR] 请先选中一个已保存的账号".into()
+                } else {
+                    "[ERR] No account selected".into()
+                };
+            }
+            return;
+        }
+        // Destructive / process-terminating / binary-mutating commands require explicit confirmation!
+        "exit.takeover" => {
+            let who = st.format_port_occupiers();
+            let port = st
+                .live_proxy
+                .active_exit
+                .as_ref()
+                .map(|e| e.local_port)
+                .unwrap_or(17891);
+            let detail = if is_zh {
+                format!(
+                    "确认安全关闭当前占用了端口 {port} 的外部 {who}，并由 AgDeck 重新建立受管 SSH 隧道？\n（仅限验证为 ssh.exe 的进程，绝不触碰其他非 SSH 程序）"
+                )
+            } else {
+                format!(
+                    "Terminate external {who} on port {port} and rebuild a managed SSH tunnel under AgDeck?\n(Strictly verified as ssh.exe only; non-SSH processes are never killed.)"
+                )
+            };
+            st.overlay = Overlay::Confirm {
+                detail,
+                cmd_id: cmd_id.to_string(),
+            };
+            return;
+        }
+        "exit.restore" => {
+            st.overlay = Overlay::Confirm {
+                detail: if is_zh {
+                    "确认断开专属 SSH 隧道并卸载代理客户端里的防漏脚本？\n卸载后 AI 流量将恢复走默认机场节点。"
+                } else {
+                    "Disconnect SSH tunnel AND uninstall Fail-Closed rules from proxy client? AI traffic will return to default nodes."
+                }
+                .into(),
+                cmd_id: cmd_id.to_string(),
+            };
+            return;
+        }
+        "exit.delete" => {
+            if let Some(e) = st.selected_exit_profile() {
+                st.overlay = Overlay::Confirm {
+                    detail: if is_zh {
+                        format!(
+                            "确认删除出口配置「{}」（{}）及其加密保存的密码？",
+                            e.name, e.id
+                        )
+                    } else {
+                        format!(
+                            "Delete exit profile '{}' ({}) and its saved secret?",
+                            e.name, e.id
+                        )
+                    },
+                    cmd_id: cmd_id.to_string(),
+                };
+            } else {
+                st.status_banner = if is_zh {
+                    "[ERR] 未选中出口配置".into()
+                } else {
+                    "[ERR] No exit selected".into()
+                };
+            }
+            return;
+        }
+        "account.delete" => {
+            if let Some(a) = st.selected_account_record() {
+                st.overlay = Overlay::Confirm {
+                    detail: if is_zh {
+                        format!(
+                            "确认从本地加密账号库移除 #{} {}？（不会退出当前已登录的客户端）",
+                            a.index, a.email
+                        )
+                    } else {
+                        format!("Remove #{} {} from local DPAPI vault?", a.index, a.email)
+                    },
+                    cmd_id: cmd_id.to_string(),
+                };
+            } else {
+                st.status_banner = if is_zh {
+                    "[ERR] 未选中账号".into()
+                } else {
+                    "[ERR] No account selected".into()
+                };
+            }
+            return;
+        }
+        "account.restore" => {
+            st.overlay = Overlay::Confirm {
+                detail: if is_zh {
+                    "确认关闭正在运行的 Antigravity，恢复最近一次本地凭据备份并重新启动？"
+                } else {
+                    "Stop Antigravity, restore latest DPAPI Keyring backup, sync ~/.gemini/*, and relaunch?"
+                }
+                .into(),
+                cmd_id: cmd_id.to_string(),
+            };
+            return;
+        }
+        "patch.apply" | "patch.orch" | "patch.restore" => {
+            let kind = st
+                .selected_patch_inspection()
+                .map(|t| t.kind)
+                .unwrap_or(TargetKind::App);
+            let op_zh = match cmd_id {
+                "patch.orch" => "Orchestrator 模式隐藏模型解限（可选）",
+                "patch.restore" => "从原始备份还原",
+                _ => "解锁登录资格",
+            };
+            st.overlay = Overlay::Confirm {
+                detail: if is_zh {
+                    format!(
+                        "确认对「{}」执行「{op_zh}」？\n（若安装在 Program Files 下，会按需弹出一次 Windows UAC 提权确认）",
+                        kind.display_name()
+                    )
+                } else {
+                    format!(
+                        "Run {cmd_id} on {} (may trigger on-demand Windows UAC if in Program Files)?",
+                        kind.display_name()
+                    )
+                },
+                cmd_id: cmd_id.to_string(),
+            };
+            return;
+        }
+        "patch.apply_all" => {
+            st.overlay = Overlay::Confirm {
+                detail: if is_zh {
+                    "确认为本机所有已安装的 Antigravity 客户端一键解锁登录资格？"
+                } else {
+                    "Apply eligibility patches to ALL installed Antigravity targets?"
+                }
+                .into(),
+                cmd_id: cmd_id.to_string(),
+            };
+            return;
+        }
+        _ => {}
+    }
+
+    execute_confirmed_command(st, cmd_id, tx, poll_inflight);
+}
+
+fn execute_confirmed_command(
+    st: &mut TuiState,
+    cmd_id: &str,
+    tx: &Sender<BgMessage>,
+    poll_inflight: &Arc<AtomicBool>,
+) {
+    let is_zh = st.is_zh();
+    match cmd_id {
+        "exit.client_type" => {
+            let next = match st.config.proxy.client_type {
+                ClientType::Auto => ClientType::Flclash,
+                ClientType::Flclash => ClientType::ClashVerge,
+                ClientType::ClashVerge => ClientType::Auto,
+            };
+            match update_config_locked(st, |cfg| {
+                cfg.proxy.client_type = next;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let label = match next {
+                        ClientType::Auto => {
+                            if is_zh {
+                                "自动检测"
+                            } else {
+                                "Auto"
+                            }
+                        }
+                        ClientType::Flclash => "FlClash",
+                        ClientType::ClashVerge => "Clash Verge Rev",
+                    };
+                    st.status_banner = format!("[OK] 代理软件 -> {label}");
+                    st.push_log(format!("[OK] Proxy client_type -> {next:?}"));
+                    st.poll_gen = st.poll_gen.wrapping_add(1);
+                    request_status_refresh(st, tx, false, poll_inflight);
+                }
+                Err(e) => st.status_banner = format!("[ERR] {e}"),
+            }
+            return;
+        }
+        "launch.http1" => {
+            match update_config_locked(st, |cfg| {
+                cfg.targets.force_http1 = !cfg.targets.force_http1;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let state_str = if st.config.targets.force_http1 {
+                        st.i18n.text("common.enabled")
+                    } else {
+                        st.i18n.text("common.disabled")
+                    };
+                    let msg = format!(
+                        "[OK] {} -> {state_str}",
+                        st.i18n.text("action.launch.toggle_http1")
+                    );
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
+        "launch.hot_switch" => {
+            match update_config_locked(st, |cfg| {
+                cfg.targets.hot_switch_kill_ls_only = !cfg.targets.hot_switch_kill_ls_only;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let state_str = if st.config.targets.hot_switch_kill_ls_only {
+                        st.i18n.text("common.enabled")
+                    } else {
+                        st.i18n.text("common.disabled")
+                    };
+                    let msg = format!(
+                        "[OK] {} -> {state_str}",
+                        st.i18n.text("action.launch.toggle_hot_switch")
+                    );
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
+        "exit.delete" => {
+            if let Some(e) = st.selected_exit_profile().cloned() {
+                let res: Result<()> = (|| {
+                    let _lock = app_core::acquire_process_lock(&st.paths)?;
+                    let mut cfg = AppConfig::load_or_default(&st.paths)?;
+                    let mut sec = SecretStore::load_or_default(&st.paths)?;
+                    cfg.remove_exit(&e.id);
+                    sec.remove(&exit_socks_pass_key(&e.id));
+                    sec.save(&st.paths)?;
+                    cfg.save(&st.paths)?;
+                    st.config = cfg;
+                    st.secrets = sec;
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => {
+                        st.clamp_selections();
+                        st.push_log(format!("[OK] Deleted exit '{}'", e.name));
+                        st.status_banner = format!("[OK] 已删除出口「{}」", e.name);
+                        request_status_refresh(st, tx, false, poll_inflight);
+                    }
+                    Err(err) => {
+                        st.push_log(format!("[ERR] {err}"));
+                        st.status_banner = format!("[ERR] {err}");
+                    }
+                }
+            }
+            return;
+        }
+        "account.delete" => {
+            if let Some(a) = st.selected_account_record().cloned() {
+                match update_vault_locked(st, |store| {
+                    store.accounts.retain(|x| x.index != a.index);
+                    Ok(())
+                }) {
+                    Ok(()) => {
+                        st.clamp_selections();
+                        st.push_log(format!("[OK] Removed #{} {} from vault", a.index, a.email));
+                        st.status_banner = format!("[OK] Removed {}", a.email);
+                    }
+                    Err(e) => {
+                        st.push_log(format!("[ERR] {e}"));
+                        st.status_banner = format!("[ERR] {e}");
+                    }
+                }
+            }
+            return;
+        }
+        "exit.pin.google" | "exit.pin.claude" | "exit.pin.chatgpt" | "exit.pin.saas" => {
+            let route_on = st.live_proxy.client.route_state == proxy_core::RouteState::On;
+            match update_config_locked(st, |cfg| {
+                match cmd_id {
+                    "exit.pin.google" => cfg.proxy.pin_google = !cfg.proxy.pin_google,
+                    "exit.pin.claude" => cfg.proxy.pin_claude = !cfg.proxy.pin_claude,
+                    "exit.pin.chatgpt" => cfg.proxy.pin_chatgpt = !cfg.proxy.pin_chatgpt,
+                    _ => cfg.proxy.pin_shared_saas = !cfg.proxy.pin_shared_saas,
+                }
+                if route_on
+                    && !cfg.proxy.pin_google
+                    && !cfg.proxy.pin_claude
+                    && !cfg.proxy.pin_chatgpt
+                {
+                    bail!("防漏已开启时至少需保留一项 AI 服务锁定（谷歌 / Claude / ChatGPT）");
+                }
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let msg = format!(
+                        "[OK] 防漏锁定 -> [{}]（遥测={}）",
+                        st.guard_pins_human(),
+                        if st.config.proxy.pin_shared_saas {
+                            "开"
+                        } else {
+                            "关"
+                        }
+                    );
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                    if route_on && st.config.active_exit().is_some_and(|e| e.is_configured()) {
+                        execute_confirmed_command(st, "exit.rules", tx, poll_inflight);
+                    }
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
+        "patch.refresh" => {
+            let paths = st.paths.clone();
+            let cfg = st.config.clone();
+            let tx = tx.clone();
+            st.busy = true;
+            st.busy_label = "patch.refresh".into();
+            st.push_log("Rescanning all 4 Antigravity targets (bypassing cache)...");
+            std::thread::spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut cache = PatchCache::load_or_default(&paths.patch_cache_file());
+                    let overrides = target_patch_overrides(&cfg);
+                    let list = cache.inspect_all(&overrides, true);
+                    cache.save(&paths.patch_cache_file());
+                    list
+                }));
+                match res {
+                    Ok(list) => {
+                        let _ = tx.send(BgMessage::PatchRefresh {
+                            targets: list,
+                            banner: Some("[OK] 已重新扫描全部客户端状态".into()),
+                        });
+                    }
+                    Err(_) => {
+                        let _ = tx.send(BgMessage::PatchRefresh {
+                            targets: Vec::new(),
+                            banner: Some("[ERR] Patch rescan panicked unexpectedly".into()),
+                        });
+                    }
+                }
+            });
+            return;
+        }
+        _ => {}
+    }
+
+    let paths = st.paths.clone();
+    let custom_data_dir = st.custom_data_dir.clone();
+    let cfg_snapshot = st.config.clone();
+    let sec_snapshot = st.secrets.clone();
+    let tx = tx.clone();
+    let selected_account_query = st.selected_account_record().map(|a| a.email.clone());
+    let selected_patch_kind = st
+        .selected_patch_inspection()
+        .map(|t| t.kind)
+        .unwrap_or(TargetKind::App);
+    let mixed_port = st.live_proxy.client.mixed_port;
+
+    st.poll_gen = st.poll_gen.wrapping_add(1);
+    st.busy = true;
+    st.busy_label = cmd_id.to_string();
+    st.push_log(format!("Running {cmd_id}..."));
+    let cmd_owned = cmd_id.to_string();
+
+    std::thread::spawn(move || {
+        let tx_panic = tx.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut logs = Vec::new();
+            let mut reload = true;
+            let mut patch_targets: Option<Vec<TargetInspection>> = None;
+            let mut clear_probe_failed = false;
+            let mut report: Option<(String, Vec<String>)> = None;
+
+            let banner = match cmd_owned.as_str() {
+                "exit.enable" => (|| -> Result<String> {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let cfg = AppConfig::load_or_default(&paths)?;
+                    let sec = SecretStore::load_or_default(&paths)?;
+                    let r = proxy_core::enable_exit_flow(&paths, &cfg, &sec, None)?;
+                    logs.extend(r.logs);
+                    clear_probe_failed = true;
+                    Ok(format!(
+                        "[OK] 专属出口已开启 -> {}",
+                        r.direct_ip.unwrap_or_default()
+                    ))
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] {e}"));
+                    format!("[ERR] {e}")
+                }),
+                "exit.takeover" => (|| -> Result<String> {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let cfg = AppConfig::load_or_default(&paths)?;
+                    let sec = SecretStore::load_or_default(&paths)?;
+                    let r = proxy_core::takeover_external_ssh_and_enable_exit_flow(
+                        &paths, &cfg, &sec, None,
+                    )?;
+                    logs.extend(r.logs);
+                    clear_probe_failed = true;
+                    Ok(format!(
+                        "[OK] 已接管外部 SSH 并开启出口 -> {}",
+                        r.direct_ip.unwrap_or_default()
+                    ))
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] {e}"));
+                    format!("[ERR] {e}")
+                }),
+                "exit.disable" => (|| -> Result<String> {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let cfg = AppConfig::load_or_default(&paths)?;
+                    let r = proxy_core::disable_exit_flow(&paths, &cfg)?;
+                    logs.extend(r.logs);
+                    Ok("[OK] 已断开专属出口（防漏规则继续保持锁死）".into())
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] {e}"));
+                    format!("[ERR] {e}")
+                }),
+                "exit.rules" => (|| -> Result<String> {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let cfg = AppConfig::load_or_default(&paths)?;
+                    let sec = SecretStore::load_or_default(&paths)?;
+                    let r = proxy_core::install_rules_only(&cfg, &sec)?;
+                    logs.extend(r.logs);
+                    Ok("[OK] 防漏规则已挂载并锁死".into())
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] {e}"));
+                    format!("[ERR] {e}")
+                }),
+                "exit.restore" => (|| -> Result<String> {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let cfg = AppConfig::load_or_default(&paths)?;
+                    let r = proxy_core::restore_all_flow(&paths, &cfg)?;
+                    logs.extend(r.logs);
+                    Ok("[OK] 已断开通道并还原全部代理规则".into())
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] {e}"));
+                    format!("[ERR] {e}")
+                }),
+                "exit.init_ssh_key" => {
+                    reload = false;
+                    match proxy_core::ensure_ssh_keypair() {
+                        Ok(kp) => {
+                            let pub_path = PathBuf::from(format!("{}.pub", kp.display()));
+                            let pub_key = std::fs::read_to_string(&pub_path)
+                                .unwrap_or_else(|_| "(unable to read .pub file)".into());
+                            let rlines = vec![
+                                format!("私钥路径: {}", kp.display()),
+                                format!("公钥路径: {}", pub_path.display()),
+                                String::new(),
+                                "下方为你的 SSH 公钥（按 C/Y 或点按钮复制，追加到 VPS 的 ~/.ssh/authorized_keys）：".into(),
+                                String::new(),
+                                pub_key.trim().to_string(),
+                                String::new(),
+                                "命令行一键自动推送：agdeck exit init-ssh-key --push".into(),
+                            ];
+                            logs.push(format!("[OK] SSH key ready at {}", kp.display()));
+                            report = Some((
+                                if is_zh {
+                                    "SSH 免密登录公钥 (id_ed25519_la.pub)".into()
+                                } else {
+                                    "SSH Public Key (id_ed25519_la.pub)".into()
+                                },
+                                rlines,
+                            ));
+                            "[OK] SSH 密钥已就绪".into()
+                        }
+                        Err(e) => {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        }
+                    }
+                }
+                "exit.probe" => {
+                    reload = false;
+                    if let Some(exit) = cfg_snapshot.active_exit() {
+                        let pass = sec_snapshot.get(&exit_socks_pass_key(&exit.id));
+                        let sum = proxy_core::run_concurrent_probes(
+                            exit,
+                            pass,
+                            &cfg_snapshot.proxy,
+                            mixed_port,
+                        );
+                        let mut rlines = vec![
+                            format!("检测出口: {} ({})", exit.name, exit.display_endpoint()),
+                            format!("本地代理: 127.0.0.1:{mixed_port}"),
+                            String::new(),
+                            format!(
+                                "直连出口公网 IP : {}",
+                                sum.direct_exit_ip.as_deref().unwrap_or("(未获取到)")
+                            ),
+                            format!(
+                                "经代理路由后 IP : {}",
+                                sum.routed_exit_ip.as_deref().unwrap_or("(未获取到)")
+                            ),
+                            format!(
+                                "双端一致性结论  : {}",
+                                if sum.confirmed_leak {
+                                    "危险！检测到流量泄漏（两端 IP 不一致）"
+                                } else if sum.consistent {
+                                    "通过（两端 IP 完全一致，无泄漏）"
+                                } else {
+                                    "部分探测超时或未完全确认，请看下方明细"
+                                }
+                            ),
+                            String::new(),
+                            "── 各 AI 服务连通性明细 ──".into(),
+                        ];
+                        for s in &sum.services {
+                            let line = format!(
+                                "  {:<12} -> HTTP {} ({})",
+                                s.service, s.status_code, s.detail
+                            );
+                            logs.push(line.clone());
+                            rlines.push(line);
+                        }
+                        if !sum.warnings.is_empty() {
+                            rlines.push(String::new());
+                            rlines.push("── 警告提示 ──".into());
+                            for w in &sum.warnings {
+                                logs.push(format!("[WARN] {w}"));
+                                rlines.push(format!("  [!] {w}"));
+                            }
+                        }
+                        report = Some((
+                            if is_zh {
+                                "双端 IP 一致性与服务探测报告".into()
+                            } else {
+                                "Dual-End IP & Service Probe Report".into()
+                            },
+                            rlines,
+                        ));
+                        if sum.confirmed_leak {
+                            "[ERR] 检测到泄漏：代理路由 IP 与专属出口不一致！".into()
+                        } else if sum.consistent {
+                            "[OK] 双端 IP 一致性检测通过".into()
+                        } else {
+                            "[WARN] 探测完成，存在告警项".into()
+                        }
+                    } else {
+                        "[ERR] 尚未配置活跃出口".into()
+                    }
+                }
+                "exit.aicheck" => {
+                    reload = false;
+                    match proxy_core::run_ipforai_check(mixed_port, &["--no-share"]) {
+                        Ok(out) => {
+                            let mut rlines = Vec::new();
+                            for line in proxy_core::strip_ansi_escapes(&out).lines() {
+                                if !line.trim().is_empty() {
+                                    rlines.push(line.to_string());
+                                    if logs.len() < 80 {
+                                        logs.push(line.to_string());
+                                    }
+                                }
+                            }
+                            if rlines.is_empty() {
+                                rlines.push("(ipforai.cc returned empty output)".into());
+                            }
+                            report = Some((
+                                if is_zh {
+                                    "AI 出口纯净度体检报告 (ipforai.cc)".into()
+                                } else {
+                                    "AI Exit Purity Audit (ipforai.cc)".into()
+                                },
+                                rlines,
+                            ));
+                            "[OK] AI 出口纯净度体检完成".into()
+                        }
+                        Err(e) => {
+                            logs.push(format!("[WARN] {e}"));
+                            format!("[WARN] {e}")
+                        }
+                    }
+                }
+                "account.capture" => (|| -> Result<String> {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let rec = account_core::capture_active_account()?;
+                    let mut store = account_core::load_vault(&paths)?;
+                    let saved = store.upsert_and_get(rec).clone();
+                    account_core::save_vault(&paths, &store)?;
+                    logs.push(format!(
+                        "[OK] Captured active account #{} ({})",
+                        saved.index, saved.email
+                    ));
+                    if saved.refresh_token.is_none() {
+                        logs.push(
+                            "[WARN] 捕获的账号缺少 refresh_token，离线切号前请先重新 OAuth 登录"
+                                .into(),
+                        );
+                    }
+                    Ok(format!("[OK] 已捕获账号 {} 入库", saved.email))
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] {e}"));
+                    format!("[ERR] {e}")
+                }),
+                "account.switch" => {
+                    if let Some(q) = selected_account_query {
+                        (|| -> Result<String> {
+                            let _lock = app_core::acquire_process_lock(&paths)?;
+                            let mut cfg = AppConfig::load_or_default(&paths)?;
+                            let sec = SecretStore::load_or_default(&paths)?;
+                            let opts = SwitchOptions {
+                                hot_kill_ls_only: cfg.targets.hot_switch_kill_ls_only,
+                                ..Default::default()
+                            };
+                            let r = switch_account_fail_closed(&paths, &mut cfg, &sec, &q, &opts)?;
+                            logs.extend(r.logs);
+                            Ok(format!("[OK] 已离线切换到账号 {}", r.email))
+                        })()
+                        .unwrap_or_else(|e| {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        })
+                    } else {
+                        "[ERR] 请先选中一个已保存账号".into()
+                    }
+                }
+                "account.login.personal" | "account.login.gcp" => {
+                    let kind = if cmd_owned.ends_with("gcp") {
+                        OAuthClientKind::Gcp
+                    } else {
+                        OAuthClientKind::Personal
+                    };
+                    match verify_fail_closed_gate(&paths, &cfg_snapshot) {
+                        Err(e) => {
+                            logs.push(format!("[ERR] 防漏门控已拦截登录: {e}"));
+                            format!("[ERR] {e}")
+                        }
+                        Ok(verified_port) => {
+                            match account_core::resolve_oauth_client(kind, &sec_snapshot) {
+                                Ok(creds) => {
+                                    let tx_stream = tx.clone();
+                                    match account_core::run_oauth_login_via_proxy(
+                                        kind,
+                                        &creds,
+                                        verified_port,
+                                        300,
+                                        |url, redir| {
+                                            let _ = tx_stream.send(BgMessage::LogLine(format!(
+                                                "已打开浏览器授权（本地回调 {redir}）"
+                                            )));
+                                            let _ = tx_stream.send(BgMessage::LogLine(format!(
+                                                "授权链接: {url}"
+                                            )));
+                                        },
+                                    ) {
+                                        Ok(rec) => (|| -> Result<String> {
+                                            let _lock = app_core::acquire_process_lock(&paths)?;
+                                            let mut store = account_core::load_vault(&paths)?;
+                                            let saved = store.upsert_and_get(rec).clone();
+                                            account_core::save_vault(&paths, &store)?;
+                                            logs.push(format!(
+                                                "[OK] Saved account #{} ({}) into DPAPI vault",
+                                                saved.index, saved.email
+                                            ));
+                                            if saved.refresh_token.is_none() {
+                                                logs.push(
+                                                    "[WARN] 本次授权未返回 refresh_token".into(),
+                                                );
+                                            }
+                                            Ok(format!("[OK] 已登录并保存 {}", saved.email))
+                                        })()
+                                        .unwrap_or_else(|e| {
+                                            logs.push(format!("[ERR] Vault save failed: {e}"));
+                                            format!("[ERR] {e}")
+                                        }),
+                                        Err(e) => {
+                                            logs.push(format!("[ERR] {e}"));
+                                            format!("[ERR] {e}")
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    logs.push(format!("[ERR] {e}"));
+                                    format!("[ERR] {e}")
+                                }
+                            }
+                        }
+                    }
+                }
+                "account.restore" => (|| -> Result<String> {
+                    let _lock = app_core::acquire_process_lock(&paths)?;
+                    let cfg = AppConfig::load_or_default(&paths)?;
+                    let rep =
+                        restore_keyring_backup_safe(&paths, &cfg, 0, false, LaunchTarget::App)?;
+                    logs.extend(rep.logs);
+                    Ok(format!("[OK] 已恢复凭据备份 ({})", rep.backup_filename))
+                })()
+                .unwrap_or_else(|e| {
+                    logs.push(format!("[ERR] {e}"));
+                    format!("[ERR] {e}")
+                }),
+                "launch.app" | "launch.app.monitor" | "launch.ide" | "launch.ide.monitor" => {
+                    let target = if cmd_owned.starts_with("launch.ide") {
+                        LaunchTarget::Ide
+                    } else {
+                        LaunchTarget::App
+                    };
+                    let opts = LaunchOptions {
+                        monitor_window: cmd_owned.ends_with(".monitor"),
+                        restart_if_running: false,
+                        skip_probe: false,
+                    };
+                    match launch_gui_target(&paths, &cfg_snapshot, target, &opts) {
+                        Ok(r) => {
+                            logs.push(format!(
+                                "[OK] Launched {} via {}",
+                                r.exe.display(),
+                                r.proxy_url
+                            ));
+                            if let Some(w) = r.patch_warning {
+                                logs.push(format!("[WARN] {w}"));
+                            }
+                            if let Some(w) = r.probe_warning {
+                                logs.push(format!("[WARN] {w}"));
+                            }
+                            format!("[OK] 已免 TUN 启动 {}", r.target.as_str())
+                        }
+                        Err(e) => {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        }
+                    }
+                }
+                "launch.shortcut.app" | "launch.shortcut.ide" => {
+                    let target = if cmd_owned.ends_with("ide") {
+                        LaunchTarget::Ide
+                    } else {
+                        LaunchTarget::App
+                    };
+                    match create_desktop_shortcut_at(
+                        target,
+                        &cfg_snapshot,
+                        custom_data_dir.as_deref(),
+                    ) {
+                        Ok(p) => {
+                            logs.push(format!("[OK] Created desktop shortcut: {}", p.display()));
+                            "[OK] 桌面快捷方式已创建/更新".into()
+                        }
+                        Err(e) => {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        }
+                    }
+                }
+                "launch.shortcut.app_rm" | "launch.shortcut.ide_rm" => {
+                    let target = if cmd_owned.contains("ide") {
+                        LaunchTarget::Ide
+                    } else {
+                        LaunchTarget::App
+                    };
+                    match remove_desktop_shortcut(target) {
+                        Ok(removed) => {
+                            logs.push(format!(
+                                "[OK] Removed {} shortcut={removed}",
+                                target.as_str()
+                            ));
+                            "[OK] 桌面快捷方式已删除".into()
+                        }
+                        Err(e) => {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        }
+                    }
+                }
+                "launch.powertools" => {
+                    let proxy_url = format!("http://127.0.0.1:{mixed_port}");
+                    match sync_powertools_proxy(
+                        &proxy_url,
+                        runtime_core::BYPASS_CSV,
+                        cfg_snapshot.targets.force_http1,
+                    ) {
+                        Ok(p) => {
+                            logs.push(format!("[OK] Synced agy-powertools -> {}", p.display()));
+                            "[OK] 已同步代理配置到 agy-powertools".into()
+                        }
+                        Err(e) => {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        }
+                    }
+                }
+                "patch.apply" | "patch.orch" | "patch.restore" => {
+                    let op = match cmd_owned.as_str() {
+                        "patch.orch" => PatchOp::Orchestrator,
+                        "patch.restore" => PatchOp::Restore,
+                        _ => PatchOp::Patch,
+                    };
+                    let ov = target_override_for(&cfg_snapshot, selected_patch_kind);
+                    match run_patch_with_ondemand_uac(op, selected_patch_kind, ov, false) {
+                        Ok(rep) => {
+                            logs.push(format!(
+                                "[OK] {} {} -> changed={} {:?}",
+                                rep.operation,
+                                rep.kind.display_name(),
+                                rep.changed,
+                                rep.applied_items
+                            ));
+                            for w in rep.warnings {
+                                logs.push(format!("[WARN] {w}"));
+                            }
+                            let mut cache = PatchCache::load_or_default(&paths.patch_cache_file());
+                            let overrides = target_patch_overrides(&cfg_snapshot);
+                            patch_targets = Some(cache.inspect_all(&overrides, true));
+                            cache.save(&paths.patch_cache_file());
+                            format!("[OK] {} {}", rep.operation, rep.kind.display_name())
+                        }
+                        Err(e) => {
+                            logs.push(format!("[ERR] {e}"));
+                            format!("[ERR] {e}")
+                        }
+                    }
+                }
+                "patch.apply_all" => {
+                    let mut ok_count = 0usize;
+                    let mut err_count = 0usize;
+                    for kind in TargetKind::ALL {
+                        let ov = target_override_for(&cfg_snapshot, kind);
+                        if patcher_core::discover_target(kind, ov).is_none() {
+                            continue;
+                        }
+                        match run_patch_with_ondemand_uac(PatchOp::Patch, kind, ov, false) {
+                            Ok(rep) => {
+                                ok_count += 1;
+                                logs.push(format!(
+                                    "[OK] {} -> changed={} {:?}",
+                                    rep.kind.display_name(),
+                                    rep.changed,
+                                    rep.applied_items
+                                ));
+                                for w in rep.warnings {
+                                    logs.push(format!("[WARN] {w}"));
+                                }
+                            }
+                            Err(e) => {
+                                err_count += 1;
+                                logs.push(format!("[ERR] {}: {e}", kind.display_name()));
+                            }
+                        }
+                    }
+                    let mut cache = PatchCache::load_or_default(&paths.patch_cache_file());
+                    let overrides = target_patch_overrides(&cfg_snapshot);
+                    patch_targets = Some(cache.inspect_all(&overrides, true));
+                    cache.save(&paths.patch_cache_file());
+                    format!("[OK] 批量解锁完成（成功 {ok_count}，失败 {err_count}）")
+                }
+                _ => "[WARN] Unknown command".into(),
+            };
+
+            BgMessage::TaskDone {
+                banner,
+                logs,
+                reload_config_and_vault: reload,
+                patch_targets,
+                clear_probe_failed,
+                report,
+            }
+        }));
+
+        let msg = match outcome {
+            Ok(done) => done,
+            Err(_) => BgMessage::TaskDone {
+                banner: "[ERR] Background task panicked unexpectedly".into(),
+                logs: vec!["[ERR] Background task panicked unexpectedly".into()],
+                reload_config_and_vault: true,
+                patch_targets: None,
+                clear_probe_failed: false,
+                report: None,
+            },
+        };
+        let _ = tx_panic.send(msg);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use tempfile::TempDir;
+
+    #[test]
+    fn tui_renders_all_views_modals_and_mouse_navigation_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let mut cfg = AppConfig::default();
+        let mut ssh = ExitProfile::default_ssh("us-vps", "美国 VPS");
+        ssh.host = "198.51.100.10".into();
+        ssh.port = 22;
+        ssh.user = "root".into();
+        ssh.local_port = 17891;
+        cfg.upsert_exit(ssh);
+        cfg.save(&paths).unwrap();
+        let sec = SecretStore::default();
+        let i18n = I18n::load(Some("zh-CN")).unwrap();
+        let mut st = TuiState::load(
+            paths,
+            None,
+            cfg,
+            sec,
+            i18n,
+            Some("high-contrast"),
+            Some("bento"),
+        );
+
+        // Logs drawer defaults to collapsed for a clean dashboard.
+        assert!(!st.logs_expanded);
+        assert_ne!(st.theme.palette.selection, st.theme.palette.selection_fg);
+
+        let (tx, _rx) = mpsc::channel();
+        let inflight = Arc::new(AtomicBool::new(false));
+
+        // Verify Windows Release event ignored + 't' toggles ThemeDrawer cleanly without saving.
+        let press_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE);
+        let mut release_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE);
+        release_t.kind = KeyEventKind::Release;
+        handle_key(&mut st, press_t, &tx, &inflight);
+        assert!(matches!(st.overlay, Overlay::ThemeDrawer { .. }));
+        handle_key(&mut st, release_t, &tx, &inflight);
+        assert!(matches!(st.overlay, Overlay::ThemeDrawer { .. }));
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        handle_key(&mut st, press_t, &tx, &inflight);
+        assert!(matches!(st.overlay, Overlay::None));
+        assert_eq!(st.theme.theme_id, "high-contrast");
+
+        // Verify multi-field ExitForm validates and persists a new SOCKS5 exit under ProcessLock!
+        let mut form = ExitFormState::new_socks5();
+        form.fields[0] = "Home S5".into();
+        form.fields[1] = "198.51.100.20".into();
+        form.fields[2] = "1080".into();
+        form.fields[3] = "alice".into();
+        form.fields[4] = "s3cr3t|pass".into();
+        submit_exit_form(&mut st, form, &tx, &inflight);
+        assert!(matches!(st.overlay, Overlay::None));
+        assert_eq!(st.config.exits.len(), 2);
+        assert!(st.config.exits[1].has_secret);
+
+        // Verify editing SOCKS5 leaving password empty preserves existing secret!
+        let edit_form = ExitFormState::from_existing(&st.config.exits[1]);
+        submit_exit_form(&mut st, edit_form, &tx, &inflight);
+        assert!(st.config.exits[1].has_secret);
+
+        // Verify Ctrl+a does NOT inject into Palette or Input overlays.
+        st.overlay = Overlay::CommandPalette;
+        st.palette_query.clear();
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            &tx,
+            &inflight,
+        );
+        assert!(st.palette_query.is_empty());
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::None));
+
+        // Render all 5 sections + all overlays across 120x34, 80x24, and narrow 60x18 viewports,
+        // and verify mouse click hit-testing switches nav section!
+        for (w, h) in [(120, 34), (80, 24), (60, 18)] {
+            let backend = TestBackend::new(w, h);
+            let mut terminal = Terminal::new(backend).unwrap();
+            st.overlay = Overlay::None;
+            for section in Section::ALL {
+                st.section = section;
+                terminal.draw(|f| render::draw(f, &mut st)).unwrap();
+                assert!(!st.click_regions.is_empty());
+            }
+            for ov in [
+                Overlay::CommandPalette,
+                Overlay::ThemeDrawer {
+                    prev_theme: "high-contrast".into(),
+                    prev_style: "bento".into(),
+                    prev_transparent: false,
+                },
+                Overlay::SecretCard,
+                Overlay::PlainCopyView,
+                Overlay::Help,
+                Overlay::Confirm {
+                    detail: "Confirm test".into(),
+                    cmd_id: "exit.takeover".into(),
+                },
+                Overlay::Input {
+                    kind: InputKind::SetMixedPort,
+                    prompt: "Set Mixed Port".into(),
+                    hint: "0 for auto".into(),
+                    value: "7890".into(),
+                },
+                Overlay::ExitForm(ExitFormState::new_ssh()),
+                Overlay::ExitForm(ExitFormState::new_socks5()),
+                Overlay::OAuthForm(OAuthFormState::new(OAuthClientKind::Personal, "cid".into())),
+                Overlay::ReportView {
+                    title: "AI Report".into(),
+                    lines: vec!["Line 1".into(), "Line 2".into()],
+                    scroll: 0,
+                },
+            ] {
+                st.overlay = ov;
+                terminal.draw(|f| render::draw(f, &mut st)).unwrap();
+            }
+        }
+
+        // Verify clicking the Exits nav region actually switches st.section!
+        st.overlay = Overlay::None;
+        st.section = Section::Overview;
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render::draw(f, &mut st)).unwrap();
+        let exits_rect = st
+            .click_regions
+            .iter()
+            .find(|r| r.action == HitAction::Nav(Section::Exits))
+            .expect("Nav(Exits) hitbox registered")
+            .rect;
+        handle_mouse(
+            &mut st,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: exits_rect.x + 1,
+                row: exits_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &inflight,
+        );
+        assert_eq!(st.section, Section::Exits);
+    }
+
+    #[test]
+    fn logs_drawer_toggles_via_footer_click_header_click_keys_and_palette() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let cfg = AppConfig::default();
+        let sec = SecretStore::default();
+        let i18n = I18n::load(Some("zh-CN")).unwrap();
+        let mut st = TuiState::load(paths, None, cfg, sec, i18n, Some("obsidian"), Some("bento"));
+        let (tx, _rx) = mpsc::channel();
+        let inflight = Arc::new(AtomicBool::new(false));
+
+        assert!(!st.logs_expanded);
+
+        // 1. Footer ToggleLogs pill must stay pinned at x = 1 even with a long status_banner!
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render::draw(f, &mut st)).unwrap();
+        let pill_empty = st
+            .click_regions
+            .iter()
+            .find(|r| r.action == HitAction::ToggleLogs)
+            .expect("ToggleLogs footer pill registered")
+            .rect;
+        assert_eq!(pill_empty.x, 1);
+
+        st.status_banner =
+            "[OK] 这是一条很长的状态提示栏消息，用来验证底栏日志按钮不会被挤走或水平漂移 1234567890"
+                .into();
+        terminal.draw(|f| render::draw(f, &mut st)).unwrap();
+        let pill_with_banner = st
+            .click_regions
+            .iter()
+            .find(|r| r.action == HitAction::ToggleLogs)
+            .expect("ToggleLogs footer pill registered with banner")
+            .rect;
+        assert_eq!(pill_with_banner, pill_empty);
+
+        // 2. Clicking the footer pill expands the log drawer and visibly renders log content across sizes.
+        handle_mouse(
+            &mut st,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: pill_with_banner.x + 2,
+                row: pill_with_banner.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &inflight,
+        );
+        assert!(st.logs_expanded);
+
+        for (w, h) in [(120, 34), (80, 24), (60, 18)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| render::draw(f, &mut st)).unwrap();
+            let log_inner = st.log_area.expect("expanded log drawer must set log_area");
+            assert!(
+                log_inner.height >= 2,
+                "expected >=2 visible log lines on {w}x{h}, got {}",
+                log_inner.height
+            );
+            let buf = term.backend().buffer();
+            let rendered: String = (0..h)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                rendered.contains("AgDeck initialized"),
+                "expected visible log content on {w}x{h}"
+            );
+        }
+
+        // 3. Clicking [ V 全屏 ] on the expanded log panel's header opens Full-Screen Log Viewer;
+        //    clicking [ B 底部抽屉 ] returns to bottom drawer; clicking header/fold collapses it.
+        terminal.draw(|f| render::draw(f, &mut st)).unwrap();
+        let full_btn = st
+            .click_regions
+            .iter()
+            .find(|r| r.action == HitAction::OpenFullLogs && r.rect.y < 27)
+            .expect("log header [ V 全屏 ] button registered")
+            .rect;
+        handle_mouse(
+            &mut st,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: full_btn.x + 1,
+                row: full_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::PlainCopyView));
+
+        // Render full-screen log viewer and verify full height + interactive buttons + Home/End scrolling.
+        st.push_log("[OK] full-screen smoke line");
+        terminal.draw(|f| render::draw(f, &mut st)).unwrap();
+        let full_area = st
+            .log_area
+            .expect("full-screen log viewer must set log_area");
+        assert_eq!(full_area.height, 26); // 28 total - 1 header - 1 bottom toolbar!
+
+        let back_btn = st
+            .click_regions
+            .iter()
+            .find(|r| r.action == HitAction::LogBackToDrawer)
+            .expect("full-screen [ B 底部抽屉 ] button registered")
+            .rect;
+        handle_mouse(
+            &mut st,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: back_btn.x + 1,
+                row: back_btn.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::None));
+        assert!(st.logs_expanded);
+
+        terminal.draw(|f| render::draw(f, &mut st)).unwrap();
+        let fold_header = st
+            .click_regions
+            .iter()
+            .find(|r| r.action == HitAction::CollapseLogs && r.rect.y < 27)
+            .expect("log header collapse region registered")
+            .rect;
+        handle_mouse(
+            &mut st,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: fold_header.x + 2,
+                row: fold_header.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &inflight,
+        );
+        assert!(!st.logs_expanded);
+
+        // 4. 3-stage cycle on G/F2 (Collapsed -> Drawer -> Full-Screen -> Collapsed) + direct V / ui.full_logs while busy!
+        st.busy = true;
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(st.logs_expanded && matches!(st.overlay, Overlay::None));
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::PlainCopyView));
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(!st.logs_expanded && matches!(st.overlay, Overlay::None));
+
+        // Direct 'v' opens full-screen logs immediately, 'L' loads runtime.log from disk, 'Esc' closes!
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::PlainCopyView));
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(!st.logs.is_empty());
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::None));
+        assert!(!st.logs_expanded);
+
+        dispatch_command(&mut st, "ui.full_logs", &tx, &inflight);
+        assert!(matches!(st.overlay, Overlay::PlainCopyView));
+        dispatch_command(&mut st, "ui.toggle_logs", &tx, &inflight);
+        assert!(matches!(st.overlay, Overlay::None));
+        assert!(!st.logs_expanded);
+    }
+
+    #[test]
+    fn keyboard_dual_pane_action_navigation_and_orchestrator_wording() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let cfg = AppConfig::default();
+        let sec = SecretStore::default();
+        let i18n = I18n::load(Some("zh-CN")).unwrap();
+        let mut st = TuiState::load(paths, None, cfg, sec, i18n, Some("obsidian"), Some("bento"));
+        let (tx, _rx) = mpsc::channel();
+        let inflight = Arc::new(AtomicBool::new(false));
+
+        // Switch to Exits with pure keyboard '1', then enter right-pane action buttons with '→'.
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert_eq!(st.section, Section::Exits);
+        assert_eq!(st.pane_focus, PaneFocus::List);
+
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        assert_eq!(st.action_btn_positions.len(), 11);
+
+        // Press Right -> enters right-pane actions at button 0 ([E] 开启/接管).
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert_eq!(st.pane_focus, PaneFocus::Actions);
+        assert_eq!(st.sel_action_btn, 0);
+
+        // Press Right twice -> button 2 ([N] 新增 SSH 出口), then Enter opens SSH ExitForm!
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert_eq!(st.sel_action_btn, 2);
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let buf = term.backend().buffer();
+        let decode_buf = |buf: &ratatui::buffer::Buffer, w: u16, h: u16| -> String {
+            use unicode_width::UnicodeWidthStr;
+            (0..h)
+                .map(|y| {
+                    let mut line = String::new();
+                    let mut x = 0u16;
+                    while x < w {
+                        let sym = buf[(x, y)].symbol();
+                        line.push_str(sym);
+                        x += (UnicodeWidthStr::width(sym) as u16).max(1);
+                    }
+                    line
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let exits_rendered = decode_buf(buf, 120, 34);
+        assert!(
+            exits_rendered.contains("▸[N] 新增 SSH 出口◂"),
+            "focused button must show keyboard focus marker and shortcut; got:\n{exits_rendered}"
+        );
+
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(
+            st.overlay,
+            Overlay::ExitForm(ref f) if f.mode == ExitMode::Ssh
+        ));
+        // Close form with Esc, stay cleanly in Exits Actions pane, test Down jumps to next row & Esc returns to List.
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::None));
+        let prev_row = st.action_btn_positions[st.sel_action_btn].0;
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(
+            st.action_btn_positions[st.sel_action_btn].0 > prev_row,
+            "Down arrow in Actions grid must jump down to the next button row"
+        );
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert_eq!(st.pane_focus, PaneFocus::List);
+
+        // Direct page hotkeys ('m' -> SOCKS5 form, 'x' -> restore confirm) work from List or Actions.
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(
+            st.overlay,
+            Overlay::ExitForm(ref f) if f.mode == ExitMode::Socks5
+        ));
+        st.overlay = Overlay::None;
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(
+            st.overlay,
+            Overlay::Confirm { ref cmd_id, .. } if cmd_id == "exit.restore"
+        ));
+        st.overlay = Overlay::None;
+
+        // Verify Patcher page uses accurate "Orchestrator 模式隐藏模型解限" wording (never "模型列表").
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert_eq!(st.section, Section::Patcher);
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let patcher_rendered = decode_buf(term.backend().buffer(), 120, 34);
+        assert!(
+            patcher_rendered.contains("Orchestrator隐藏模型解限"),
+            "Patcher page must display Orchestrator隐藏模型解限; got:\n{patcher_rendered}"
+        );
+        assert!(!patcher_rendered.contains("模型列表"));
+
+        // Verify sidebar explicitly groups the Antigravity exclusive zone and AgDeck System tray page ('5').
+        assert!(patcher_rendered.contains("通用底座"));
+        assert!(patcher_rendered.contains("Antigravity 专属"));
+        assert!(patcher_rendered.contains("AgDeck 系统"));
+
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert_eq!(st.section, Section::Settings);
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let settings_rendered = decode_buf(term.backend().buffer(), 120, 34);
+        assert!(settings_rendered.contains("Windows 系统托盘图标"));
+        assert!(settings_rendered.contains("打开控制台时自动拉起托盘"));
+        assert!(settings_rendered.contains("Windows 开机自动启动托盘"));
+        assert!(!settings_rendered.contains('·'));
+
+        // Toggle auto_start_tray via keyboard 'a' and verify persistence.
+        assert!(st.config.ui.auto_start_tray);
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(!st.config.ui.auto_start_tray);
+    }
+
+    #[test]
+    fn pad_width_and_slugify_and_human_pins_behave_strictly() {
+        assert_eq!(render::pad_width("Active Exit", 11), "Active Exit");
+        assert_eq!(render::pad_width("Active Exit", 12), "Active Exit ");
+        assert_eq!(render::pad_width("Active Exit!", 11), "Active Exi…");
+        assert_eq!(render::pad_width("abc", 0), "");
+
+        let existing = vec![ExitProfile::default_ssh("us-vps", "US VPS")];
+        assert_eq!(unique_slugify_id("US VPS", &existing), "us-vps-2");
+    }
+}

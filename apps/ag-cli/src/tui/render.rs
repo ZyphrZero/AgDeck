@@ -1,0 +1,3625 @@
+use crate::theme::{THEME_IDS, UiStyle};
+use crate::tui::state::{
+    AccountsItem, ActionButtonSpec, BannerSeverity, BtnTone, ClickRegion, ExitFormState, ExitsItem,
+    HitAction, LaunchItem, OAuthFormState, Overlay, PaneFocus, Section, SettingsItem, TuiState,
+};
+use app_core::{AccountPublicView, ClientType, ExitMode, OAuthClientKind};
+use patcher_core::{GateState, TargetKind};
+use proxy_core::{ExitLinkState, RouteState};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Padding, Paragraph, Wrap};
+use unicode_width::UnicodeWidthStr;
+
+const SPINNER: [&str; 4] = ["|", "/", "-", "\\"];
+
+pub fn draw(frame: &mut Frame<'_>, st: &mut TuiState) {
+    st.click_regions.clear();
+    st.action_btn_positions.clear();
+    st.list_area = None;
+    st.log_area = None;
+    st.report_area = None;
+
+    let p = st.theme.palette;
+    let area = frame.area();
+    frame.render_widget(Block::default().style(Style::default().bg(p.canvas)), area);
+
+    let log_h = if st.logs_expanded && area.height >= 10 {
+        (area.height / 3)
+            .clamp(6, 11)
+            .min(area.height.saturating_sub(7))
+            .max(4)
+    } else if st.logs_expanded {
+        area.height.saturating_sub(4).min(4)
+    } else {
+        0
+    };
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(6),
+            Constraint::Length(log_h),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    render_topbar(frame, root[0], st);
+    render_workspace(frame, root[1], st);
+    if st.logs_expanded {
+        render_logs(frame, root[2], st);
+    }
+    render_footer(frame, root[3], st);
+
+    // Clone lightweight overlay discriminant/data so we can register overlay hitboxes mutably.
+    let overlay = st.overlay.clone();
+    match overlay {
+        Overlay::None => {}
+        Overlay::CommandPalette => render_command_palette(frame, area, st),
+        Overlay::ThemeDrawer { .. } => render_theme_drawer(frame, area, st),
+        Overlay::SecretCard => render_secret_card(frame, area, st),
+        Overlay::PlainCopyView => render_plain_copy(frame, area, st),
+        Overlay::Help => render_help_overlay(frame, area, st),
+        Overlay::Confirm { detail, .. } => render_confirm_modal(frame, area, st, &detail),
+        Overlay::Input {
+            prompt,
+            hint,
+            value,
+            ..
+        } => render_input_modal(frame, area, st, &prompt, &hint, &value),
+        Overlay::ExitForm(form) => render_exit_form(frame, area, st, &form),
+        Overlay::OAuthForm(form) => render_oauth_form(frame, area, st, &form),
+        Overlay::ReportView {
+            title,
+            lines,
+            scroll,
+        } => render_report_view(frame, area, st, &title, &lines, scroll),
+    }
+}
+
+fn push_hit(st: &mut TuiState, rect: Rect, action: HitAction) {
+    if rect.width > 0 && rect.height > 0 {
+        st.click_regions.push(ClickRegion { rect, action });
+    }
+}
+
+pub(crate) fn pad_width(s: &str, target_cols: usize) -> String {
+    if target_cols == 0 {
+        return String::new();
+    }
+    let w = UnicodeWidthStr::width(s);
+    if w > target_cols {
+        let mut out = String::new();
+        let mut cur = 0usize;
+        for ch in s.chars() {
+            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if cur + cw > target_cols.saturating_sub(1) {
+                out.push('…');
+                break;
+            }
+            out.push(ch);
+            cur += cw;
+        }
+        let ow = UnicodeWidthStr::width(out.as_str());
+        for _ in ow..target_cols {
+            out.push(' ');
+        }
+        out
+    } else {
+        let mut out = String::with_capacity(s.len() + (target_cols - w));
+        out.push_str(s);
+        for _ in w..target_cols {
+            out.push(' ');
+        }
+        out
+    }
+}
+
+fn selected_style(st: &TuiState) -> Style {
+    let p = st.theme.palette;
+    Style::default()
+        .bg(p.selection)
+        .fg(p.selection_fg)
+        .add_modifier(Modifier::BOLD)
+}
+
+fn card_block<'a>(title: impl Into<String>, st: &TuiState, focused: bool) -> Block<'a> {
+    let p = st.theme.palette;
+    let border_col = if focused { p.border_focus } else { p.border };
+    let title_text = st.theme.style.format_title(&title.into());
+    Block::default()
+        .title(Span::styled(
+            title_text,
+            Style::default()
+                .fg(if focused { p.accent } else { p.text1 })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(st.theme.style.card_borders())
+        .border_set(st.theme.style.border_set())
+        .border_style(Style::default().fg(border_col))
+        .padding(Padding::new(1, 1, 0, 0))
+        .style(Style::default().bg(p.surface).fg(p.text1))
+}
+
+fn render_topbar(frame: &mut Frame<'_>, area: Rect, st: &TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let active_port = st
+        .live_proxy
+        .active_exit
+        .as_ref()
+        .map(|e| e.local_port)
+        .unwrap_or(17891);
+    let (exit_txt, exit_col) = match st.live_proxy.exit_state {
+        ExitLinkState::Connected => (
+            st.live_proxy
+                .direct_ip
+                .as_deref()
+                .map(|ip| format!("{} {ip}", st.i18n.text("common.connected")))
+                .unwrap_or_else(|| st.i18n.text("common.connected").to_string()),
+            p.success,
+        ),
+        ExitLinkState::Listening => (st.i18n.text("common.listening").to_string(), p.info),
+        ExitLinkState::ProbeFailed => (st.i18n.text("common.probe_failed").to_string(), p.warning),
+        ExitLinkState::Disconnected => (st.i18n.text("common.disconnected").to_string(), p.warning),
+        ExitLinkState::PortOccupied => {
+            if st.live_proxy.is_external_ssh_only_occupier() {
+                let txt = if is_zh {
+                    format!("外部SSH占用:{active_port}")
+                } else {
+                    format!("Ext SSH:{active_port}")
+                };
+                (txt, p.warning)
+            } else {
+                let txt = if is_zh {
+                    format!("端口冲突:{active_port}")
+                } else {
+                    format!("Port Busy:{active_port}")
+                };
+                (txt, p.danger)
+            }
+        }
+        ExitLinkState::Unconfigured => (st.i18n.text("common.none").to_string(), p.text3),
+    };
+    let (route_txt, route_col) = match st.live_proxy.client.route_state {
+        RouteState::On if st.live_proxy.mixed_port_open => {
+            (st.i18n.text("common.locked"), p.success)
+        }
+        RouteState::On => (st.i18n.text("common.offline"), p.warning),
+        _ => (st.i18n.text("common.unlocked"), p.danger),
+    };
+    let acc_badge = st.active_keyring_email.as_deref().unwrap_or("-");
+    let busy_badge = if st.busy {
+        let spin = SPINNER[st.spinner_tick % SPINNER.len()];
+        format!(" [{spin} {}] ", st.i18n.text("common.loading"),)
+    } else {
+        String::new()
+    };
+
+    let line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", st.i18n.text("app.name")),
+            Style::default()
+                .fg(p.on_accent)
+                .bg(p.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            busy_badge,
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}:", st.i18n.text("status.exit")),
+            Style::default().fg(p.text3),
+        ),
+        Span::styled(
+            format!("[{exit_txt}]"),
+            Style::default().fg(exit_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}:", st.i18n.text("status.route")),
+            Style::default().fg(p.text3),
+        ),
+        Span::styled(
+            format!("[{route_txt}]"),
+            Style::default().fg(route_col).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("  {}:", st.i18n.text("status.protect")),
+            Style::default().fg(p.text3),
+        ),
+        Span::styled(
+            format!("[{}]", st.guard_pins_human()),
+            Style::default().fg(p.accent2),
+        ),
+        Span::styled(
+            format!(
+                "  {}:{}:{}  {}:",
+                st.i18n.text("status.client"),
+                st.live_proxy.client.kind.short_name(),
+                st.live_proxy.client.mixed_port,
+                if is_zh { "托盘" } else { "Tray" },
+            ),
+            Style::default().fg(p.text2),
+        ),
+        Span::styled(
+            if st.tray_status.running {
+                if is_zh { "[开]" } else { "[ON]" }
+            } else if is_zh {
+                "[未启]"
+            } else {
+                "[OFF]"
+            },
+            Style::default().fg(if st.tray_status.running {
+                p.success
+            } else {
+                p.text3
+            }),
+        ),
+        Span::styled(
+            format!("  {}:{acc_badge}", st.i18n.text("status.account")),
+            Style::default().fg(p.text2),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(line).style(Style::default().bg(p.surface_alt).fg(p.text1)),
+        area,
+    );
+}
+
+fn render_workspace(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let sidebar_w = if st.sidebar_collapsed || area.width < 70 {
+        0
+    } else {
+        24
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(sidebar_w), Constraint::Min(30)])
+        .split(area);
+
+    if sidebar_w > 0 {
+        render_sidebar(frame, chunks[0], st);
+    }
+    match st.section {
+        Section::Overview => render_overview(frame, chunks[1], st),
+        Section::Exits => render_exits(frame, chunks[1], st),
+        Section::Accounts => render_accounts(frame, chunks[1], st),
+        Section::Patcher => render_patcher(frame, chunks[1], st),
+        Section::Launch => render_launch(frame, chunks[1], st),
+        Section::Settings => render_settings(frame, chunks[1], st),
+    }
+}
+
+fn render_sidebar(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(p.border))
+        .padding(Padding::new(0, 0, 1, 0))
+        .style(Style::default().bg(p.sidebar));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let patch_alerts = st.patch_alert_count();
+    let max_y = inner.y + inner.height;
+    let compact = inner.height < 14;
+    let mut y = inner.y;
+
+    for (i, sec) in Section::ALL.iter().copied().enumerate() {
+        if let Some(grp_key) = sec.group_header_key() {
+            if i > 0 && !compact && y < max_y {
+                y = y.saturating_add(1);
+            }
+            if y >= max_y {
+                break;
+            }
+            let hdr_color = if sec.is_antigravity_zone() {
+                p.accent
+            } else {
+                p.accent2
+            };
+            let hdr_line = Line::from(Span::styled(
+                format!(" ── {} ──", st.i18n.text(grp_key)),
+                Style::default()
+                    .fg(hdr_color)
+                    .bg(p.sidebar)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            frame.render_widget(
+                Paragraph::new(hdr_line).style(Style::default().bg(p.sidebar)),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+            y = y.saturating_add(1);
+        }
+
+        if y >= max_y {
+            break;
+        }
+        let active = sec == st.section;
+        let prefix = if active { " ▸ " } else { "   " };
+        let badge = if sec == Section::Patcher && patch_alerts > 0 {
+            format!(" !{patch_alerts}")
+        } else if sec == Section::Settings && st.tray_status.running {
+            " ●".into()
+        } else {
+            String::new()
+        };
+        let style = if active {
+            selected_style(st)
+        } else {
+            Style::default().fg(p.text2).bg(p.sidebar)
+        };
+        let key_style = if active {
+            selected_style(st)
+        } else {
+            Style::default().fg(p.text3).bg(p.sidebar)
+        };
+        let row_rect = Rect::new(inner.x, y, inner.width, 1);
+        let line = Line::from(vec![
+            Span::styled(prefix, style),
+            Span::styled(format!("[{}] ", sec.shortcut_label()), key_style),
+            Span::styled(format!("{}{badge}", st.i18n.text(sec.label_key())), style),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(style), row_rect);
+        push_hit(st, row_rect, HitAction::Nav(sec));
+        y = y.saturating_add(1);
+    }
+}
+
+/// Split a sub-page cleanly into Left Grouped List + Right Detail/Action Panel (responsive on small terminals).
+fn split_master_detail(area: Rect) -> (Rect, Rect) {
+    if area.width >= 82 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+            .split(area);
+        (cols[0], cols[1])
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(54), Constraint::Percentage(46)])
+            .split(area);
+        (rows[0], rows[1])
+    }
+}
+
+/// Count how many visual rows `buttons` wrap onto inside `width`, and return a responsive vertical
+/// height that uses airy 2-line row spacing when room allows and compact 1-line spacing on short panes.
+fn measure_button_grid_height(
+    width: u16,
+    avail_inner_height: u16,
+    buttons: &[ActionButtonSpec],
+) -> u16 {
+    if width < 6 || buttons.is_empty() {
+        return 0;
+    }
+    let mut rows = 1u16;
+    let mut cur_x = 0u16;
+    for btn in buttons {
+        let text = btn.display_text(false);
+        let w = (UnicodeWidthStr::width(text.as_str()) as u16).min(width);
+        if cur_x > 0 && cur_x + w > width {
+            rows = rows.saturating_add(1);
+            cur_x = 0;
+        }
+        cur_x = cur_x.saturating_add(w + 2);
+    }
+    let airy_h = rows.saturating_mul(2);
+    let max_for_btns = avail_inner_height.saturating_sub(5).max(rows);
+    if airy_h <= max_for_btns {
+        airy_h
+    } else {
+        rows.min(avail_inner_height.saturating_sub(2).max(1))
+    }
+}
+
+/// Render a wrapped grid of action buttons inside `area`, registering mouse hitboxes AND recording
+/// per-button `(row_y, center_x)` coordinates for pure-keyboard 2D arrow navigation.
+fn render_button_grid(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    st: &mut TuiState,
+    buttons: &[ActionButtonSpec],
+) {
+    if area.width < 6 || area.height == 0 || buttons.is_empty() {
+        return;
+    }
+    let p = st.theme.palette;
+    let actions_focused = st.pane_focus == PaneFocus::Actions;
+    let sel_btn = st.sel_action_btn.min(buttons.len().saturating_sub(1));
+
+    // Pre-calculate wrapped row count to decide airy (step 2) vs compact (step 1) spacing.
+    let mut row_count = 1u16;
+    let mut probe_x = 0u16;
+    for btn in buttons {
+        let w = (UnicodeWidthStr::width(btn.display_text(false).as_str()) as u16).min(area.width);
+        if probe_x > 0 && probe_x + w > area.width {
+            row_count = row_count.saturating_add(1);
+            probe_x = 0;
+        }
+        probe_x = probe_x.saturating_add(w + 2);
+    }
+    let row_step = if row_count.saturating_mul(2).saturating_sub(1) <= area.height {
+        2u16
+    } else {
+        1u16
+    };
+
+    let mut cur_x = area.x;
+    let mut cur_y = area.y;
+    let max_x = area.x + area.width;
+    let max_y = area.y + area.height;
+
+    for (idx, btn) in buttons.iter().enumerate() {
+        let is_focused = actions_focused && idx == sel_btn;
+        let text = btn.display_text(is_focused);
+        let w = (UnicodeWidthStr::width(text.as_str()) as u16).min(area.width);
+        if cur_x > area.x && cur_x + w > max_x {
+            cur_x = area.x;
+            cur_y = cur_y.saturating_add(row_step);
+        }
+        if cur_y >= max_y {
+            st.action_btn_positions
+                .push((max_y.saturating_sub(1), area.x));
+            continue;
+        }
+        let style = if is_focused {
+            selected_style(st).add_modifier(Modifier::UNDERLINED)
+        } else {
+            match btn.accent {
+                BtnTone::Primary => Style::default()
+                    .bg(p.accent)
+                    .fg(p.on_accent)
+                    .add_modifier(Modifier::BOLD),
+                BtnTone::Warn => Style::default()
+                    .bg(p.warning)
+                    .fg(p.on_accent)
+                    .add_modifier(Modifier::BOLD),
+                BtnTone::Danger => Style::default()
+                    .bg(p.danger)
+                    .fg(p.on_accent)
+                    .add_modifier(Modifier::BOLD),
+                BtnTone::Normal => Style::default()
+                    .bg(p.surface_alt)
+                    .fg(p.text1)
+                    .add_modifier(Modifier::BOLD),
+            }
+        };
+        let btn_rect = Rect::new(cur_x, cur_y, w, 1);
+        frame.render_widget(Paragraph::new(text).style(style), btn_rect);
+        push_hit(st, btn_rect, HitAction::RunCommand(btn.cmd_id.clone()));
+        st.action_btn_positions.push((cur_y, cur_x + w / 2));
+        cur_x = cur_x.saturating_add(w + 2);
+    }
+}
+
+/// Helper for rendering a scrollable grouped list with headers + exact per-row mouse hitboxes.
+enum GroupedRow<'a> {
+    Header(String),
+    Spacer,
+    Item {
+        select_idx: usize,
+        selected: bool,
+        spans: Vec<Span<'a>>,
+        row_style: Style,
+    },
+    StaticNote(String),
+}
+
+fn render_grouped_list(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    st: &mut TuiState,
+    title: String,
+    focused: bool,
+    rows: Vec<GroupedRow<'_>>,
+) {
+    let p = st.theme.palette;
+    let block = card_block(title, st, focused);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    st.list_area = Some(inner);
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    // Find visual line index of selected row so scrolling keeps it cleanly inside the viewport.
+    let sel_visual_idx = rows
+        .iter()
+        .position(|r| matches!(r, GroupedRow::Item { selected: true, .. }))
+        .unwrap_or(0);
+    let visible_h = inner.height as usize;
+    let scroll_top = if sel_visual_idx >= visible_h {
+        sel_visual_idx + 1 - visible_h
+    } else {
+        0
+    };
+
+    for (vis_offset, row) in rows
+        .into_iter()
+        .skip(scroll_top)
+        .take(visible_h)
+        .enumerate()
+    {
+        let r_rect = Rect::new(inner.x, inner.y + vis_offset as u16, inner.width, 1);
+        match row {
+            GroupedRow::Spacer => {}
+            GroupedRow::Header(hdr) => {
+                let line = Line::from(Span::styled(
+                    format!("── {hdr} ──"),
+                    Style::default().fg(p.accent2).add_modifier(Modifier::BOLD),
+                ));
+                frame.render_widget(Paragraph::new(line), r_rect);
+            }
+            GroupedRow::StaticNote(note) => {
+                let line = Line::from(Span::styled(note, Style::default().fg(p.text3)));
+                frame.render_widget(Paragraph::new(line), r_rect);
+            }
+            GroupedRow::Item {
+                select_idx,
+                selected,
+                spans,
+                row_style,
+            } => {
+                let style = if selected && focused {
+                    selected_style(st)
+                } else if selected {
+                    Style::default()
+                        .bg(p.surface_alt)
+                        .fg(p.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    row_style
+                };
+                frame.render_widget(Paragraph::new(Line::from(spans)).style(style), r_rect);
+                push_hit(st, r_rect, HitAction::SelectItem(select_idx));
+            }
+        }
+    }
+}
+
+fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let v = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Percentage(48),
+            Constraint::Percentage(52),
+        ])
+        .split(area);
+
+    // 1. Top Diagnostic Banner with 1-click guided action button
+    let diag = st.diagnostic_banner();
+    let (sev_icon, sev_col, btn_tone) = match diag.severity {
+        BannerSeverity::Ok => ("✓", p.success, BtnTone::Primary),
+        BannerSeverity::Info => ("ℹ", p.info, BtnTone::Primary),
+        BannerSeverity::Warning => ("⚠", p.warning, BtnTone::Warn),
+        BannerSeverity::Danger => ("✖", p.danger, BtnTone::Danger),
+    };
+    let banner_focused = st.pane_focus == PaneFocus::Actions;
+    let banner_block = Block::default()
+        .borders(Borders::ALL)
+        .border_set(st.theme.style.border_set())
+        .border_style(Style::default().fg(if banner_focused {
+            p.border_focus
+        } else {
+            sev_col
+        }))
+        .padding(Padding::new(1, 1, 0, 0))
+        .style(Style::default().bg(p.surface_alt));
+    let banner_inner = banner_block.inner(v[0]);
+    frame.render_widget(banner_block, v[0]);
+
+    if banner_inner.height > 0 && banner_inner.width > 10 {
+        let btn_w = diag
+            .action_label
+            .as_ref()
+            .map(|l| (UnicodeWidthStr::width(l.as_str()) as u16 + 6).min(banner_inner.width / 2))
+            .unwrap_or(0);
+        let msg_w = banner_inner.width.saturating_sub(btn_w + 1);
+        let msg_rect = Rect::new(banner_inner.x, banner_inner.y, msg_w, 1);
+        let msg_line = Line::from(vec![
+            Span::styled(
+                format!("{sev_icon} "),
+                Style::default().fg(sev_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                diag.message,
+                Style::default().fg(p.text1).add_modifier(Modifier::BOLD),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(msg_line), msg_rect);
+        if let (Some(lbl), Some(cmd)) = (diag.action_label, diag.action_cmd)
+            && btn_w >= 4
+        {
+            let b_rect = Rect::new(
+                banner_inner.x + banner_inner.width - btn_w,
+                banner_inner.y,
+                btn_w,
+                1,
+            );
+            let b_style = if banner_focused {
+                selected_style(st).add_modifier(Modifier::UNDERLINED)
+            } else {
+                match btn_tone {
+                    BtnTone::Primary => Style::default()
+                        .bg(p.accent)
+                        .fg(p.on_accent)
+                        .add_modifier(Modifier::BOLD),
+                    BtnTone::Warn => Style::default()
+                        .bg(p.warning)
+                        .fg(p.on_accent)
+                        .add_modifier(Modifier::BOLD),
+                    BtnTone::Danger => Style::default()
+                        .bg(p.danger)
+                        .fg(p.on_accent)
+                        .add_modifier(Modifier::BOLD),
+                    BtnTone::Normal => Style::default().bg(p.surface).fg(p.text1),
+                }
+            };
+            let btn_txt = if banner_focused {
+                format!("▸[ {lbl} ]◂")
+            } else {
+                format!(" [ {lbl} ] ")
+            };
+            frame.render_widget(Paragraph::new(btn_txt).style(b_style), b_rect);
+            push_hit(st, b_rect, HitAction::RunCommand(cmd));
+            st.action_btn_positions
+                .push((b_rect.y, b_rect.x + b_rect.width / 2));
+        }
+    }
+
+    let top = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(v[1]);
+    let bot = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(v[2]);
+
+    // Card 1: Exclusive Exit & Leak-Lock
+    let exit_name = st
+        .live_proxy
+        .active_exit
+        .as_ref()
+        .map(|e| format!("{} ({})", e.name, e.display_endpoint()))
+        .unwrap_or_else(|| format!("({})", st.i18n.text("common.none")));
+    let conn_line = match st.live_proxy.exit_state {
+        ExitLinkState::Connected => (
+            st.live_proxy
+                .direct_ip
+                .as_deref()
+                .map(|ip| format!("{} ({ip})", st.i18n.text("common.connected")))
+                .unwrap_or_else(|| st.i18n.text("common.connected").to_string()),
+            p.success,
+        ),
+        ExitLinkState::Listening => (st.i18n.text("common.listening").to_string(), p.info),
+        ExitLinkState::PortOccupied => (
+            if is_zh {
+                format!("被 {} 占用", st.format_port_occupiers())
+            } else {
+                format!("Held by {}", st.format_port_occupiers())
+            },
+            if st.live_proxy.is_external_ssh_only_occupier() {
+                p.warning
+            } else {
+                p.danger
+            },
+        ),
+        ExitLinkState::ProbeFailed => (st.i18n.text("common.probe_failed").to_string(), p.warning),
+        ExitLinkState::Disconnected => (st.i18n.text("common.disconnected").to_string(), p.warning),
+        ExitLinkState::Unconfigured => (st.i18n.text("common.none").to_string(), p.text3),
+    };
+    let proxy_run_str = if st.live_proxy.mixed_port_open {
+        st.i18n.text("common.running")
+    } else {
+        st.i18n.text("common.stopped")
+    };
+    let mut pins_full = st.guard_pins_human();
+    if st.config.proxy.pin_shared_saas {
+        pins_full.push_str(if is_zh {
+            " + 共享遥测"
+        } else {
+            " + Telemetry"
+        });
+    }
+    let exit_lines = vec![
+        Line::from(""),
+        kv_line(
+            st.i18n.text("label.active_exit"),
+            &exit_name,
+            p.text3,
+            p.text1,
+            true,
+        ),
+        kv_line(
+            if is_zh { "通道状态" } else { "Tunnel" },
+            &conn_line.0,
+            p.text3,
+            conn_line.1,
+            true,
+        ),
+        kv_line(
+            st.i18n.text("label.proxy_client"),
+            &format!(
+                "{} :{} ({})",
+                st.live_proxy.client.kind.short_name(),
+                st.live_proxy.client.mixed_port,
+                proxy_run_str
+            ),
+            p.text3,
+            if st.live_proxy.mixed_port_open {
+                p.success
+            } else {
+                p.danger
+            },
+            false,
+        ),
+        kv_line(
+            st.i18n.text("label.guard_pins"),
+            &pins_full,
+            p.text3,
+            p.accent2,
+            false,
+        ),
+    ];
+    frame.render_widget(
+        Paragraph::new(exit_lines)
+            .wrap(Wrap { trim: true })
+            .block(card_block(st.i18n.text("card.exit.title"), st, false)),
+        top[0],
+    );
+
+    // Card 2: Active Account & Vault
+    let bound_label = st
+        .active_keyring_email
+        .as_deref()
+        .and_then(|em| {
+            st.accounts
+                .accounts
+                .iter()
+                .find(|a| a.email.eq_ignore_ascii_case(em))
+        })
+        .and_then(|a| a.bound_exit_id.as_deref())
+        .and_then(|id| {
+            st.config
+                .find_exit(id)
+                .map(|e| e.name.as_str())
+                .or(Some(id))
+        })
+        .unwrap_or_else(|| st.i18n.text("common.global_exit"));
+    let vault_summary = if is_zh {
+        if st.active_account_is_uncaptured() {
+            format!("{} 个（当前登录账号未入库）", st.accounts.accounts.len())
+        } else {
+            format!("{} 个已加密保存", st.accounts.accounts.len())
+        }
+    } else if st.active_account_is_uncaptured() {
+        format!(
+            "{} saved (current account uncaptured)",
+            st.accounts.accounts.len()
+        )
+    } else {
+        format!("{} saved locally", st.accounts.accounts.len())
+    };
+    let switch_mode_txt = match (st.config.targets.hot_switch_kill_ls_only, is_zh) {
+        (true, true) => "热切模式（仅重启语言服务）",
+        (false, true) => "完整防漏离线切换（重启客户端）",
+        (true, false) => "Hot-Switch (Language Server Only)",
+        (false, false) => "Full Offline Switch (Restart Client)",
+    };
+    let acc_lines = vec![
+        Line::from(""),
+        kv_line(
+            st.i18n.text("label.keyring"),
+            st.active_keyring_email
+                .as_deref()
+                .unwrap_or(st.i18n.text("common.empty")),
+            p.text3,
+            p.success,
+            true,
+        ),
+        kv_line(
+            st.i18n.text("label.vault_count"),
+            &vault_summary,
+            p.text3,
+            if st.active_account_is_uncaptured() {
+                p.warning
+            } else {
+                p.text1
+            },
+            false,
+        ),
+        kv_line(
+            st.i18n.text("label.bound_exit"),
+            bound_label,
+            p.text3,
+            p.accent2,
+            false,
+        ),
+        kv_line(
+            st.i18n.text("label.switch_mode"),
+            switch_mode_txt,
+            p.text3,
+            p.text2,
+            false,
+        ),
+    ];
+    frame.render_widget(
+        Paragraph::new(acc_lines)
+            .wrap(Wrap { trim: true })
+            .block(card_block(st.i18n.text("card.account.title"), st, false)),
+        top[1],
+    );
+
+    // Card 3: Client Patch Watch (installed first, plain Chinese, optional NOT colored red!)
+    let mut patch_lines = vec![Line::from("")];
+    let alerts = st.patch_alert_count();
+    let summary_span = if alerts > 0 {
+        Span::styled(
+            st.i18n
+                .format("status.patch_alert", &[("count", &alerts.to_string())]),
+            Style::default().fg(p.danger).add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            st.i18n.text("status.patch_ok"),
+            Style::default().fg(p.success),
+        )
+    };
+    patch_lines.push(Line::from(summary_span));
+    for real_idx in st.sorted_patch_indices() {
+        let item = &st.patch_targets[real_idx];
+        let name = pad_width(item.kind.display_name(), 18);
+        if item.path.is_none() {
+            patch_lines.push(Line::from(vec![
+                Span::styled(format!("○ {name}"), Style::default().fg(p.text3)),
+                Span::styled(
+                    format!(" [{}]", st.i18n.text("common.not_installed")),
+                    Style::default().fg(p.text3),
+                ),
+            ]));
+        } else {
+            let (e_lbl, e_col) = elig_label_color(item.eligibility_state, st);
+            let mut spans = vec![
+                Span::styled(format!("● {name}"), Style::default().fg(p.text1)),
+                Span::styled(
+                    if is_zh { " 资格:" } else { " Elig:" },
+                    Style::default().fg(p.text3),
+                ),
+                Span::styled(
+                    e_lbl,
+                    Style::default().fg(e_col).add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if item.orchestrator_state != GateState::NotApplicable {
+                let (o_lbl, o_col) = orch_label_color(item.orchestrator_state, st);
+                spans.push(Span::styled(
+                    if is_zh {
+                        "  Orchestrator隐藏模型:"
+                    } else {
+                        "  Orchestrator Hidden:"
+                    },
+                    Style::default().fg(p.text3),
+                ));
+                spans.push(Span::styled(o_lbl, Style::default().fg(o_col)));
+            }
+            patch_lines.push(Line::from(spans));
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(patch_lines)
+            .wrap(Wrap { trim: true })
+            .block(card_block(st.i18n.text("card.patch.title"), st, false)),
+        bot[0],
+    );
+
+    // Card 4: Contextual Clickable Quick Actions
+    let actions = st.overview_quick_actions();
+    let mut rows = vec![GroupedRow::Spacer];
+    for (i, (_, label)) in actions.into_iter().enumerate() {
+        let sel = i == st.sel_overview;
+        rows.push(GroupedRow::Item {
+            select_idx: i,
+            selected: sel,
+            spans: vec![Span::raw(format!(
+                "{} {label}",
+                if sel { "▸" } else { " " }
+            ))],
+            row_style: Style::default().fg(p.text1),
+        });
+    }
+    render_grouped_list(
+        frame,
+        bot[1],
+        st,
+        if st.pane_focus == PaneFocus::List {
+            if is_zh {
+                format!("{}（→ 选顶部推荐按钮）", st.i18n.text("card.quick.title"))
+            } else {
+                format!("{} (→ Top Action)", st.i18n.text("card.quick.title"))
+            }
+        } else {
+            st.i18n.text("card.quick.title").to_string()
+        },
+        st.pane_focus == PaneFocus::List,
+        rows,
+    );
+}
+
+fn kv_line<'a>(label: &str, value: &str, label_col: Color, val_col: Color, bold: bool) -> Line<'a> {
+    let mut v_style = Style::default().fg(val_col);
+    if bold {
+        v_style = v_style.add_modifier(Modifier::BOLD);
+    }
+    Line::from(vec![
+        Span::styled(
+            format!("{}  ", pad_width(label, 12)),
+            Style::default().fg(label_col),
+        ),
+        Span::styled(value.to_string(), v_style),
+    ])
+}
+
+fn elig_label_color(state: GateState, st: &TuiState) -> (String, Color) {
+    let p = st.theme.palette;
+    match state {
+        GateState::Patched => (st.i18n.text("common.elig_patched").to_string(), p.success),
+        GateState::Unpatched => (st.i18n.text("common.elig_unpatched").to_string(), p.danger),
+        GateState::Partial => (st.i18n.text("common.elig_partial").to_string(), p.danger),
+        GateState::NotApplicable => (st.i18n.text("common.not_installed").to_string(), p.text3),
+        GateState::Unknown => (st.i18n.text("common.unknown").to_string(), p.warning),
+    }
+}
+
+/// Optional Orchestrator hidden-model unlock is NEVER colored red when unpatched so it doesn't contradict healthy status!
+fn orch_label_color(state: GateState, st: &TuiState) -> (String, Color) {
+    let p = st.theme.palette;
+    match state {
+        GateState::Patched => (st.i18n.text("common.orch_patched").to_string(), p.success),
+        GateState::Unpatched | GateState::Partial => {
+            (st.i18n.text("common.orch_unpatched").to_string(), p.info)
+        }
+        GateState::NotApplicable => ("-".to_string(), p.text3),
+        GateState::Unknown => (st.i18n.text("common.unknown").to_string(), p.text3),
+    }
+}
+
+fn render_exits(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let (left, right) = split_master_detail(area);
+
+    let items = st.exits_items();
+    let mut rows = vec![GroupedRow::Header(
+        if is_zh {
+            "专属出口配置（单击选中 / 双击或回车激活）"
+        } else {
+            "Exclusive Exit Profiles"
+        }
+        .into(),
+    )];
+    if st.config.exits.is_empty() {
+        rows.push(GroupedRow::StaticNote(
+            if is_zh {
+                "  尚未添加任何出口 — 点击右侧「新增 SSH 出口」或「新增 SOCKS5 出口」"
+            } else {
+                "  No exit profiles yet — click Add SSH or Add SOCKS5 on the right"
+            }
+            .into(),
+        ));
+    }
+
+    let mut added_pins_hdr = false;
+    let mut added_proxy_hdr = false;
+    for (idx, item) in items.iter().enumerate() {
+        let sel = idx == st.sel_exit;
+        let ptr = if sel { "▸" } else { " " };
+        match item {
+            ExitsItem::ExitProfile(i) => {
+                let e = &st.config.exits[*i];
+                let active = st
+                    .config
+                    .proxy
+                    .active_exit_id
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&e.id));
+                let badge = if active {
+                    if is_zh { "● 当前 " } else { "● ACT  " }
+                } else {
+                    "○      "
+                };
+                let style = if active {
+                    Style::default().fg(p.success)
+                } else {
+                    Style::default().fg(p.text1)
+                };
+                rows.push(GroupedRow::Item {
+                    select_idx: idx,
+                    selected: sel,
+                    spans: vec![Span::raw(format!(
+                        "{ptr} {badge}{} [{}] {}",
+                        pad_width(&e.name, 16),
+                        e.mode.as_str().to_ascii_uppercase(),
+                        e.display_endpoint()
+                    ))],
+                    row_style: style,
+                });
+            }
+            ExitsItem::PinGoogle
+            | ExitsItem::PinClaude
+            | ExitsItem::PinChatGpt
+            | ExitsItem::PinSaas => {
+                if !added_pins_hdr {
+                    rows.push(GroupedRow::Spacer);
+                    rows.push(GroupedRow::Header(
+                        if is_zh {
+                            "AI 流量防漏锁定（点击或回车切换）"
+                        } else {
+                            "AI Leak-Lock Pins (Click/Enter)"
+                        }
+                        .into(),
+                    ));
+                    added_pins_hdr = true;
+                }
+                let (key, enabled) = match item {
+                    ExitsItem::PinGoogle => ("action.exit.pin_google", st.config.proxy.pin_google),
+                    ExitsItem::PinClaude => ("action.exit.pin_claude", st.config.proxy.pin_claude),
+                    ExitsItem::PinChatGpt => {
+                        ("action.exit.pin_chatgpt", st.config.proxy.pin_chatgpt)
+                    }
+                    _ => ("action.exit.pin_saas", st.config.proxy.pin_shared_saas),
+                };
+                let pill = if enabled {
+                    format!("[{}]", st.i18n.text("common.enabled"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.disabled"))
+                };
+                let col = if enabled { p.success } else { p.text3 };
+                rows.push(GroupedRow::Item {
+                    select_idx: idx,
+                    selected: sel,
+                    spans: vec![
+                        Span::raw(format!("{ptr} {}  ", pad_width(st.i18n.text(key), 28))),
+                        Span::styled(pill, Style::default().fg(col)),
+                    ],
+                    row_style: Style::default().fg(p.text1),
+                });
+            }
+            ExitsItem::ClientTypeCycle | ExitsItem::MixedPortConfig => {
+                if !added_proxy_hdr {
+                    rows.push(GroupedRow::Spacer);
+                    rows.push(GroupedRow::Header(
+                        if is_zh {
+                            "本地代理软件与端口"
+                        } else {
+                            "Local Proxy Client & Port"
+                        }
+                        .into(),
+                    ));
+                    added_proxy_hdr = true;
+                }
+                if matches!(item, ExitsItem::ClientTypeCycle) {
+                    let ct_txt = match st.config.proxy.client_type {
+                        ClientType::Auto => {
+                            if is_zh {
+                                "自动检测"
+                            } else {
+                                "Auto"
+                            }
+                        }
+                        ClientType::Flclash => "FlClash",
+                        ClientType::ClashVerge => "Clash Verge Rev",
+                    };
+                    rows.push(GroupedRow::Item {
+                        select_idx: idx,
+                        selected: sel,
+                        spans: vec![
+                            Span::raw(format!(
+                                "{ptr} {}  ",
+                                pad_width(
+                                    if is_zh {
+                                        "代理软件偏好"
+                                    } else {
+                                        "Proxy Client"
+                                    },
+                                    28
+                                )
+                            )),
+                            Span::styled(format!("[{ct_txt}]"), Style::default().fg(p.accent2)),
+                        ],
+                        row_style: Style::default().fg(p.text1),
+                    });
+                } else {
+                    let port_txt = match st.config.proxy.mixed_port {
+                        Some(mp) => format!("{mp} ({})", if is_zh { "手动指定" } else { "custom" }),
+                        None => format!(
+                            "{} ({})",
+                            st.live_proxy.client.mixed_port,
+                            if is_zh { "自动检测" } else { "auto" }
+                        ),
+                    };
+                    rows.push(GroupedRow::Item {
+                        select_idx: idx,
+                        selected: sel,
+                        spans: vec![
+                            Span::raw(format!(
+                                "{ptr} {}  ",
+                                pad_width(
+                                    if is_zh {
+                                        "本地混合端口"
+                                    } else {
+                                        "Local Mixed Port"
+                                    },
+                                    28
+                                )
+                            )),
+                            Span::styled(format!("[{port_txt}]"), Style::default().fg(p.accent2)),
+                        ],
+                        row_style: Style::default().fg(p.text1),
+                    });
+                }
+            }
+        }
+    }
+
+    let list_focused = st.pane_focus == PaneFocus::List;
+    let actions_focused = st.pane_focus == PaneFocus::Actions;
+    render_grouped_list(
+        frame,
+        left,
+        st,
+        st.i18n.text("nav.exits").to_string(),
+        list_focused,
+        rows,
+    );
+
+    // Right Detail & Action Panel (accessible via mouse OR keyboard `→` + arrows + Enter)
+    let right_title = if actions_focused {
+        if is_zh {
+            "通道操作 [方向键选择 | Enter 执行 | Esc/← 返回]"
+        } else {
+            "Exit Actions [Arrows | Enter | Esc/←]"
+        }
+    } else if is_zh {
+        "当前项说明与通道操作（按 → 选按钮）"
+    } else {
+        "Details & Exit Actions (→ Actions)"
+    };
+    let block = card_block(right_title, st, actions_focused);
+    let inner = block.inner(right);
+    frame.render_widget(block, right);
+
+    let btns = st.current_action_buttons();
+    let btn_h = measure_button_grid_height(inner.width, inner.height, &btns);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(btn_h)])
+        .split(inner);
+
+    let detail_lines = build_exit_detail_lines(st, items.get(st.sel_exit));
+    frame.render_widget(
+        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        sections[0],
+    );
+    render_button_grid(frame, sections[1], st, &btns);
+}
+
+fn build_exit_detail_lines<'a>(st: &TuiState, selected: Option<&ExitsItem>) -> Vec<Line<'a>> {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    match selected {
+        Some(ExitsItem::ExitProfile(i)) => {
+            if let Some(e) = st.config.exits.get(*i) {
+                let mut lines = vec![
+                    Line::from(Span::styled(
+                        format!("{} ({})", e.name, e.mode.as_str().to_ascii_uppercase()),
+                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                    Line::from(format!(
+                        "{}: {}:{}",
+                        if is_zh { "目标服务器" } else { "Server" },
+                        e.host,
+                        e.port
+                    )),
+                ];
+                if e.mode == ExitMode::Ssh {
+                    lines.push(Line::from(format!(
+                        "{}: {}   {}: 127.0.0.1:{}",
+                        if is_zh { "SSH 用户" } else { "SSH User" },
+                        e.user,
+                        if is_zh {
+                            "本地转发端口"
+                        } else {
+                            "Local Port"
+                        },
+                        e.local_port
+                    )));
+                } else {
+                    lines.push(Line::from(format!(
+                        "{}: {}   {}: {}",
+                        if is_zh { "认证用户" } else { "User" },
+                        if e.user.is_empty() { "-" } else { &e.user },
+                        if is_zh { "保存密码" } else { "Password" },
+                        if e.has_secret {
+                            if is_zh {
+                                "已加密保存"
+                            } else {
+                                "Encrypted"
+                            }
+                        } else if is_zh {
+                            "无"
+                        } else {
+                            "None"
+                        }
+                    )));
+                }
+                if st.live_proxy.exit_state == ExitLinkState::PortOccupied {
+                    lines.push(Line::from(""));
+                    lines.push(Line::from(Span::styled(
+                        if is_zh {
+                            format!("⚠ 当前本地端口被 {} 占用。", st.format_port_occupiers())
+                        } else {
+                            format!("⚠ Local port occupied by {}.", st.format_port_occupiers())
+                        },
+                        Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+                    )));
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    if is_zh {
+                        "提示：按 → 可直接用方向键选中下方全部按钮并回车执行，也可直接按按钮前括号里的快捷键或鼠标点击。"
+                    } else {
+                        "Tip: Press → to select any button below with arrow keys + Enter, use [Key] shortcuts, or click."
+                    },
+                    Style::default().fg(p.text3),
+                )));
+                return lines;
+            }
+            vec![]
+        }
+        Some(ExitsItem::PinGoogle) => plain_help_lines(
+            p,
+            st.i18n.text("action.exit.pin_google"),
+            if is_zh {
+                "将 Antigravity、Gemini、Google OAuth 等核心域名强制锁死到你的专属出口，断连宁可阻断也不偷走普通机场节点。"
+            } else {
+                "Force-pins Antigravity, Gemini, and Google OAuth traffic to your exclusive exit."
+            },
+            "antigravity.google / generativelanguage.googleapis.com / oauth2.googleapis.com",
+        ),
+        Some(ExitsItem::PinClaude) => plain_help_lines(
+            p,
+            st.i18n.text("action.exit.pin_claude"),
+            if is_zh {
+                "将 Claude 网页与 API 流量锁死到专属干净出口，避免混用公共节点触发风控。"
+            } else {
+                "Force-pins Claude web & API domains strictly to your exclusive exit."
+            },
+            "claude.ai / anthropic.com",
+        ),
+        Some(ExitsItem::PinChatGpt) => plain_help_lines(
+            p,
+            st.i18n.text("action.exit.pin_chatgpt"),
+            if is_zh {
+                "将 ChatGPT / OpenAI 相关域名强制锁死到专属出口。"
+            } else {
+                "Force-pins ChatGPT & OpenAI traffic strictly to your exclusive exit."
+            },
+            "chatgpt.com / openai.com / oaistatic.com",
+        ),
+        Some(ExitsItem::PinSaas) => plain_help_lines(
+            p,
+            st.i18n.text("action.exit.pin_saas"),
+            if is_zh {
+                "把伴随 AI 客户端产生的共享云遥测、Sentry/Statsig 等辅助域名一并锁到专属出口，减少关联指纹漂移。"
+            } else {
+                "Pins companion SaaS telemetry & analytics domains to the same exclusive exit."
+            },
+            "sentry.io / statsig / telemetry",
+        ),
+        Some(ExitsItem::ClientTypeCycle) => plain_help_lines(
+            p,
+            st.i18n.text("action.exit.client_type"),
+            if is_zh {
+                "当电脑同时装了 FlClash 和 Clash Verge Rev 时，可点此固定使用其中某一个，避免自动检测误切。"
+            } else {
+                "Pin either FlClash or Clash Verge Rev when both are installed on this PC."
+            },
+            &format!(
+                "Active: {} ({})",
+                st.live_proxy.client.kind.display_name(),
+                st.live_proxy.client.live_config_path.display()
+            ),
+        ),
+        Some(ExitsItem::MixedPortConfig) => plain_help_lines(
+            p,
+            st.i18n.text("action.exit.mixed_port"),
+            if is_zh {
+                "默认会自动从 FlClash / Clash Verge 读取本地混合代理端口（常见 7890 / 7897）；若你改过端口可在此手动覆盖。"
+            } else {
+                "Auto-detected from your proxy client by default; override here if you use a custom mixed port."
+            },
+            &format!("http://127.0.0.1:{}", st.live_proxy.client.mixed_port),
+        ),
+        None => vec![],
+    }
+}
+
+fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let (left, right) = split_master_detail(area);
+
+    let items = st.accounts_items();
+    let mut rows = vec![GroupedRow::Header(
+        if is_zh {
+            "本地加密账号库（回车或双击离线切号）"
+        } else {
+            "Saved Account Vault"
+        }
+        .into(),
+    )];
+    if st.accounts.accounts.is_empty() {
+        rows.push(GroupedRow::StaticNote(
+            if is_zh {
+                "  账号库为空 — 点击右侧「捕获当前账号」保存本机已登录账号，或直接点击「登录新账号」"
+            } else {
+                "  Vault is empty — click Capture Active Account or Login New Account on the right"
+            }
+            .into(),
+        ));
+    }
+
+    let mut added_policy_hdr = false;
+    for (idx, item) in items.iter().enumerate() {
+        let sel = idx == st.sel_account;
+        let ptr = if sel { "▸" } else { " " };
+        match item {
+            AccountsItem::Account(i) => {
+                let a = &st.accounts.accounts[*i];
+                let is_cur = st
+                    .active_keyring_email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
+                let view = AccountPublicView::from_record(a);
+                let style = if !view.has_refresh_token {
+                    Style::default().fg(p.danger)
+                } else if is_cur {
+                    Style::default().fg(p.success)
+                } else {
+                    Style::default().fg(p.text1)
+                };
+                let alias = a.alias.as_deref().unwrap_or("-");
+                let kind_txt = match (a.client_kind, is_zh) {
+                    (OAuthClientKind::Personal, true) => "个人",
+                    (OAuthClientKind::Gcp, true) => "企业",
+                    (OAuthClientKind::Personal, false) => "Personal",
+                    (OAuthClientKind::Gcp, false) => "GCP",
+                };
+                rows.push(GroupedRow::Item {
+                    select_idx: idx,
+                    selected: sel,
+                    spans: vec![Span::raw(format!(
+                        "{ptr} {} #{:<2} {} {} [{}]",
+                        if is_cur { "★" } else { " " },
+                        a.index,
+                        pad_width(&a.email, 24),
+                        pad_width(alias, 8),
+                        kind_txt
+                    ))],
+                    row_style: style,
+                });
+            }
+            AccountsItem::HotSwitchToggle => {
+                if !added_policy_hdr {
+                    rows.push(GroupedRow::Spacer);
+                    rows.push(GroupedRow::Header(
+                        if is_zh {
+                            "切号策略设置（点击或回车切换）"
+                        } else {
+                            "Account Switch Strategy"
+                        }
+                        .into(),
+                    ));
+                    added_policy_hdr = true;
+                }
+                let on = st.config.targets.hot_switch_kill_ls_only;
+                let pill = if on {
+                    format!("[{}]", st.i18n.text("common.enabled"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.disabled"))
+                };
+                rows.push(GroupedRow::Item {
+                    select_idx: idx,
+                    selected: sel,
+                    spans: vec![
+                        Span::raw(format!(
+                            "{ptr} {}  ",
+                            pad_width(st.i18n.text("action.launch.toggle_hot_switch"), 32)
+                        )),
+                        Span::styled(
+                            pill,
+                            Style::default().fg(if on { p.success } else { p.text3 }),
+                        ),
+                    ],
+                    row_style: Style::default().fg(p.text1),
+                });
+            }
+        }
+    }
+
+    let list_focused = st.pane_focus == PaneFocus::List;
+    let actions_focused = st.pane_focus == PaneFocus::Actions;
+    render_grouped_list(
+        frame,
+        left,
+        st,
+        format!(
+            "{} | {}",
+            st.i18n.text("nav.group.antigravity"),
+            st.i18n.text("nav.accounts")
+        ),
+        list_focused,
+        rows,
+    );
+
+    // Right Detail & Action Buttons
+    let right_title = if actions_focused {
+        if is_zh {
+            "切号操作 [方向键选择 | Enter 执行 | Esc/← 返回]"
+        } else {
+            "Account Actions [Arrows | Enter | Esc/←]"
+        }
+    } else if is_zh {
+        "账号详情与切号操作（按 → 选按钮）"
+    } else {
+        "Account Details & Actions (→ Actions)"
+    };
+    let block = card_block(right_title, st, actions_focused);
+    let inner = block.inner(right);
+    frame.render_widget(block, right);
+
+    let btns = st.current_action_buttons();
+    let btn_h = measure_button_grid_height(inner.width, inner.height, &btns);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(btn_h)])
+        .split(inner);
+
+    let detail_lines = match items.get(st.sel_account) {
+        Some(AccountsItem::HotSwitchToggle) => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.toggle_hot_switch"),
+            if is_zh {
+                "关闭时：每次切号都会安全关闭并重启 Antigravity 客户端（最稳妥）。\n开启时：当目标账号绑定出口与当前出口一致且未开 IDE，仅重启后台语言服务实现快速热切。"
+            } else {
+                "When OFF: cleanly restarts Antigravity on every switch (safest).\nWhen ON: restarts only language_server.exe when exit & gate match."
+            },
+            "hot_switch_kill_ls_only (language_server.exe)",
+        ),
+        _ => {
+            if let Some(a) = st.selected_account_record() {
+                let view = AccountPublicView::from_record(a);
+                let bound = a
+                    .bound_exit_id
+                    .as_deref()
+                    .and_then(|id| {
+                        st.config
+                            .find_exit(id)
+                            .map(|e| e.name.as_str())
+                            .or(Some(id))
+                    })
+                    .unwrap_or_else(|| st.i18n.text("common.global_exit"));
+                vec![
+                    Line::from(Span::styled(
+                        format!("#{}  {}", a.index, a.email),
+                        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::from(""),
+                    Line::from(format!(
+                        "{}: {}",
+                        if is_zh { "账号别名" } else { "Alias" },
+                        a.alias.as_deref().unwrap_or("-")
+                    )),
+                    Line::from(format!(
+                        "{}: {}",
+                        if is_zh { "绑定出口" } else { "Bound Exit" },
+                        bound
+                    )),
+                    Line::from(format!(
+                        "{}: {}",
+                        if is_zh { "凭据状态" } else { "Token" },
+                        if view.has_refresh_token {
+                            if is_zh {
+                                "可离线切号（含长期刷新令牌）"
+                            } else {
+                                "Ready for offline switch"
+                            }
+                        } else if is_zh {
+                            "缺少刷新令牌，请先重新 OAuth 登录"
+                        } else {
+                            "Missing refresh_token — re-login required"
+                        }
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!("Vault: {}", st.paths.accounts_vault_file().display()),
+                        Style::default().fg(p.text3),
+                    )),
+                ]
+            } else {
+                plain_help_lines(
+                    p,
+                    if is_zh {
+                        "如何开始管理多账号"
+                    } else {
+                        "Getting Started with Accounts"
+                    },
+                    if is_zh {
+                        "1. 若本机已登录了 Antigravity，直接点下方「捕获当前账号」即可加密保存入库。\n2. 新增其他账号请先确保专属出口已开启，再点「登录个人版」或「登录企业版 GCP」，授权流量将严格走本地代理。"
+                    } else {
+                        "1. Click Capture Active Account to save your currently signed-in account.\n2. Or enable your exclusive exit and click Login Personal / GCP to add a new account."
+                    },
+                    &format!(
+                        "Current Keyring: {}",
+                        st.active_keyring_email.as_deref().unwrap_or("-")
+                    ),
+                )
+            }
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        sections[0],
+    );
+    render_button_grid(frame, sections[1], st, &btns);
+}
+
+fn render_patcher(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let (left, right) = split_master_detail(area);
+
+    let order = st.sorted_patch_indices();
+    let mut rows = Vec::new();
+    let mut added_inst_hdr = false;
+    let mut added_miss_hdr = false;
+
+    for (vis_idx, real_idx) in order.iter().enumerate() {
+        let item = &st.patch_targets[*real_idx];
+        let installed = item.path.is_some();
+        if installed && !added_inst_hdr {
+            rows.push(GroupedRow::Header(
+                if is_zh {
+                    "本机已安装的客户端"
+                } else {
+                    "Installed Targets"
+                }
+                .into(),
+            ));
+            added_inst_hdr = true;
+        }
+        if !installed && !added_miss_hdr {
+            if added_inst_hdr {
+                rows.push(GroupedRow::Spacer);
+            }
+            rows.push(GroupedRow::Header(
+                if is_zh {
+                    "本机未检测到以下客户端"
+                } else {
+                    "Not Installed on This PC"
+                }
+                .into(),
+            ));
+            added_miss_hdr = true;
+        }
+        let sel = vis_idx == st.sel_patch;
+        let ptr = if sel { "▸" } else { " " };
+        let name = pad_width(item.kind.display_name(), 18);
+        if installed {
+            let (e_lbl, e_col) = elig_label_color(item.eligibility_state, st);
+            let mut spans = vec![
+                Span::raw(format!("{ptr} ● {name} ")),
+                Span::styled(
+                    if is_zh { "资格:" } else { "Elig:" },
+                    Style::default().fg(p.text3),
+                ),
+                Span::styled(e_lbl, Style::default().fg(e_col)),
+            ];
+            if item.orchestrator_state != GateState::NotApplicable {
+                let (o_lbl, o_col) = orch_label_color(item.orchestrator_state, st);
+                spans.push(Span::styled(
+                    if is_zh {
+                        "  Orchestrator隐藏模型:"
+                    } else {
+                        "  Orchestrator Hidden:"
+                    },
+                    Style::default().fg(p.text3),
+                ));
+                spans.push(Span::styled(o_lbl, Style::default().fg(o_col)));
+            }
+            rows.push(GroupedRow::Item {
+                select_idx: vis_idx,
+                selected: sel,
+                spans,
+                row_style: Style::default().fg(p.text1),
+            });
+        } else {
+            rows.push(GroupedRow::Item {
+                select_idx: vis_idx,
+                selected: sel,
+                spans: vec![
+                    Span::raw(format!("{ptr} ○ {name} ")),
+                    Span::styled(
+                        format!("[{}]", st.i18n.text("common.not_installed")),
+                        Style::default().fg(p.text3),
+                    ),
+                ],
+                row_style: Style::default().fg(p.text3),
+            });
+        }
+    }
+
+    let list_focused = st.pane_focus == PaneFocus::List;
+    let actions_focused = st.pane_focus == PaneFocus::Actions;
+    render_grouped_list(
+        frame,
+        left,
+        st,
+        format!(
+            "{} | {}",
+            st.i18n.text("nav.group.antigravity"),
+            st.i18n.text("nav.patcher")
+        ),
+        list_focused,
+        rows,
+    );
+
+    // Right Detail & Action Panel
+    let right_title = if actions_focused {
+        if is_zh {
+            "补丁操作 [方向键选择 | Enter 执行 | Esc/← 返回]"
+        } else {
+            "Patch Actions [Arrows | Enter | Esc/←]"
+        }
+    } else if is_zh {
+        "补丁说明与操作（按 → 选按钮）"
+    } else {
+        "Patch Details & Actions (→ Actions)"
+    };
+    let block = card_block(right_title, st, actions_focused);
+    let inner = block.inner(right);
+    frame.render_widget(block, right);
+
+    let btns = st.current_action_buttons();
+    let btn_h = measure_button_grid_height(inner.width, inner.height, &btns);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(btn_h)])
+        .split(inner);
+
+    let detail_lines = if let Some(item) = st.selected_patch_inspection() {
+        let (e_lbl, e_col) = elig_label_color(item.eligibility_state, st);
+        let (o_lbl, o_col) = orch_label_color(item.orchestrator_state, st);
+        let mut lines = vec![
+            Line::from(Span::styled(
+                item.kind.display_name(),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+        ];
+        if let Some(ref pb) = item.path {
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if is_zh {
+                        "登录资格（必选）: "
+                    } else {
+                        "Eligibility (Required): "
+                    },
+                    Style::default().fg(p.text3),
+                ),
+                Span::styled(
+                    e_lbl,
+                    Style::default().fg(e_col).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            if item.orchestrator_state != GateState::NotApplicable {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        if is_zh {
+                            "Orchestrator 模式隐藏模型解限（可选）: "
+                        } else {
+                            "Orchestrator Hidden-Model Unlock (Optional): "
+                        },
+                        Style::default().fg(p.text3),
+                    ),
+                    Span::styled(o_lbl, Style::default().fg(o_col)),
+                ]));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                if is_zh {
+                    "说明：「登录资格」用于解除地区/资格拦截，正常登录必须解锁；「Orchestrator 模式隐藏模型解限（可选）」用于解除 Orchestrator 模式下隐藏模型的限制，不开启不影响日常基础使用。"
+                } else {
+                    "Eligibility patch removes region/eligibility gates (required). Orchestrator Hidden-Model Unlock (optional) unlocks hidden models in Orchestrator mode and is not required for daily usage."
+                },
+                Style::default().fg(p.text2),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "── {} ──",
+                    if is_zh {
+                        "技术备注"
+                    } else {
+                        "Technical Info"
+                    }
+                ),
+                Style::default().fg(p.text3),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "ver={} | backup={} | {}",
+                    item.version.as_deref().unwrap_or("-"),
+                    if item.backup_stale {
+                        "STALE"
+                    } else if item.backup_exists {
+                        "OK"
+                    } else {
+                        "none"
+                    },
+                    pb.display()
+                ),
+                Style::default().fg(p.text3),
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                if is_zh {
+                    "本机未检测到该客户端。如果你装在自定义目录，可通过 `agdeck config set` 指定路径后重新扫描。"
+                } else {
+                    "Not detected on this PC. If installed in a custom path, set it via `agdeck config set` and rescan."
+                },
+                Style::default().fg(p.text2),
+            )));
+        }
+        lines
+    } else {
+        vec![]
+    };
+    frame.render_widget(
+        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        sections[0],
+    );
+    render_button_grid(frame, sections[1], st, &btns);
+}
+
+fn render_launch(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let (left, right) = split_master_detail(area);
+
+    let app_inst = st.is_target_installed(TargetKind::App);
+    let ide_inst = st.is_target_installed(TargetKind::Ide);
+    let sc_app = st
+        .app_shortcut
+        .as_ref()
+        .map(|s| {
+            if s.exists {
+                st.i18n.text("common.created")
+            } else {
+                st.i18n.text("common.not_created")
+            }
+        })
+        .unwrap_or("-");
+    let sc_ide = if !ide_inst {
+        st.i18n.text("common.not_installed")
+    } else {
+        st.ide_shortcut
+            .as_ref()
+            .map(|s| {
+                if s.exists {
+                    st.i18n.text("common.created")
+                } else {
+                    st.i18n.text("common.not_created")
+                }
+            })
+            .unwrap_or("-")
+    };
+    let h1 = if st.config.targets.force_http1 {
+        st.i18n.text("common.enabled")
+    } else {
+        st.i18n.text("common.disabled")
+    };
+    let pt_txt = st
+        .powertools
+        .as_ref()
+        .map(|pt| {
+            if !pt.installed {
+                st.i18n.text("common.not_installed")
+            } else if pt.exact_match {
+                st.i18n.text("common.synced")
+            } else {
+                st.i18n.text("common.out_of_sync")
+            }
+        })
+        .unwrap_or("-");
+
+    let mut rows = Vec::new();
+    for (idx, item) in LaunchItem::ALL.iter().enumerate() {
+        match item {
+            LaunchItem::LaunchApp => {
+                rows.push(GroupedRow::Header(
+                    if is_zh {
+                        "免 TUN 启动方式"
+                    } else {
+                        "TUN-Free Launch"
+                    }
+                    .into(),
+                ));
+            }
+            LaunchItem::ShortcutAppCreate => {
+                rows.push(GroupedRow::Spacer);
+                rows.push(GroupedRow::Header(
+                    if is_zh {
+                        "桌面快捷方式（零黑窗）"
+                    } else {
+                        "Desktop Shortcuts"
+                    }
+                    .into(),
+                ));
+            }
+            LaunchItem::ToggleHttp1 => {
+                rows.push(GroupedRow::Spacer);
+                rows.push(GroupedRow::Header(
+                    if is_zh {
+                        "Antigravity 兼容选项"
+                    } else {
+                        "Antigravity Compatibility"
+                    }
+                    .into(),
+                ));
+            }
+            _ => {}
+        }
+
+        let sel = idx == st.sel_launch;
+        let ptr = if sel { "▸" } else { " " };
+        let (label, badge, dimmed) = match item {
+            LaunchItem::LaunchApp => (
+                st.i18n.text("action.launch.app").to_string(),
+                if app_inst {
+                    format!("[{}]", st.i18n.text("common.installed"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.not_installed"))
+                },
+                !app_inst,
+            ),
+            LaunchItem::LaunchAppMonitor => (
+                st.i18n.text("action.launch.app_monitor").to_string(),
+                String::new(),
+                !app_inst,
+            ),
+            LaunchItem::LaunchIde => (
+                st.i18n.text("action.launch.ide").to_string(),
+                if ide_inst {
+                    format!("[{}]", st.i18n.text("common.installed"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.not_installed"))
+                },
+                !ide_inst,
+            ),
+            LaunchItem::LaunchIdeMonitor => (
+                st.i18n.text("action.launch.ide_monitor").to_string(),
+                if ide_inst {
+                    String::new()
+                } else {
+                    format!("[{}]", st.i18n.text("common.not_installed"))
+                },
+                !ide_inst,
+            ),
+            LaunchItem::ShortcutAppCreate => (
+                st.i18n.text("action.launch.shortcut_app").to_string(),
+                format!("[{sc_app}]"),
+                !app_inst,
+            ),
+            LaunchItem::ShortcutAppRemove => (
+                st.i18n.text("action.launch.shortcut_app_rm").to_string(),
+                String::new(),
+                false,
+            ),
+            LaunchItem::ShortcutIdeCreate => (
+                st.i18n.text("action.launch.shortcut_ide").to_string(),
+                format!("[{sc_ide}]"),
+                !ide_inst,
+            ),
+            LaunchItem::ShortcutIdeRemove => (
+                st.i18n.text("action.launch.shortcut_ide_rm").to_string(),
+                String::new(),
+                !ide_inst,
+            ),
+            LaunchItem::ToggleHttp1 => (
+                st.i18n.text("action.launch.toggle_http1").to_string(),
+                format!("[{h1}]"),
+                false,
+            ),
+            LaunchItem::SyncPowertools => (
+                st.i18n.text("action.launch.sync_powertools").to_string(),
+                format!("[{pt_txt}]"),
+                false,
+            ),
+        };
+        let row_style = if dimmed {
+            Style::default().fg(p.text3)
+        } else {
+            Style::default().fg(p.text1)
+        };
+        let badge_col = if dimmed {
+            p.text3
+        } else if badge.contains(st.i18n.text("common.enabled"))
+            || badge.contains(st.i18n.text("common.created"))
+            || badge.contains(st.i18n.text("common.synced"))
+            || badge.contains(st.i18n.text("common.installed"))
+        {
+            p.success
+        } else {
+            p.accent2
+        };
+        rows.push(GroupedRow::Item {
+            select_idx: idx,
+            selected: sel,
+            spans: vec![
+                Span::raw(format!("{ptr} {label} ")),
+                Span::styled(badge, Style::default().fg(badge_col)),
+            ],
+            row_style,
+        });
+    }
+
+    let list_focused = st.pane_focus == PaneFocus::List;
+    let actions_focused = st.pane_focus == PaneFocus::Actions;
+    render_grouped_list(
+        frame,
+        left,
+        st,
+        format!(
+            "{} | {}",
+            st.i18n.text("nav.group.antigravity"),
+            st.i18n.text("nav.launch")
+        ),
+        list_focused,
+        rows,
+    );
+
+    // Right Detail & Single Primary Action Button
+    let block = card_block(
+        if is_zh {
+            "选中项大白话说明"
+        } else {
+            "Selected Item Explanation"
+        },
+        st,
+        actions_focused,
+    );
+    let inner = block.inner(right);
+    frame.render_widget(block, right);
+
+    let btns = st.current_action_buttons();
+    let btn_h = measure_button_grid_height(inner.width, inner.height, &btns);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(btn_h)])
+        .split(inner);
+
+    let sel_item = LaunchItem::ALL
+        .get(st.sel_launch)
+        .copied()
+        .unwrap_or(LaunchItem::LaunchApp);
+    let detail_lines = build_launch_detail_lines(st, sel_item);
+    frame.render_widget(
+        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        sections[0],
+    );
+    render_button_grid(frame, sections[1], st, &btns);
+}
+
+fn build_launch_detail_lines<'a>(st: &TuiState, item: LaunchItem) -> Vec<Line<'a>> {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let mp = st.live_proxy.client.mixed_port;
+    match item {
+        LaunchItem::LaunchApp => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.app"),
+            if is_zh {
+                "日常最常用的启动方式：无需开启代理软件的 TUN 虚拟网卡，自动给 Antigravity 桌面客户端注入本地代理环境变量并静默启动（无黑窗闪烁）。"
+            } else {
+                "Recommended daily launch: injects local proxy env & flags into Antigravity APP without needing TUN mode."
+            },
+            &format!("http://127.0.0.1:{mp} | CLI: agdeck run agy ... / agdeck env"),
+        ),
+        LaunchItem::LaunchAppMonitor => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.app_monitor"),
+            if is_zh {
+                "排查连接故障时使用：会打开一个独立的实时控制台窗口运行 Antigravity APP，便于查看启动日志和报错退出码。"
+            } else {
+                "Diagnostic launch: opens an independent console window so you can read live stdout/stderr."
+            },
+            "agdeck _monitor-exec (zero cmd.exe interpolation)",
+        ),
+        LaunchItem::LaunchIde => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.ide"),
+            if is_zh {
+                "用于单独安装了 Antigravity IDE 的环境，同样免 TUN 静默注入代理启动。若本机未安装 IDE 可直接忽略。"
+            } else {
+                "TUN-free background launch for Antigravity IDE (ignore if IDE is not installed)."
+            },
+            &format!("http://127.0.0.1:{mp}"),
+        ),
+        LaunchItem::LaunchIdeMonitor => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.ide_monitor"),
+            if is_zh {
+                "带独立日志窗口启动 Antigravity IDE，仅在排查 IDE 启动报错时使用。"
+            } else {
+                "Opens Antigravity IDE in a dedicated monitor console for troubleshooting."
+            },
+            "agdeck _monitor-exec",
+        ),
+        LaunchItem::ShortcutAppCreate => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.shortcut_app"),
+            if is_zh {
+                "在桌面生成一个专属快捷方式，以后不用每次打开 AgDeck，直接双击桌面图标就能免 TUN 零黑窗启动（同时保留防漏门控检查）。"
+            } else {
+                "Creates a desktop shortcut invoking agdeck-tray.exe for zero-flash Fail-Closed daily launch."
+            },
+            "agdeck-tray.exe launch --target app --gui-notify",
+        ),
+        LaunchItem::ShortcutAppRemove => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.shortcut_app_rm"),
+            if is_zh {
+                "安全删除由 AgDeck 创建的 APP 桌面快捷方式（只删 AgDeck 自己生成的图标，绝不误删其他快捷方式）。"
+            } else {
+                "Safely removes the AgDeck-owned desktop shortcut for Antigravity APP."
+            },
+            "Owned-signature verified",
+        ),
+        LaunchItem::ShortcutIdeCreate => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.shortcut_ide"),
+            if is_zh {
+                "为 Antigravity IDE 在桌面生成免 TUN 零黑窗快捷方式。"
+            } else {
+                "Creates a zero-flash desktop shortcut for Antigravity IDE."
+            },
+            "agdeck-tray.exe launch --target ide --gui-notify",
+        ),
+        LaunchItem::ShortcutIdeRemove => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.shortcut_ide_rm"),
+            if is_zh {
+                "删除由 AgDeck 创建的 IDE 桌面快捷方式。"
+            } else {
+                "Removes the AgDeck-owned desktop shortcut for Antigravity IDE."
+            },
+            "Owned-signature verified",
+        ),
+        LaunchItem::ToggleHttp1 => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.toggle_http1"),
+            if is_zh {
+                "默认关闭即可。只有当你发现通过代理连接后频繁断流、卡死或出现 HTTP/2 协议握手报错时，才建议开启此兼容开关。"
+            } else {
+                "Keep OFF normally. Enable only if your proxy drops or stalls HTTP/2 connections."
+            },
+            "GODEBUG=http2client=0",
+        ),
+        LaunchItem::SyncPowertools => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.sync_powertools"),
+            if is_zh {
+                "如果你在 Antigravity 里装了 agy-powertools 插件，点此把当前代理端口和绕过规则离线同步给它，防止插件直连。"
+            } else {
+                "Writes current proxy URL & bypass list into agy-powertools settings offline."
+            },
+            &format!("proxy=http://127.0.0.1:{mp}"),
+        ),
+    }
+}
+
+fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let (left, right) = split_master_detail(area);
+
+    let mut rows = Vec::new();
+    for (idx, item) in SettingsItem::ALL.iter().enumerate() {
+        match item {
+            SettingsItem::TrayToggleRunning => {
+                rows.push(GroupedRow::Header(
+                    if is_zh {
+                        "Windows 系统托盘图标"
+                    } else {
+                        "Windows System Tray Icon"
+                    }
+                    .into(),
+                ));
+            }
+            SettingsItem::OpenTheme => {
+                rows.push(GroupedRow::Spacer);
+                rows.push(GroupedRow::Header(
+                    if is_zh {
+                        "界面外观与日志工具"
+                    } else {
+                        "Appearance & Diagnostic Tools"
+                    }
+                    .into(),
+                ));
+            }
+            _ => {}
+        }
+
+        let sel = idx == st.sel_settings;
+        let ptr = if sel { "▸" } else { " " };
+        let (label, badge, active_ok) = match item {
+            SettingsItem::TrayToggleRunning => (
+                st.i18n.text("action.tray.toggle_running").to_string(),
+                if st.tray_status.running {
+                    format!("[{}]", st.i18n.text("common.running"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.stopped"))
+                },
+                st.tray_status.running,
+            ),
+            SettingsItem::TrayAutoStartWithTui => (
+                st.i18n.text("action.tray.toggle_auto").to_string(),
+                if st.config.ui.auto_start_tray {
+                    format!("[{}]", st.i18n.text("common.enabled"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.disabled"))
+                },
+                st.config.ui.auto_start_tray,
+            ),
+            SettingsItem::TrayWindowsAutostart => (
+                st.i18n.text("action.tray.toggle_autostart").to_string(),
+                if st.tray_status.autostart_enabled {
+                    format!("[{}]", st.i18n.text("common.enabled"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.disabled"))
+                },
+                st.tray_status.autostart_enabled,
+            ),
+            SettingsItem::OpenTheme => (
+                if is_zh {
+                    "外观配色与界面风格"
+                } else {
+                    "Appearance & Theme"
+                }
+                .into(),
+                format!("[{}]", st.theme.theme_id),
+                true,
+            ),
+            SettingsItem::ToggleLang => (
+                if is_zh {
+                    "切换界面语言"
+                } else {
+                    "Switch Language"
+                }
+                .into(),
+                format!("[{}]", st.i18n.language_name()),
+                true,
+            ),
+            SettingsItem::OpenSecretCard => (
+                if is_zh {
+                    "查看脱敏凭据与数据目录"
+                } else {
+                    "Credential & Data Paths"
+                }
+                .into(),
+                String::new(),
+                false,
+            ),
+            SettingsItem::ToggleLogs => (
+                st.i18n.text("action.ui.toggle_logs").to_string(),
+                if st.logs_expanded {
+                    format!("[{}]", if is_zh { "已展开" } else { "Shown" })
+                } else {
+                    format!("[{}]", if is_zh { "已收起" } else { "Hidden" })
+                },
+                st.logs_expanded,
+            ),
+        };
+        let badge_col = if active_ok { p.success } else { p.text3 };
+        rows.push(GroupedRow::Item {
+            select_idx: idx,
+            selected: sel,
+            spans: vec![
+                Span::raw(format!("{ptr} {}  ", pad_width(&label, 28))),
+                Span::styled(badge, Style::default().fg(badge_col)),
+            ],
+            row_style: Style::default().fg(p.text1),
+        });
+    }
+
+    let list_focused = st.pane_focus == PaneFocus::List;
+    let actions_focused = st.pane_focus == PaneFocus::Actions;
+    render_grouped_list(
+        frame,
+        left,
+        st,
+        format!(
+            "{} | {}",
+            st.i18n.text("nav.group.system"),
+            st.i18n.text("nav.settings")
+        ),
+        list_focused,
+        rows,
+    );
+
+    let right_title = if actions_focused {
+        if is_zh {
+            "托盘与设置操作 [方向键选择 | Enter 执行 | Esc/← 返回]"
+        } else {
+            "System Actions [Arrows | Enter | Esc/←]"
+        }
+    } else if is_zh {
+        "托盘状态说明与快捷操作（按 → 选按钮）"
+    } else {
+        "Tray & Settings Details (→ Actions)"
+    };
+    let block = card_block(right_title, st, actions_focused);
+    let inner = block.inner(right);
+    frame.render_widget(block, right);
+
+    let btns = st.current_action_buttons();
+    let btn_h = measure_button_grid_height(inner.width, inner.height, &btns);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(btn_h)])
+        .split(inner);
+
+    let sel_item = SettingsItem::ALL
+        .get(st.sel_settings)
+        .copied()
+        .unwrap_or(SettingsItem::TrayToggleRunning);
+    let detail_lines = build_settings_detail_lines(st, sel_item);
+    frame.render_widget(
+        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
+        sections[0],
+    );
+    render_button_grid(frame, sections[1], st, &btns);
+}
+
+fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Line<'a>> {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let exe_desc = st
+        .tray_status
+        .exe_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| {
+            if is_zh {
+                "未找到 agdeck-tray.exe（请与 agdeck.exe 放在同目录）".into()
+            } else {
+                "agdeck-tray.exe not found next to agdeck.exe".into()
+            }
+        });
+    match item {
+        SettingsItem::TrayToggleRunning => plain_help_lines(
+            p,
+            st.i18n.text("action.tray.toggle_running"),
+            if is_zh {
+                "在 Windows 任务栏右下角常驻 AgDeck 托盘图标（绿环=防漏已锁且出口/补丁正常，黄环=有提醒或未连通，灰环=防漏未锁）。\n右键托盘图标可直接开关出口、切换出口、快速切号与免 TUN 启动 Antigravity；双击图标随时重新打开本控制台。"
+            } else {
+                "Runs the resident Windows taskbar tray icon (Green=healthy, Amber=attention, Gray=unlocked). Right-click for exits, Antigravity account switch & TUN-free launch; double-click to reopen console."
+            },
+            &exe_desc,
+        ),
+        SettingsItem::TrayAutoStartWithTui => plain_help_lines(
+            p,
+            st.i18n.text("action.tray.toggle_auto"),
+            if is_zh {
+                "默认开启：每次启动 AgDeck 控制台时，若任务栏托盘图标尚未运行，则静默自动拉起，关闭控制台窗口后托盘仍可继续常驻。"
+            } else {
+                "Enabled by default: automatically starts agdeck-tray.exe silently whenever you open AgDeck console."
+            },
+            "config.ui.auto_start_tray",
+        ),
+        SettingsItem::TrayWindowsAutostart => plain_help_lines(
+            p,
+            st.i18n.text("action.tray.toggle_autostart"),
+            if is_zh {
+                "在当前 Windows 用户登录时自动静默启动 AgDeck 系统托盘图标（仅写入 HKCU 用户注册表，无需管理员权限，关闭即清理）。"
+            } else {
+                "Auto-starts AgDeck tray icon on Windows sign-in via HKCU Run registry key (no admin required)."
+            },
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgDeckTray",
+        ),
+        SettingsItem::OpenTheme => plain_help_lines(
+            p,
+            if is_zh {
+                "外观配色与界面风格"
+            } else {
+                "Appearance & Theme"
+            },
+            if is_zh {
+                "支持 8 套配色与 8 种边框风格实时预览（含透明背景开关），按 Enter 保存，Esc 撤销。"
+            } else {
+                "Live-preview 8 palettes & 8 UI styles with optional transparent background."
+            },
+            "Shortcut: T",
+        ),
+        SettingsItem::ToggleLang => plain_help_lines(
+            p,
+            if is_zh {
+                "中英文界面切换"
+            } else {
+                "Language Toggle"
+            },
+            if is_zh {
+                "在简体中文与 English 之间一键切换并自动记住偏好。"
+            } else {
+                "Switch immediately between Simplified Chinese and English."
+            },
+            "Shortcut: L",
+        ),
+        SettingsItem::OpenSecretCard => plain_help_lines(
+            p,
+            if is_zh {
+                "脱敏凭据与数据目录卡片"
+            } else {
+                "Credential & Path Card"
+            },
+            if is_zh {
+                "查看当前代理地址、账号加密库路径与运行日志文件路径（所有密码与 Token 自动打码隐藏），支持一键复制代理地址。"
+            } else {
+                "Inspect masked active settings, vault path, and log path with 1-click proxy URL copy."
+            },
+            "Shortcut: Shift+S",
+        ),
+        SettingsItem::ToggleLogs => plain_help_lines(
+            p,
+            st.i18n.text("action.ui.toggle_logs"),
+            if is_zh {
+                "在底部展开或收起实时任务运行日志面板，支持鼠标滚轮滚动与按 Y 复制全部日志（中文输入法下可按 F2 或点击底栏）。"
+            } else {
+                "Show or hide the live task log drawer at the bottom (wheel to scroll, Y to copy, G/F2 to toggle)."
+            },
+            "Shortcut: G / F2",
+        ),
+    }
+}
+
+fn plain_help_lines<'a>(
+    p: crate::theme::Palette,
+    title: &str,
+    body: &str,
+    tech_note: &str,
+) -> Vec<Line<'a>> {
+    vec![
+        Line::from(Span::styled(
+            title.to_string(),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(body.to_string(), Style::default().fg(p.text1))),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("── {tech_note} ──"),
+            Style::default().fg(p.text3),
+        )),
+    ]
+}
+
+fn render_logs(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let count_suffix = if is_zh {
+        format!(" [{}条]", st.logs.len())
+    } else {
+        format!(" [{}]", st.logs.len())
+    };
+    let title = if st.log_scroll > 0 {
+        format!(
+            "{}{count_suffix} [scroll -{}]",
+            st.i18n.text("logs.title"),
+            st.log_scroll
+        )
+    } else {
+        format!("{}{count_suffix}", st.i18n.text("logs.title"))
+    };
+    let block = card_block(title, st, true);
+    let inner = block.inner(area);
+    st.log_area = Some(inner);
+
+    // Clicking the log panel's top border collapses the drawer unless the right-side [ V 全屏 ] pill is clicked.
+    push_hit(
+        st,
+        Rect::new(area.x, area.y, area.width, 1),
+        HitAction::CollapseLogs,
+    );
+
+    let max_lines = inner.height as usize;
+    let lines: Vec<Line<'_>> = if st.logs.is_empty() {
+        vec![Line::from(Span::styled(
+            if is_zh {
+                "(暂无日志)"
+            } else {
+                "(No logs yet)"
+            },
+            Style::default().fg(p.text3),
+        ))]
+    } else {
+        let effective_scroll = st.log_scroll.min(st.logs.len().saturating_sub(max_lines));
+        let end = st.logs.len().saturating_sub(effective_scroll);
+        let start = end.saturating_sub(max_lines);
+        st.logs[start..end]
+            .iter()
+            .map(|l| {
+                let col = if l.contains("[ERR]") || l.contains("ERROR") || l.contains("LEAK") {
+                    p.danger
+                } else if l.contains("[WARN]") || l.contains("WARN") {
+                    p.warning
+                } else if l.contains("[OK]") {
+                    p.success
+                } else {
+                    p.text2
+                };
+                Line::from(Span::styled(l.as_str(), Style::default().fg(col)))
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(lines).block(block), area);
+
+    // Render crisp right-aligned [ V 全屏 ] and [ 收起 ] pills on the top border row.
+    if area.width >= 26 {
+        let full_lbl = if is_zh { " V 全屏 " } else { " V Full " };
+        let fold_lbl = if is_zh { " 收起 " } else { " Fold " };
+        let fw = UnicodeWidthStr::width(full_lbl) as u16;
+        let cw = UnicodeWidthStr::width(fold_lbl) as u16;
+        let fold_x = area.x + area.width.saturating_sub(cw + 2);
+        let full_x = fold_x.saturating_sub(fw + 1);
+        let full_rect = Rect::new(full_x, area.y, fw, 1);
+        let fold_rect = Rect::new(fold_x, area.y, cw, 1);
+        frame.render_widget(
+            Paragraph::new(full_lbl).style(
+                Style::default()
+                    .bg(p.accent)
+                    .fg(p.on_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            full_rect,
+        );
+        push_hit(st, full_rect, HitAction::OpenFullLogs);
+        frame.render_widget(
+            Paragraph::new(fold_lbl).style(Style::default().bg(p.surface_alt).fg(p.text2)),
+            fold_rect,
+        );
+        push_hit(st, fold_rect, HitAction::CollapseLogs);
+    }
+}
+
+fn render_footer(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    frame.render_widget(Block::default().style(Style::default().bg(p.sidebar)), area);
+
+    let log_lbl = if is_zh {
+        if st.logs_expanded {
+            " G 日志(全屏) "
+        } else {
+            " G 日志(展开) "
+        }
+    } else if st.logs_expanded {
+        " G Logs(Full) "
+    } else {
+        " G Logs(Show) "
+    };
+    let pills: [(&str, HitAction); 8] = [
+        (log_lbl, HitAction::ToggleLogs),
+        (
+            if is_zh {
+                " V 全屏日志 "
+            } else {
+                " V FullLog "
+            },
+            HitAction::OpenFullLogs,
+        ),
+        (
+            if is_zh { " /命令 " } else { " /Cmd " },
+            HitAction::OpenPalette,
+        ),
+        (
+            if is_zh { " T主题 " } else { " TTheme " },
+            HitAction::OpenTheme,
+        ),
+        (
+            if is_zh { " L语言 " } else { " LLang " },
+            HitAction::ToggleLang,
+        ),
+        (
+            if is_zh { " R刷新 " } else { " RSync " },
+            HitAction::RefreshNow,
+        ),
+        (
+            if is_zh { " ?帮助 " } else { " ?Help " },
+            HitAction::OpenHelp,
+        ),
+        (if is_zh { " Q退出 " } else { " QQuit " }, HitAction::Quit),
+    ];
+
+    // Pin clickable pills at fixed left coordinates so status_banner updates never shift
+    // or clip the log buttons under the user's cursor.
+    let mut cur_x = area.x + 1;
+    let max_x = area.x + area.width;
+    for (label, act) in pills {
+        let w = UnicodeWidthStr::width(label) as u16;
+        if cur_x + w > max_x {
+            break;
+        }
+        let r = Rect::new(cur_x, area.y, w, 1);
+        let style = if act == HitAction::ToggleLogs && st.logs_expanded {
+            Style::default()
+                .bg(p.accent)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(p.surface_alt).fg(p.text2)
+        };
+        frame.render_widget(Paragraph::new(label).style(style), r);
+        push_hit(st, r, act);
+        cur_x = cur_x.saturating_add(w + 1);
+    }
+
+    if !st.status_banner.is_empty() && cur_x + 4 < max_x {
+        let banner_col = if st.status_banner.starts_with("[ERR]") {
+            p.danger
+        } else if st.status_banner.starts_with("[WARN]") {
+            p.warning
+        } else if st.status_banner.starts_with("[OK]") {
+            p.success
+        } else {
+            p.info
+        };
+        let avail = max_x.saturating_sub(cur_x + 1) as usize;
+        let short_banner = pad_width(&st.status_banner, avail).trim_end().to_string();
+        let bw = (UnicodeWidthStr::width(short_banner.as_str()) as u16)
+            .min(max_x.saturating_sub(cur_x + 1));
+        if bw > 0 {
+            frame.render_widget(
+                Paragraph::new(short_banner).style(
+                    Style::default()
+                        .bg(p.sidebar)
+                        .fg(banner_col)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Rect::new(cur_x + 1, area.y, bw, 1),
+            );
+        }
+    }
+}
+
+fn centered_modal_rect(pct_x: u16, pct_y: u16, min_w: u16, min_h: u16, r: Rect) -> Rect {
+    let w = ((r.width as u32 * pct_x as u32) / 100)
+        .max(min_w as u32)
+        .min(r.width as u32) as u16;
+    let h = ((r.height as u32 * pct_y as u32) / 100)
+        .max(min_h as u32)
+        .min(r.height as u32) as u16;
+    let x = r.x + r.width.saturating_sub(w) / 2;
+    let y = r.y + r.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn render_exit_form(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, form: &ExitFormState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let rect = centered_modal_rect(68, 62, 58, 17, area);
+    frame.render_widget(Clear, rect);
+
+    let title = match (form.mode, form.editing_id.is_some(), is_zh) {
+        (ExitMode::Ssh, false, true) => "新增 SSH 专属出口",
+        (ExitMode::Ssh, true, true) => "编辑 SSH 专属出口",
+        (ExitMode::Socks5, false, true) => "新增 SOCKS5 专属出口",
+        (ExitMode::Socks5, true, true) => "编辑 SOCKS5 专属出口",
+        (ExitMode::Ssh, false, false) => "Add SSH Exit Profile",
+        (ExitMode::Ssh, true, false) => "Edit SSH Exit Profile",
+        (ExitMode::Socks5, false, false) => "Add SOCKS5 Exit Profile",
+        (ExitMode::Socks5, true, false) => "Edit SOCKS5 Exit Profile",
+    };
+    let block = card_block(title, st, true);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let labels = form.field_labels(is_zh);
+    let mut y = inner.y;
+    for (idx, lbl) in labels.iter().enumerate() {
+        if y + 1 >= inner.y + inner.height {
+            break;
+        }
+        let focused = idx == form.focus;
+        let is_pass = form.mode == ExitMode::Socks5 && idx == 4;
+        let raw_val = &form.fields[idx];
+        let shown = if is_pass {
+            if raw_val.is_empty() && form.editing_id.is_some() && form.had_existing_secret {
+                if form.clear_existing_secret {
+                    if is_zh {
+                        "(将清除已保存密码)".into()
+                    } else {
+                        "(will clear saved secret)".into()
+                    }
+                } else if is_zh {
+                    "(留空则保持原已加密密码不变)".into()
+                } else {
+                    "(leave blank to keep existing secret)".into()
+                }
+            } else {
+                raw_val.chars().map(|_| '*').collect()
+            }
+        } else {
+            raw_val.clone()
+        };
+        let cursor = if focused { "_" } else { "" };
+        let field_rect = Rect::new(inner.x, y, inner.width, 1);
+        let style = if focused {
+            selected_style(st)
+        } else {
+            Style::default().bg(p.surface_alt).fg(p.text1)
+        };
+        let line = Line::from(vec![
+            Span::styled(
+                format!(
+                    "{} {}  ",
+                    if focused { "▸" } else { " " },
+                    pad_width(lbl, 18)
+                ),
+                Style::default().fg(if focused { p.selection_fg } else { p.text3 }),
+            ),
+            Span::styled(format!("{shown}{cursor}"), style),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(style), field_rect);
+        push_hit(st, field_rect, HitAction::FormFocusField(idx));
+        y = y.saturating_add(2);
+    }
+
+    // Optional clear-existing-secret toggle when editing SOCKS5 with a saved password
+    if form.mode == ExitMode::Socks5
+        && form.editing_id.is_some()
+        && form.had_existing_secret
+        && y < inner.y + inner.height.saturating_sub(2)
+    {
+        let mark = if form.clear_existing_secret {
+            "[✓]"
+        } else {
+            "[ ]"
+        };
+        let t_rect = Rect::new(inner.x, y, inner.width, 1);
+        let txt = if is_zh {
+            format!("  {mark} 点击清除当前已保存的 SOCKS5 密码")
+        } else {
+            format!("  {mark} Click to clear existing saved SOCKS5 password")
+        };
+        frame.render_widget(
+            Paragraph::new(txt).style(Style::default().fg(p.warning)),
+            t_rect,
+        );
+        push_hit(st, t_rect, HitAction::FormToggleClearPass);
+        y = y.saturating_add(1);
+    }
+
+    if let Some(ref err) = form.error
+        && y < inner.y + inner.height.saturating_sub(1)
+    {
+        frame.render_widget(
+            Paragraph::new(format!("✖ {err}"))
+                .style(Style::default().fg(p.danger).add_modifier(Modifier::BOLD)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+
+    // Bottom buttons: [ Save ] [ Cancel ]
+    if inner.height >= 2 {
+        let by = inner.y + inner.height - 1;
+        let save_txt = if is_zh {
+            " 保存配置 (Ctrl+S) "
+        } else {
+            " Save (Ctrl+S) "
+        };
+        let cancel_txt = if is_zh {
+            " 取消 (Esc) "
+        } else {
+            " Cancel (Esc) "
+        };
+        let sw = UnicodeWidthStr::width(save_txt) as u16;
+        let cw = UnicodeWidthStr::width(cancel_txt) as u16;
+        let sr = Rect::new(inner.x, by, sw.min(inner.width), 1);
+        frame.render_widget(
+            Paragraph::new(save_txt).style(
+                Style::default()
+                    .bg(p.accent)
+                    .fg(p.on_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            sr,
+        );
+        push_hit(st, sr, HitAction::FormSubmit);
+        if inner.x + sw + 2 + cw <= inner.x + inner.width {
+            let cr = Rect::new(inner.x + sw + 2, by, cw, 1);
+            frame.render_widget(
+                Paragraph::new(cancel_txt).style(Style::default().bg(p.surface_alt).fg(p.text2)),
+                cr,
+            );
+            push_hit(st, cr, HitAction::CloseOverlay);
+        }
+    }
+}
+
+fn render_oauth_form(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, form: &OAuthFormState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let rect = centered_modal_rect(66, 46, 56, 13, area);
+    frame.render_widget(Clear, rect);
+
+    let block = card_block(
+        if is_zh {
+            "配置 OAuth 客户端凭据（本地加密保存）"
+        } else {
+            "Configure OAuth Client Credentials"
+        },
+        st,
+        true,
+    );
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    let kind_lbl = match (form.kind, is_zh) {
+        (OAuthClientKind::Personal, true) => {
+            "当前类型：[ 个人版 Personal ]（点击或 ←/→ 切换为企业版 GCP）"
+        }
+        (OAuthClientKind::Gcp, true) => {
+            "当前类型：[ 企业版 GCP ]（点击或 ←/→ 切换为个人版 Personal）"
+        }
+        (OAuthClientKind::Personal, false) => {
+            "Client Kind: [ Personal ] (Click or ←/→ to switch to GCP)"
+        }
+        (OAuthClientKind::Gcp, false) => {
+            "Client Kind: [ GCP ] (Click or ←/→ to switch to Personal)"
+        }
+    };
+    let kind_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+    frame.render_widget(
+        Paragraph::new(kind_lbl).style(Style::default().fg(p.accent2).add_modifier(Modifier::BOLD)),
+        kind_rect,
+    );
+    push_hit(st, kind_rect, HitAction::FormToggleOAuthKind);
+
+    let labels = ["Client ID", "Client Secret"];
+    let mut y = inner.y + 2;
+    for (idx, lbl) in labels.iter().enumerate() {
+        if y >= inner.y + inner.height.saturating_sub(2) {
+            break;
+        }
+        let focused = idx == form.focus;
+        let shown: String = if idx == 1 {
+            form.fields[idx].chars().map(|_| '*').collect()
+        } else {
+            form.fields[idx].clone()
+        };
+        let style = if focused {
+            selected_style(st)
+        } else {
+            Style::default().bg(p.surface_alt).fg(p.text1)
+        };
+        let fr = Rect::new(inner.x, y, inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} {}  {}{}",
+                if focused { "▸" } else { " " },
+                pad_width(lbl, 14),
+                shown,
+                if focused { "_" } else { "" }
+            ))
+            .style(style),
+            fr,
+        );
+        push_hit(st, fr, HitAction::FormFocusField(idx));
+        y = y.saturating_add(2);
+    }
+
+    if let Some(ref err) = form.error
+        && y < inner.y + inner.height.saturating_sub(1)
+    {
+        frame.render_widget(
+            Paragraph::new(format!("✖ {err}")).style(Style::default().fg(p.danger)),
+            Rect::new(inner.x, y, inner.width, 1),
+        );
+    }
+
+    if inner.height >= 2 {
+        let by = inner.y + inner.height - 1;
+        let save_txt = if is_zh {
+            " 加密保存 (Ctrl+S) "
+        } else {
+            " Save (Ctrl+S) "
+        };
+        let cancel_txt = if is_zh {
+            " 取消 (Esc) "
+        } else {
+            " Cancel (Esc) "
+        };
+        let sw = UnicodeWidthStr::width(save_txt) as u16;
+        let cw = UnicodeWidthStr::width(cancel_txt) as u16;
+        let sr = Rect::new(inner.x, by, sw.min(inner.width), 1);
+        frame.render_widget(
+            Paragraph::new(save_txt).style(
+                Style::default()
+                    .bg(p.accent)
+                    .fg(p.on_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            sr,
+        );
+        push_hit(st, sr, HitAction::FormSubmit);
+        if inner.x + sw + 2 + cw <= inner.x + inner.width {
+            let cr = Rect::new(inner.x + sw + 2, by, cw, 1);
+            frame.render_widget(
+                Paragraph::new(cancel_txt).style(Style::default().bg(p.surface_alt).fg(p.text2)),
+                cr,
+            );
+            push_hit(st, cr, HitAction::CloseOverlay);
+        }
+    }
+}
+
+fn render_report_view(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    st: &mut TuiState,
+    title: &str,
+    lines: &[String],
+    scroll: usize,
+) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let rect = centered_modal_rect(82, 78, 56, 14, area);
+    frame.render_widget(Clear, rect);
+
+    let block = card_block(title, st, true);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.height < 3 {
+        return;
+    }
+    let body_rect = Rect::new(inner.x, inner.y, inner.width, inner.height - 2);
+    let bar_rect = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+    st.report_area = Some(body_rect);
+
+    let max_lines = body_rect.height as usize;
+    let eff_scroll = scroll.min(lines.len().saturating_sub(max_lines));
+    let visible: Vec<Line<'_>> = lines
+        .iter()
+        .skip(eff_scroll)
+        .take(max_lines)
+        .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(p.text1))))
+        .collect();
+    frame.render_widget(
+        Paragraph::new(visible).wrap(Wrap { trim: false }),
+        body_rect,
+    );
+
+    let copy_txt = if is_zh {
+        " 复制全文 (C) "
+    } else {
+        " Copy All (C) "
+    };
+    let close_txt = if is_zh {
+        " 关闭 (Esc) "
+    } else {
+        " Close (Esc) "
+    };
+    let cw = UnicodeWidthStr::width(copy_txt) as u16;
+    let xw = UnicodeWidthStr::width(close_txt) as u16;
+    let cr = Rect::new(bar_rect.x, bar_rect.y, cw.min(bar_rect.width), 1);
+    frame.render_widget(
+        Paragraph::new(copy_txt).style(
+            Style::default()
+                .bg(p.accent)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        cr,
+    );
+    push_hit(st, cr, HitAction::ReportCopy);
+    if bar_rect.x + cw + 2 + xw <= bar_rect.x + bar_rect.width {
+        let xr = Rect::new(bar_rect.x + cw + 2, bar_rect.y, xw, 1);
+        frame.render_widget(
+            Paragraph::new(close_txt).style(Style::default().bg(p.surface_alt).fg(p.text2)),
+            xr,
+        );
+        push_hit(st, xr, HitAction::CloseOverlay);
+    }
+}
+
+fn render_command_palette(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let rect = centered_modal_rect(72, 68, 52, 12, area);
+    frame.render_widget(Clear, rect);
+    let inner = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(4)])
+        .split(rect);
+
+    frame.render_widget(
+        Paragraph::new(format!("> {}_", st.palette_query)).block(card_block(
+            st.i18n.text("palette.title"),
+            st,
+            true,
+        )),
+        inner[0],
+    );
+
+    let cmds = st.filtered_palette_commands();
+    let match_title = format!("{} ({})", st.i18n.text("palette.matches"), cmds.len());
+    let block = card_block(match_title, st, false);
+    let list_inner = block.inner(inner[1]);
+    frame.render_widget(block, inner[1]);
+
+    let vis_h = list_inner.height as usize;
+    let top = if st.palette_idx >= vis_h && vis_h > 0 {
+        st.palette_idx + 1 - vis_h
+    } else {
+        0
+    };
+    for (row_off, (i, c)) in cmds.iter().enumerate().skip(top).take(vis_h).enumerate() {
+        let sel = i == st.palette_idx;
+        let style = if sel {
+            selected_style(st)
+        } else {
+            Style::default().fg(p.text1)
+        };
+        let rr = Rect::new(
+            list_inner.x,
+            list_inner.y + row_off as u16,
+            list_inner.width,
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} [{}] {}",
+                if sel { "▸" } else { " " },
+                st.i18n.text(c.section.label_key()),
+                st.i18n.text(c.label_key)
+            ))
+            .style(style),
+            rr,
+        );
+        push_hit(st, rr, HitAction::PaletteSelect(i));
+    }
+}
+
+fn render_theme_drawer(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let rect = centered_modal_rect(66, 68, 54, 15, area);
+    frame.render_widget(Clear, rect);
+    let outer = card_block(st.i18n.text("drawer.theme.title"), st, true);
+    let inner_area = outer.inner(rect);
+    frame.render_widget(outer, rect);
+
+    let v = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Length(2)])
+        .split(inner_area);
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(v[0]);
+
+    let t_block = card_block(st.i18n.text("drawer.palette"), st, !st.theme_tab_style);
+    let t_inner = t_block.inner(cols[0]);
+    frame.render_widget(t_block, cols[0]);
+    for (i, tid) in THEME_IDS.iter().enumerate() {
+        if i as u16 >= t_inner.height {
+            break;
+        }
+        let sel = i == st.theme_idx;
+        let key = format!("theme.{tid}.name");
+        let style = if sel {
+            selected_style(st)
+        } else {
+            Style::default().fg(p.text1)
+        };
+        let rr = Rect::new(t_inner.x, t_inner.y + i as u16, t_inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} {} ({tid})",
+                if sel { "▸" } else { " " },
+                st.i18n.text(&key)
+            ))
+            .style(style),
+            rr,
+        );
+        push_hit(st, rr, HitAction::ThemeSelectPalette(i));
+    }
+
+    let s_block = card_block(st.i18n.text("drawer.style"), st, st.theme_tab_style);
+    let s_inner = s_block.inner(cols[1]);
+    frame.render_widget(s_block, cols[1]);
+    for (i, s) in UiStyle::ALL.iter().enumerate() {
+        if i as u16 >= s_inner.height {
+            break;
+        }
+        let sel = i == st.style_idx;
+        let style = if sel {
+            selected_style(st)
+        } else {
+            Style::default().fg(p.text1)
+        };
+        let rr = Rect::new(s_inner.x, s_inner.y + i as u16, s_inner.width, 1);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} {} ({})",
+                if sel { "▸" } else { " " },
+                st.i18n.text(s.name_key()),
+                s.id()
+            ))
+            .style(style),
+            rr,
+        );
+        push_hit(st, rr, HitAction::ThemeSelectStyle(i));
+    }
+
+    let tr_txt = format!(
+        " 透明背景 [B]: {} ",
+        if st.config.ui.transparent_bg {
+            st.i18n.text("common.enabled")
+        } else {
+            st.i18n.text("common.disabled")
+        }
+    );
+    let sv_txt = if is_zh {
+        " 保存 (Enter) "
+    } else {
+        " Save (Enter) "
+    };
+    let cl_txt = if is_zh {
+        " 撤销 (Esc) "
+    } else {
+        " Revert (Esc) "
+    };
+    let mut bx = v[1].x;
+    let by = v[1].y;
+    for (txt, tone, act) in [
+        (
+            tr_txt.as_str(),
+            BtnTone::Normal,
+            HitAction::ThemeToggleTransparent,
+        ),
+        (sv_txt, BtnTone::Primary, HitAction::ThemeSave),
+        (cl_txt, BtnTone::Normal, HitAction::CloseOverlay),
+    ] {
+        let w = UnicodeWidthStr::width(txt) as u16;
+        if bx + w > v[1].x + v[1].width {
+            break;
+        }
+        let r = Rect::new(bx, by, w, 1);
+        let st_btn = match tone {
+            BtnTone::Primary => Style::default()
+                .bg(p.accent)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD),
+            _ => Style::default().bg(p.surface_alt).fg(p.text1),
+        };
+        frame.render_widget(Paragraph::new(txt).style(st_btn), r);
+        push_hit(st, r, act);
+        bx = bx.saturating_add(w + 2);
+    }
+}
+
+fn render_secret_card(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let rect = centered_modal_rect(66, 48, 52, 12, area);
+    frame.render_widget(Clear, rect);
+
+    let exit_desc = st
+        .live_proxy
+        .active_exit
+        .as_ref()
+        .map(|e| {
+            let secret_mask = if e.has_secret { "********" } else { "(none)" };
+            format!(
+                "{} | {} | secret={secret_mask}",
+                e.name,
+                e.display_endpoint()
+            )
+        })
+        .unwrap_or_else(|| format!("({})", st.i18n.text("common.none")));
+
+    let lines = vec![
+        Line::from(Span::styled(
+            st.i18n.text("app.tagline"),
+            Style::default().fg(p.text2),
+        )),
+        Line::from(""),
+        Line::from(format!(
+            "{}: {exit_desc}",
+            st.i18n.text("label.active_exit")
+        )),
+        Line::from(format!(
+            "{}: http://127.0.0.1:{}",
+            st.i18n.text("label.proxy_client"),
+            st.live_proxy.client.mixed_port
+        )),
+        Line::from(format!(
+            "{}: {}",
+            st.i18n.text("label.keyring"),
+            st.active_keyring_email
+                .as_deref()
+                .unwrap_or(st.i18n.text("common.none"))
+        )),
+        Line::from(format!(
+            "Vault (DPAPI) : {}",
+            st.paths.accounts_vault_file().display()
+        )),
+        Line::from(format!(
+            "Runtime Log   : {}",
+            st.paths.runtime_log_file().display()
+        )),
+    ];
+    let block = card_block(st.i18n.text("secret.card.title"), st, true);
+    let inner = block.inner(rect);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        rect,
+    );
+    if inner.height >= 1 {
+        let close_txt = " [ Esc 关闭 ] ";
+        let cw = UnicodeWidthStr::width(close_txt) as u16;
+        let cr = Rect::new(
+            inner.x + inner.width.saturating_sub(cw),
+            inner.y + inner.height - 1,
+            cw.min(inner.width),
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(close_txt).style(Style::default().bg(p.surface_alt).fg(p.text2)),
+            cr,
+        );
+        push_hit(st, cr, HitAction::CloseOverlay);
+    }
+}
+
+fn render_plain_copy(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    frame.render_widget(Clear, area);
+    frame.render_widget(Block::default().style(Style::default().bg(p.canvas)), area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(area);
+
+    let total = st.logs.len();
+    let max_lines = rows[1].height as usize;
+    let effective_scroll = st.log_scroll.min(total.saturating_sub(max_lines));
+    let end = total.saturating_sub(effective_scroll);
+    let start = end.saturating_sub(max_lines);
+
+    // 1. Full-screen top status header
+    let range_txt = if total == 0 {
+        if is_zh {
+            "暂无日志".into()
+        } else {
+            "No logs".into()
+        }
+    } else if is_zh {
+        format!("共 {total} 条 | 显示第 {}-{end} 条", start + 1)
+    } else {
+        format!("{total} lines | showing {}-{end}", start + 1)
+    };
+    let scroll_badge = if effective_scroll == 0 {
+        (
+            if is_zh {
+                "[最新底部]"
+            } else {
+                "[LIVE BOTTOM]"
+            }
+            .to_string(),
+            p.success,
+        )
+    } else {
+        (
+            if is_zh {
+                format!("[向上回看 -{effective_scroll} 行]")
+            } else {
+                format!("[SCROLL -{effective_scroll}]")
+            },
+            p.warning,
+        )
+    };
+    let log_file = st.paths.runtime_log_file().display().to_string();
+    let hdr_line = Line::from(vec![
+        Span::styled(
+            if is_zh {
+                " AgDeck 全屏日志 "
+            } else {
+                " AgDeck Full-Screen Logs "
+            },
+            Style::default()
+                .bg(p.accent)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  {range_txt}  "), Style::default().fg(p.text1)),
+        Span::styled(
+            scroll_badge.0,
+            Style::default()
+                .fg(scroll_badge.1)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  |  {log_file}"), Style::default().fg(p.text3)),
+    ]);
+    frame.render_widget(
+        Paragraph::new(hdr_line).style(Style::default().bg(p.surface_alt)),
+        rows[0],
+    );
+
+    // 2. Full-screen color-coded, line-numbered log body
+    st.log_area = Some(rows[1]);
+    let body_lines: Vec<Line<'_>> = if st.logs.is_empty() {
+        vec![Line::from(Span::styled(
+            if is_zh {
+                "  (当前屏幕暂无日志，可按 L 加载磁盘 runtime.log 历史记录)"
+            } else {
+                "  (No logs in buffer; press L to load runtime.log history from disk)"
+            },
+            Style::default().fg(p.text3),
+        ))]
+    } else {
+        st.logs[start..end]
+            .iter()
+            .enumerate()
+            .map(|(off, raw)| {
+                let line_no = start + off + 1;
+                let col = if raw.contains("[ERR]") || raw.contains("ERROR") || raw.contains("LEAK")
+                {
+                    p.danger
+                } else if raw.contains("[WARN]") || raw.contains("WARN") {
+                    p.warning
+                } else if raw.contains("[OK]") {
+                    p.success
+                } else {
+                    p.text1
+                };
+                Line::from(vec![
+                    Span::styled(format!("{line_no:>4} │ "), Style::default().fg(p.text3)),
+                    Span::styled(raw.as_str(), Style::default().fg(col)),
+                ])
+            })
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(body_lines)
+            .wrap(Wrap { trim: false })
+            .style(Style::default().bg(p.canvas)),
+        rows[1],
+    );
+
+    // 3. Full-screen bottom interactive toolbar (mouse + keyboard)
+    frame.render_widget(
+        Block::default().style(Style::default().bg(p.sidebar)),
+        rows[2],
+    );
+    let pills: [(&str, HitAction, bool); 7] = [
+        (
+            if is_zh {
+                " Esc/V 关闭 "
+            } else {
+                " Esc/V Close "
+            },
+            HitAction::CloseOverlay,
+            true,
+        ),
+        (
+            if is_zh {
+                " B 底部抽屉 "
+            } else {
+                " B Drawer "
+            },
+            HitAction::LogBackToDrawer,
+            false,
+        ),
+        (
+            if is_zh { " Home 置顶 " } else { " Home Top " },
+            HitAction::LogScrollTop,
+            false,
+        ),
+        (
+            if is_zh {
+                " End 置底 "
+            } else {
+                " End Bottom "
+            },
+            HitAction::LogScrollBottom,
+            false,
+        ),
+        (
+            if is_zh {
+                " Y 复制全部 "
+            } else {
+                " Y Copy All "
+            },
+            HitAction::LogCopyAll,
+            false,
+        ),
+        (
+            if is_zh {
+                " L 读历史 "
+            } else {
+                " L History "
+            },
+            HitAction::LogLoadHistory,
+            false,
+        ),
+        (
+            if is_zh { " C 清屏 " } else { " C Clear " },
+            HitAction::LogClear,
+            false,
+        ),
+    ];
+    let mut cur_x = rows[2].x + 1;
+    let max_x = rows[2].x + rows[2].width;
+    for (lbl, act, primary) in pills {
+        let w = UnicodeWidthStr::width(lbl) as u16;
+        if cur_x + w > max_x {
+            break;
+        }
+        let r = Rect::new(cur_x, rows[2].y, w, 1);
+        let style = if primary {
+            Style::default()
+                .bg(p.accent)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().bg(p.surface_alt).fg(p.text2)
+        };
+        frame.render_widget(Paragraph::new(lbl).style(style), r);
+        push_hit(st, r, act);
+        cur_x = cur_x.saturating_add(w + 1);
+    }
+    if !st.status_banner.is_empty() && cur_x + 4 < max_x {
+        let avail = max_x.saturating_sub(cur_x + 1) as usize;
+        let short = pad_width(&st.status_banner, avail).trim_end().to_string();
+        let bw =
+            (UnicodeWidthStr::width(short.as_str()) as u16).min(max_x.saturating_sub(cur_x + 1));
+        if bw > 0 {
+            let col = if st.status_banner.starts_with("[ERR]") {
+                p.danger
+            } else if st.status_banner.starts_with("[WARN]") {
+                p.warning
+            } else {
+                p.success
+            };
+            frame.render_widget(
+                Paragraph::new(short).style(
+                    Style::default()
+                        .bg(p.sidebar)
+                        .fg(col)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Rect::new(cur_x + 1, rows[2].y, bw, 1),
+            );
+        }
+    }
+}
+
+fn render_help_overlay(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
+    let p = st.theme.palette;
+    let rect = centered_modal_rect(72, 72, 54, 15, area);
+    frame.render_widget(Clear, rect);
+    let lines = vec![
+        Line::from(Span::styled(
+            "鼠标操作（全面支持）",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(
+            "  单击左栏切换页面 | 单击列表查看右侧大白话说明 | 双击或点右侧中文按钮直接执行",
+        ),
+        Line::from("  鼠标滚轮上下滚动列表、日志与体检报告 | 单击底栏展开日志/切主题/切语言"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "纯键盘双栏操作（无需鼠标，中文输入法下方向键也完全可用）",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("  ↑ / ↓ (或 j/k)  在左侧列表或右侧按钮网格间上下移动"),
+        Line::from(
+            "  → 进入右侧操作按钮区 | ← / → 切换按钮 | Enter / 空格 执行 | Esc 或 ← 返回左侧列表",
+        ),
+        Line::from(
+            "  H / 1-5 / Tab / Shift+Tab  切换三大分区 6 页面（通用底座 / Antigravity 专属 / AgDeck 系统）",
+        ),
+        Line::from("  / 或 Ctrl+K     搜索并执行全部操作"),
+        Line::from(
+            "  T / L / G(F2) / V / R  外观主题 / 中英文 / 日志(抽屉->全屏->收起) / 直接全屏日志 / 刷新",
+        ),
+        Line::from("  Shift+S / Y      脱敏凭据信息卡 / 复制全部日志"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "页面直达快捷键（每个右侧按钮左侧 [键] 均有标注）",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(
+            "  出口页: e开启/接管 d断开 n新增SSH m新增SOCKS5 w编辑 Del删 p测IP i体检 Shift+K公钥 f仅锁防漏 x全恢复",
+        ),
+        Line::from(
+            "  账号页: Enter切号  c捕获  a个人登录  A企业登录  n别名  b绑出口  o配OAuth  u恢复备份  Del移除",
+        ),
+        Line::from(
+            "  补丁页: Enter解锁资格  p全部解锁  o Orchestrator隐藏模型解限(可选)  u备份还原  f重扫",
+        ),
+        Line::from("  系统页: e启动/退出系统托盘  a开关自动拉起托盘  b开关开机自启托盘"),
+    ];
+    let block = card_block(st.i18n.text("help.overlay.title"), st, true);
+    let inner = block.inner(rect);
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
+        rect,
+    );
+    if inner.height >= 1 {
+        let close_txt = " [ 关闭 (Esc) ] ";
+        let cw = UnicodeWidthStr::width(close_txt) as u16;
+        let cr = Rect::new(
+            inner.x + inner.width.saturating_sub(cw),
+            inner.y + inner.height - 1,
+            cw.min(inner.width),
+            1,
+        );
+        frame.render_widget(
+            Paragraph::new(close_txt).style(Style::default().bg(p.surface_alt).fg(p.text2)),
+            cr,
+        );
+        push_hit(st, cr, HitAction::CloseOverlay);
+    }
+}
+
+fn render_confirm_modal(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, detail: &str) {
+    let p = st.theme.palette;
+    let rect = centered_modal_rect(62, 34, 52, 10, area);
+    frame.render_widget(Clear, rect);
+    let block = card_block(st.i18n.text("confirm.title"), st, true);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.height < 2 {
+        return;
+    }
+    let body = Rect::new(inner.x, inner.y, inner.width, inner.height - 2);
+    frame.render_widget(
+        Paragraph::new(detail)
+            .style(Style::default().fg(p.text1))
+            .wrap(Wrap { trim: true }),
+        body,
+    );
+
+    let by = inner.y + inner.height - 1;
+    let yes_txt = format!(" [Y / Enter] {} ", st.i18n.text("common.confirm"));
+    let no_txt = format!(" [N / Esc] {} ", st.i18n.text("common.cancel"));
+    let yw = UnicodeWidthStr::width(yes_txt.as_str()) as u16;
+    let nw = UnicodeWidthStr::width(no_txt.as_str()) as u16;
+    let yr = Rect::new(inner.x, by, yw.min(inner.width), 1);
+    frame.render_widget(
+        Paragraph::new(yes_txt).style(
+            Style::default()
+                .bg(p.danger)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        yr,
+    );
+    push_hit(st, yr, HitAction::ConfirmYes);
+    if inner.x + yw + 3 + nw <= inner.x + inner.width {
+        let nr = Rect::new(inner.x + yw + 3, by, nw, 1);
+        frame.render_widget(
+            Paragraph::new(no_txt).style(Style::default().bg(p.surface_alt).fg(p.text2)),
+            nr,
+        );
+        push_hit(st, nr, HitAction::ConfirmNo);
+    }
+}
+
+fn render_input_modal(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    st: &mut TuiState,
+    prompt: &str,
+    hint: &str,
+    value: &str,
+) {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let rect = centered_modal_rect(66, 34, 56, 10, area);
+    frame.render_widget(Clear, rect);
+    let block = card_block(st.i18n.text("input.title"), st, true);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+
+    if inner.height < 4 {
+        return;
+    }
+    let lines = vec![
+        Line::from(Span::styled(
+            prompt,
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(hint, Style::default().fg(p.text3))),
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("> {value}_"),
+            Style::default()
+                .bg(p.surface_alt)
+                .fg(p.text1)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: true }),
+        Rect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(2),
+        ),
+    );
+
+    let by = inner.y + inner.height - 1;
+    let ok_txt = if is_zh {
+        " 确认提交 (Enter) "
+    } else {
+        " Submit (Enter) "
+    };
+    let cl_txt = if is_zh {
+        " 取消 (Esc) "
+    } else {
+        " Cancel (Esc) "
+    };
+    let ow = UnicodeWidthStr::width(ok_txt) as u16;
+    let cw = UnicodeWidthStr::width(cl_txt) as u16;
+    let or = Rect::new(inner.x, by, ow.min(inner.width), 1);
+    frame.render_widget(
+        Paragraph::new(ok_txt).style(
+            Style::default()
+                .bg(p.accent)
+                .fg(p.on_accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        or,
+    );
+    push_hit(st, or, HitAction::FormSubmit);
+    if inner.x + ow + 2 + cw <= inner.x + inner.width {
+        let cr = Rect::new(inner.x + ow + 2, by, cw, 1);
+        frame.render_widget(
+            Paragraph::new(cl_txt).style(Style::default().bg(p.surface_alt).fg(p.text2)),
+            cr,
+        );
+        push_hit(st, cr, HitAction::CloseOverlay);
+    }
+}

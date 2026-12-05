@@ -1,0 +1,22 @@
+[package]
+name = "ag-tray"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agdeck-tray"
+path = "src/main.rs"
+
+[dependencies]
+account-core.workspace = true
+anyhow.workspace = true
+app-core.workspace = true
+clap.workspace = true
+patcher-core.workspace = true
+proxy-core.workspace = true
+runtime-core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

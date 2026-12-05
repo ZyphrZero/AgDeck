@@ -1,0 +1,254 @@
+use crate::discovery::{find_antigravity_app_exe, find_antigravity_ide_exe};
+use crate::error::{Result, RuntimeError};
+use crate::launcher::LaunchTarget;
+use crate::uac_bridge::quote_windows_arg;
+use app_core::AppConfig;
+use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+const MARKER: &str = "[agdeck-direct-launcher]";
+const MAX_SHORTCUT_INSPECT_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShortcutStatus {
+    pub target: LaunchTarget,
+    pub path: PathBuf,
+    pub exists: bool,
+    pub owned: bool,
+    pub is_symlink: bool,
+    pub using_tray_helper: bool,
+}
+
+#[cfg(windows)]
+struct CoTaskMemGuard(*mut u16);
+
+#[cfg(windows)]
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::System::Com::CoTaskMemFree(self.0 as *const _);
+            }
+        }
+    }
+}
+
+/// Resolve the real user Desktop folder (honors OneDrive Known Folder Move & custom Desktop redirections).
+pub fn resolve_desktop_dir() -> Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath};
+
+        let mut raw_ptr: *mut u16 = null_mut();
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Desktop, 0, null_mut(), &mut raw_ptr) };
+        let _guard = CoTaskMemGuard(raw_ptr);
+        if hr == 0 && !raw_ptr.is_null() {
+            let mut len = 0usize;
+            unsafe {
+                while *raw_ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(raw_ptr, len);
+                if len > 0 {
+                    let os = OsString::from_wide(slice);
+                    if !os.is_empty() {
+                        return Ok(PathBuf::from(os));
+                    }
+                }
+            }
+        }
+    }
+    let home = app_core::paths::user_home_dir()?;
+    Ok(home.join("Desktop"))
+}
+
+pub fn shortcut_path(target: LaunchTarget) -> Result<PathBuf> {
+    let name = match target {
+        LaunchTarget::App => "Antigravity APP (AgDeck 免TUN).lnk",
+        LaunchTarget::Ide => "Antigravity IDE (AgDeck 免TUN).lnk",
+        LaunchTarget::Cli => {
+            return Err(RuntimeError::Shortcut(
+                "Desktop shortcuts apply to APP and IDE only".into(),
+            ));
+        }
+    };
+    Ok(resolve_desktop_dir()?.join(name))
+}
+
+/// Locate the sibling windowless `agdeck-tray.exe` binary. Returns `(path, is_tray_helper)`.
+pub fn resolve_tray_helper_exe() -> (PathBuf, bool) {
+    if let Ok(cur) = std::env::current_exe() {
+        let sib = cur.with_file_name("agdeck-tray.exe");
+        if sib.is_file() {
+            return (sib, true);
+        }
+        return (cur, false);
+    }
+    (PathBuf::from("agdeck-tray.exe"), false)
+}
+
+pub fn inspect_shortcut(target: LaunchTarget) -> Result<ShortcutStatus> {
+    let path = shortcut_path(target)?;
+    let meta = std::fs::symlink_metadata(&path).ok();
+    let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+    let exists = meta.is_some();
+    let owned = exists && !is_symlink && is_shortcut_owned(&path);
+    let (_, using_tray_helper) = resolve_tray_helper_exe();
+    Ok(ShortcutStatus {
+        target,
+        path,
+        exists,
+        owned,
+        is_symlink,
+        using_tray_helper,
+    })
+}
+
+fn is_shortcut_owned(path: &Path) -> bool {
+    let Ok(f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if f.take(MAX_SHORTCUT_INSPECT_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return false;
+    }
+    let marker_ascii = MARKER.as_bytes();
+    if bytes.windows(marker_ascii.len()).any(|w| w == marker_ascii) {
+        return true;
+    }
+    let marker_utf16: Vec<u8> = MARKER.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    bytes
+        .windows(marker_utf16.len())
+        .any(|w| w == marker_utf16.as_slice())
+}
+
+/// Create or update a zero-flash desktop `.lnk` shortcut pointing to `agdeck-tray.exe launch`.
+pub fn create_desktop_shortcut(target: LaunchTarget, config: &AppConfig) -> Result<PathBuf> {
+    create_desktop_shortcut_at(target, config, None)
+}
+
+/// Create or update a zero-flash desktop `.lnk` shortcut, optionally forwarding a custom `--data-dir`.
+pub fn create_desktop_shortcut_at(
+    target: LaunchTarget,
+    config: &AppConfig,
+    custom_data_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let lnk = shortcut_path(target)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&lnk) {
+        if meta.file_type().is_symlink() {
+            return Err(RuntimeError::Shortcut(format!(
+                "Refusing to overwrite symlink: {}",
+                lnk.display()
+            )));
+        }
+        if !is_shortcut_owned(&lnk) {
+            return Err(RuntimeError::Shortcut(format!(
+                "Refusing to overwrite non-AgDeck shortcut: {}",
+                lnk.display()
+            )));
+        }
+    }
+
+    let icon_exe = match target {
+        LaunchTarget::App => find_antigravity_app_exe(&config.targets.antigravity_app_exe),
+        LaunchTarget::Ide => find_antigravity_ide_exe(&config.targets.antigravity_ide_exe),
+        LaunchTarget::Cli => None,
+    };
+    let (helper, is_tray) = resolve_tray_helper_exe();
+    let work_dir = helper
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let mut arg_parts = Vec::new();
+    if let Some(dir) = custom_data_dir {
+        arg_parts.push("--data-dir".to_string());
+        arg_parts.push(quote_windows_arg(&dir.display().to_string()));
+    }
+    arg_parts.push("launch".to_string());
+    arg_parts.push("--target".to_string());
+    arg_parts.push(target.as_str().to_string());
+    // Only pass `--gui-notify` when targeting `agdeck-tray.exe` (`agdeck.exe` does not accept `--gui-notify`).
+    if is_tray {
+        arg_parts.push("--gui-notify".to_string());
+    }
+    let args = arg_parts.join(" ");
+    let desc = format!(
+        "Launch {} via AgDeck TUN-free Fail-Closed proxy {MARKER}",
+        target.as_str()
+    );
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // 100% static PowerShell script reading all parameters from env vars — completely immune
+        // to PowerShell 5.1 ASCII/Unicode smart-quote injection.
+        const PS_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$ws = New-Object -ComObject WScript.Shell
+$s = $ws.CreateShortcut($env:AGDECK_LNK)
+$s.TargetPath = $env:AGDECK_TARGET
+$s.Arguments = $env:AGDECK_ARGS
+$s.WorkingDirectory = $env:AGDECK_WORKDIR
+$s.Description = $env:AGDECK_DESC
+if ($env:AGDECK_ICON -and -not $env:AGDECK_ICON.Contains(',')) {
+    $s.IconLocation = "$($env:AGDECK_ICON),0"
+}
+$s.Save()
+"#;
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", PS_SCRIPT])
+            .env("AGDECK_LNK", &lnk)
+            .env("AGDECK_TARGET", &helper)
+            .env("AGDECK_ARGS", &args)
+            .env("AGDECK_WORKDIR", &work_dir)
+            .env("AGDECK_DESC", &desc)
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        if let Some(ref ic) = icon_exe {
+            cmd.env("AGDECK_ICON", ic);
+        } else {
+            cmd.env_remove("AGDECK_ICON");
+        }
+        let out = cmd.output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(RuntimeError::Shortcut(format!(
+                "Failed to save Windows desktop shortcut: {err}"
+            )));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (icon_exe, helper, work_dir, args, desc);
+        return Err(RuntimeError::Shortcut(
+            "Desktop shortcuts are only supported on Windows".into(),
+        ));
+    }
+
+    Ok(lnk)
+}
+
+pub fn remove_desktop_shortcut(target: LaunchTarget) -> Result<bool> {
+    let lnk = shortcut_path(target)?;
+    let Ok(meta) = std::fs::symlink_metadata(&lnk) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() || !is_shortcut_owned(&lnk) {
+        return Err(RuntimeError::Shortcut(format!(
+            "Refusing to delete non-AgDeck shortcut: {}",
+            lnk.display()
+        )));
+    }
+    std::fs::remove_file(&lnk)?;
+    Ok(true)
+}

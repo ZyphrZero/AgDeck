@@ -1,0 +1,163 @@
+<div align="center">
+
+# AgDeck
+
+**简体中文** | [English](./README_EN.md)
+
+[![Rust](https://img.shields.io/badge/Rust-2024%20%7C%20Ratatui%200.30-f97316?style=flat-square)](./Cargo.toml)
+[![Platform](https://img.shields.io/badge/Windows%20Workbench%20%7C%20Cross--Platform%20Patcher-7dd3fc?style=flat-square)](#workspace-架构)
+[![License](https://img.shields.io/badge/License-GPL--3.0-a78bfa?style=flat-square)](./LICENSE)
+
+面向 **Antigravity 全家桶（APP / IDE / CLI `agy` / VS Code 扩展）** 与多 AI 服务的统一 Rust 工作台：集成 **多出口严格防漏路由（FlClash / Clash Verge Rev）**、**免 TUN 代理启动**、**离线零网络多账号切换**、**全架构资格与 Orchestrator 模式隐藏模型解限**以及 **无黑窗高分屏系统托盘助手**。
+
+</div>
+
+---
+
+## 核心特性
+
+- **零第三方运行时依赖的 Rust 核心**：无需安装 Python 或 Node.js。核心数据通路直连原生能力——FlClash SQLite 使用内置 `rusqlite`、Windows 凭据管理器 / DPAPI / TCP 监听表 / ToolHelp32 进程扫描 / 剪贴板 / 按需 UAC / 系统托盘全部调用原生 Win32 API；仅在系统边界按需调用系统自带工具（`ssh`/`curl` 用于隧道与探针、`icacls` 收紧私钥/数据目录 ACL、Windows 快捷方式创建及可选 Git Bash 运行 `ipforai.cc/sh` 体检）。
+- **权限严格隔离（普通权限常驻 + 按需 UAC）**：主 TUI 控制台、系统托盘、切号与免 TUN 启动始终以**普通用户权限**运行；仅在对受保护安装目录写入解限补丁或还原备份时，按需通过 `ShellExecuteExW("runas")` 拉起短命提权子进程 `_uac-worker`（并透传原用户主目录支持跨账户 UAC），绝不向 `Antigravity.exe` 传染管理员权限。
+- **多出口配置槽 + 可选账号绑定（严格 Fail-Closed）**：
+  - 同时兼容 **FlClash**（`database.sqlite` 事务 + 原子快照与精准还原，支持便携版）与 **Clash Verge Rev**（全局扩展脚本 `profiles/Script.js` 链式保留原用户脚本 + 前置规则告警 + Service Mode 兼容），保护 **Google / Claude / ChatGPT / 共享遥测**，断连即阻断、绝不回落机场节点；
+  - 支持多组 SSH VPS / SOCKS5 出口预设与账号专属出口绑定，切换前全量校验前置条件，按「温和关闭客户端 → 切换并校验绑定出口 → DPAPI 无损备份并离线写凭据 → 经免 TUN 启动器拉起」闭环执行。
+- **全端免 TUN 启动与离线切号**：
+  - **Antigravity APP / IDE / CLI (`agy`)** 全量支持免 TUN 代理注入（洁净环境变量 + `--proxy-server` + 可选 `GODEBUG=http2client=0` + `agy-powertools` 离线对齐 + 桌面零黑窗 `.lnk` 快捷方式）；
+  - 离线切号统一写入 Windows 凭据管理器 `gemini:antigravity`（内置 2560 字节上限保护）与 `~/.gemini/*`（同步生效于 APP、CLI 与 IDE 2.9+ 捆绑后端），严守**切号零网络、不碰 IDE `state.vscdb` 与设备指纹**原则；支持 `account capture` 捕获本机已登录账号，OAuth `login` 换 Token 强制走本地代理混合端口并校验 Fail-Closed 门禁。
+- **跨平台纯 Rust 解限内核（`patcher-core`）**：
+  - 完整覆盖 Antigravity APP（认证 + `ineligible->inexigible` 双门控 + 受保护段完整性校验）、IDE（`main.js` + 2.9+ 捆绑后端与加载器）、CLI `agy`（x64/ARM64 全多门控 + 内嵌服务认证门控）、VS Code 扩展（1.12/1.13+ 压缩加载器与旧版兼容）及独立 **Orchestrator 模式隐藏模型解限**（内嵌 ZIP `main.js` 原地等长重压缩 + Go `AtomicGateGroup`）；
+  - 基于 `(path, size, mtime_ns)` 的只读缓存巡检（覆盖主文件、备份、捆绑加载器与 `~/.gemini/bin/agy` 后端），文件未变零开销，自动更新导致补丁漂移时立刻提醒；还原备份前强制校验完整性与大小（`--force` 可覆盖）。
+- **现代桌面 TUI 与动态状态系统托盘**：
+  - `agdeck.exe`（CUI）：参考 [CqShell](https://github.com/ZyphrZero/CqShell) 的 Ratatui 0.30 分区双栏工作台（侧栏清晰划分为 **通用底座 / Antigravity 专属 / AgDeck 系统** 3 大分区共 6 页，全面支持鼠标点击/滚轮与纯键盘双栏 2D 方向键操控、可视化 SSH/SOCKS5/OAuth 表单、外部 SSH 端口占用检测与确认接管、`/` & `Ctrl+K` 命令面板、8 配色 × 8 UI 样式实时预览抽屉 `T` + `Esc` 撤销、`Shift+S` 脱敏凭据卡、`?`/`F1` 帮助面板、三段式日志展开 `G`/`F2` 与交互式**全屏日志查看器** `V`、Win32 原生剪贴板 + OSC 52 复制、中英实时切换 `L`）+ 全子命令 `--json` 输出（凭据全脱敏）；
+  - `agdeck-tray.exe`（GUI 无黑窗子系统）：启动控制台时默认自动静默拉起（可在 `[5] 托盘与设置` 中控制启停及 Windows 开机自启）、单实例保护、后台异步缓存分组右键菜单（含 **Antigravity 专属**分组与外部 SSH 接管）、32x32 高分屏三色 GDI 徽章状态图标（**绿**：防漏已锁且出口/代理正常且无补丁告警；**黄**：防漏已锁但出口未连通或存在补丁告警；**灰**：防漏未锁）、`explorer.exe` 重启自动恢复、桌面快捷方式零黑窗直启；
+  - `ag-patcher`：独立跨平台（Windows / Linux / macOS x64 & ARM64）纯解限 CLI。
+- **本机 DPAPI 加密存储（不依赖 OneDrive 同步）**：所有配置、账号库与跨进程互斥锁收敛于 `%LOCALAPPDATA%\AgDeck\`，敏感凭据（`refresh_token`、SOCKS5 密码、Keyring 备份）经 Windows DPAPI 加密且在原子替换前收紧 ACL；跨机迁移提供 **PBKDF2-HMAC-SHA256 + AES-256-GCM** 口令加密导入导出（`.agbundle`），口令与密码默认使用无回显交互输入或环境变量，避免残留命令行历史。
+
+---
+
+## Workspace 架构
+
+```text
+AgDeck/
+├── crates/
+│   ├── app-core/         # 配置 TOML、Windows DPAPI、PBKDF2+AES-GCM 迁移包、双语词典、进程锁与旧数据导入
+│   ├── patcher-core/     # 跨平台纯 Rust 解限与 Orchestrator ZIP/Go 引擎 + (size, mtime) 缓存巡检
+│   ├── proxy-core/       # 多出口管理、Clash JS 渲染、FlClash rusqlite、Clash Verge 链式脚本、Win32 TCP/进程与探针
+│   ├── account-core/     # Win32 CredReadW/WriteW、~/.gemini 原子写入、DPAPI 账号库、代理 OAuth 登录与捕获
+│   └── runtime-core/     # APP/IDE/CLI 免 TUN 启动、agy-powertools 同步、零黑窗快捷方式、按需 UAC 桥
+└── apps/
+    ├── ag-cli/           # agdeck.exe（Ratatui 0.30 TUI + --json CLI + 隐藏 _uac-worker）
+    ├── ag-tray/          # agdeck-tray.exe（GUI 无黑窗动态图标系统托盘 + 快捷方式静默直启）
+    └── ag-patcher-cli/   # ag-patcher（跨平台独立解限 CLI）
+```
+
+---
+
+## 快速上手
+
+### 从源码构建
+
+需要 **Rust 1.88+**（Edition 2024）：
+
+```powershell
+cargo build --release --workspace
+```
+
+产物位于 `target\release\`：`agdeck.exe`、`agdeck-tray.exe`、`ag-patcher.exe`。
+
+### 从旧工具一键迁移
+
+如你此前使用过 `FlClash-VPS-Switch` 与 `switch.js`，可一次性导入配置、账号与 OAuth 客户端参数至本机 DPAPI 加密库（不传路径时也会自动探测常见默认位置；导入完成后建议清理旧明文文件）：
+
+```powershell
+.\target\release\agdeck.exe migrate `
+  --settings-ini "<path-to-FlClash-VPS-Switch>\settings.ini" `
+  --accounts-json "<path-to-legacy-data>\accounts.json" `
+  --switch-js "<path-to-switch-script>\switch.js"
+```
+
+> **提示（OAuth 登录前置）**：出于开源安全要求，仓库不包含任何硬编码 Google OAuth Client Secret。使用 `agdeck account login` 前，请先通过 `agdeck migrate --switch-js <path>` 或 `agdeck account oauth-set --client personal --client-id <ID>` 导入你的 OAuth 客户端参数（或直接通过 `agdeck account capture` 捕获本机已登录账号入库，无需 OAuth 客户端密钥）。
+
+### 日常使用命令
+
+```powershell
+# 启动现代 TUI 工作台（默认自动静默拉起任务栏系统托盘图标）
+agdeck
+
+# 独立控制系统托盘与 Windows 开机自启
+agdeck tray status
+agdeck tray start
+agdeck tray stop
+agdeck tray autostart on
+
+# 统一状态快照与配置读写（均支持 --json 自动化）
+agdeck status --remote
+agdeck status --json
+agdeck config show --json
+agdeck config set --client-type flclash --force-http1 true
+
+# 多出口防漏操作
+agdeck exit add-ssh --id vps-la --name "LA VPS" --host 203.0.113.10 --port 22 --user root
+agdeck exit init-ssh-key --push              # 生成 Ed25519 密钥并向当前活跃 SSH 出口推送公钥
+# 密码留空时交互式无回显输入，或通过环境变量 AGDECK_SOCKS_PASS 传入
+agdeck exit add-socks5 --id home-us --name "US Home" --host 127.0.0.1 --port 10808
+agdeck exit enable                           # 外部 ssh.exe 占端口时可加 --takeover-ssh 安全接管
+agdeck exit probe
+agdeck exit disable        # 断通道并保持防漏锁死
+agdeck exit restore-all    # 彻底卸载防漏脚本
+
+# 离线切号、本机捕获与账号绑定出口
+agdeck account capture                        # 捕获当前系统已登录账号入库
+agdeck account login --client personal        # 需先导入 OAuth 客户端参数，强制走代理
+agdeck account bind-exit 1 --exit home-us
+agdeck account switch 1                       # 自动切出口 -> 离线写凭据 -> 免 TUN 启动
+agdeck account restore-backup --index 0       # 按编号安全恢复 Keyring 历史备份
+
+# 免 TUN 启动与 CLI (agy) 代理包装
+agdeck launch --target app
+agdeck launch --target ide
+agdeck shortcut create --target app
+agdeck run agy -- --version
+agdeck env --shell pwsh | Invoke-Expression
+
+# 全家桶解限与 Orchestrator 解锁（自动按需 UAC 提权）
+agdeck patch status
+agdeck patch apply --target all
+agdeck patch orchestrator --target app
+agdeck patch restore --target app             # 校验备份完整性；异常时可加 --force
+
+# 独立跨平台解限 CLI（Windows / Linux / macOS）
+ag-patcher status
+ag-patcher apply --target all
+ag-patcher orchestrator --target app
+ag-patcher restore --target app
+
+# 跨电脑加密迁移（不传 --passphrase 时提示无回显输入，也支持 AGDECK_BUNDLE_PASSPHRASE）
+agdeck vault export backup.agbundle
+agdeck vault import backup.agbundle
+```
+
+---
+
+## TUI 常用快捷键
+
+| 按键 | 功能 |
+| --- | --- |
+| `H` / `1`–`5` / `Tab` / `Shift+Tab` | 切换 **通用底座（总览 / 出口） / Antigravity 专属（账号 / 补丁 / 免 TUN 启动） / AgDeck 系统（托盘与设置）** |
+| `↑` `↓` / `→` `←` / `Enter` / `Esc` | 左侧列表选择；按 `→` 进入右侧按钮区并支持 2D 方向键选按钮 + `Enter`/`空格` 执行，`Esc`/`←` 返回左侧 |
+| `/` 或 `Ctrl+K` | 打开全局命令面板（模糊过滤执行） |
+| `T` | 打开配色方案 × UI 样式实时预览抽屉（`Tab` 切栏、`B` 透明背景、`Enter` 保存、`Esc` 撤销） |
+| `L` | 实时切换简体中文 / English 并持久化 |
+| `Shift+S` | 打开脱敏凭据卡（`C` 复制本地代理地址） |
+| `G` / `F2` / `V` | `G`/`F2` 三段循环日志（底部抽屉 -> 全屏日志 -> 收起）；`V` 一键进入**全屏日志查看器**（支持 `↑↓`/`PgUp`/`PgDn`/`Home`/`End`、`Y` 复制、`L` 读历史文件、`C` 清屏、`B` 退回底部） |
+| `?` / `F1` | 打开快捷键与工作流帮助弹窗 |
+| `[` / `R` / `Q` | 折叠侧栏 / 立即刷新状态 / 安全退出 |
+
+---
+
+## 许可证与致谢
+
+本项目采用 **GNU General Public License v3.0** 开源许可，详见 [LICENSE](./LICENSE)。
+
+- TUI 视觉体系与配色×样式架构参考自 [ZyphrZero/CqShell](https://github.com/ZyphrZero/CqShell)（GPL-3.0）；
+- 二进制门控与内嵌渲染器 ZIP 解限原理承继自 [AvenCores-open-antigravity-patcher](https://github.com/AvenCores-open-antigravity-patcher)（GPL-3.0）及社区上游研究。

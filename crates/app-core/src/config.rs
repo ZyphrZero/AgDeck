@@ -1,0 +1,370 @@
+use crate::error::{AppError, Result};
+use crate::paths::{AppPaths, atomic_write_bytes};
+use serde::{Deserialize, Serialize};
+use std::fs;
+
+pub const CONFIG_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClientType {
+    #[default]
+    Auto,
+    Flclash,
+    ClashVerge,
+}
+
+impl ClientType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Flclash => "flclash",
+            Self::ClashVerge => "clash-verge",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        Self::parse_strict(raw).unwrap_or(Self::Auto)
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "flclash" | "fl-clash" => Ok(Self::Flclash),
+            "clash-verge" | "clash_verge" | "clashverge" | "clash-verge-rev" | "verge" => {
+                Ok(Self::ClashVerge)
+            }
+            other => Err(AppError::Validation(format!(
+                "Invalid client_type '{other}' (expected auto | flclash | clash-verge)"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ExitMode {
+    #[default]
+    Ssh,
+    Socks5,
+}
+
+impl ExitMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ssh => "ssh",
+            Self::Socks5 => "socks5",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "socks5" | "socks" => Self::Socks5,
+            _ => Self::Ssh,
+        }
+    }
+}
+
+/// Non-secret metadata for a single exclusive exit profile (SSH tunnel or SOCKS5).
+/// Any associated SOCKS5 password is stored separately in `secrets.dpapi`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitProfile {
+    pub id: String,
+    pub name: String,
+    pub mode: ExitMode,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default = "default_local_port")]
+    pub local_port: u16,
+    #[serde(default)]
+    pub has_secret: bool,
+}
+
+impl ExitProfile {
+    pub fn default_ssh(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            mode: ExitMode::Ssh,
+            host: String::new(),
+            port: 22,
+            user: "root".into(),
+            local_port: default_local_port(),
+            has_secret: false,
+        }
+    }
+
+    pub fn default_socks5(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            mode: ExitMode::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            user: String::new(),
+            local_port: default_local_port(),
+            has_secret: false,
+        }
+    }
+
+    pub fn normalized_host(&self) -> String {
+        self.host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string()
+    }
+
+    pub fn display_endpoint(&self) -> String {
+        let host = self.normalized_host();
+        if host.is_empty() {
+            return "(unconfigured)".into();
+        }
+        let hp = if host.contains(':') {
+            format!("[{host}]:{}", self.port)
+        } else {
+            format!("{host}:{}", self.port)
+        };
+        match self.mode {
+            ExitMode::Ssh => format!("ssh://{hp} (127.0.0.1:{})", self.local_port),
+            ExitMode::Socks5 => format!("socks5://{hp}"),
+        }
+    }
+
+    pub fn is_configured(&self) -> bool {
+        !self.normalized_host().is_empty()
+            && self.port > 0
+            && (self.mode != ExitMode::Ssh || self.local_port > 0)
+    }
+}
+
+fn default_local_port() -> u16 {
+    17891
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_theme() -> String {
+    "obsidian".into()
+}
+
+fn default_style() -> String {
+    "auto".into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiConfig {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_style")]
+    pub style: String,
+    #[serde(default)]
+    pub transparent_bg: bool,
+    #[serde(default)]
+    pub reduced_motion: bool,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+    #[serde(default = "default_true")]
+    pub auto_start_tray: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            language: None,
+            theme: default_theme(),
+            style: default_style(),
+            transparent_bg: false,
+            reduced_motion: false,
+            sidebar_collapsed: false,
+            auto_start_tray: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub client_type: ClientType,
+    #[serde(default)]
+    pub active_exit_id: Option<String>,
+    #[serde(default)]
+    pub mixed_port: Option<u16>,
+    #[serde(default)]
+    pub flclash_exe: String,
+    #[serde(default)]
+    pub clash_verge_exe: String,
+    #[serde(default)]
+    pub clash_verge_home: String,
+    #[serde(default = "default_true")]
+    pub pin_google: bool,
+    #[serde(default = "default_true")]
+    pub pin_claude: bool,
+    #[serde(default = "default_true")]
+    pub pin_chatgpt: bool,
+    #[serde(default = "default_true")]
+    pub pin_shared_saas: bool,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            client_type: ClientType::Auto,
+            active_exit_id: None,
+            mixed_port: None,
+            flclash_exe: String::new(),
+            clash_verge_exe: String::new(),
+            clash_verge_home: String::new(),
+            pin_google: true,
+            pin_claude: true,
+            pin_chatgpt: true,
+            pin_shared_saas: true,
+        }
+    }
+}
+
+impl ProxyConfig {
+    pub fn guard_badge(&self) -> String {
+        let mut s = String::new();
+        if self.pin_google {
+            s.push('G');
+        }
+        if self.pin_claude {
+            s.push('C');
+        }
+        if self.pin_chatgpt {
+            s.push('P');
+        }
+        if s.is_empty() { "-".into() } else { s }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TargetsConfig {
+    #[serde(default)]
+    pub antigravity_app_exe: String,
+    #[serde(default)]
+    pub antigravity_ide_exe: String,
+    #[serde(default)]
+    pub agy_exe: String,
+    #[serde(default)]
+    pub vscode_extension_js: String,
+    #[serde(default)]
+    pub antigravity_args: String,
+    #[serde(default)]
+    pub force_http1: bool,
+    #[serde(default)]
+    pub hot_switch_kill_ls_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_config_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub ui: UiConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub targets: TargetsConfig,
+    #[serde(default)]
+    pub exits: Vec<ExitProfile>,
+}
+
+fn default_config_version() -> u32 {
+    CONFIG_VERSION
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            ui: UiConfig::default(),
+            proxy: ProxyConfig::default(),
+            targets: TargetsConfig::default(),
+            exits: Vec::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load_or_default(paths: &AppPaths) -> Result<Self> {
+        let file = paths.config_file();
+        if !file.exists() {
+            return Ok(Self::default());
+        }
+        let raw = fs::read_to_string(&file)?;
+        let cfg: Self = toml::from_str(&raw)?;
+        Ok(cfg)
+    }
+
+    pub fn save(&self, paths: &AppPaths) -> Result<()> {
+        paths.ensure_dirs()?;
+        let text = toml::to_string_pretty(self)?;
+        atomic_write_bytes(&paths.config_file(), text.as_bytes(), false)
+    }
+
+    pub fn active_exit(&self) -> Option<&ExitProfile> {
+        if let Some(id) = self.proxy.active_exit_id.as_deref()
+            && let Some(hit) = self.exits.iter().find(|e| e.id.eq_ignore_ascii_case(id))
+        {
+            return Some(hit);
+        }
+        self.exits.first()
+    }
+
+    pub fn find_exit(&self, query: &str) -> Option<&ExitProfile> {
+        let q = query.trim();
+        if q.is_empty() {
+            return None;
+        }
+        self.exits
+            .iter()
+            .find(|e| e.id.eq_ignore_ascii_case(q) || e.name.eq_ignore_ascii_case(q))
+    }
+
+    pub fn upsert_exit(&mut self, profile: ExitProfile) {
+        if let Some(existing) = self
+            .exits
+            .iter_mut()
+            .find(|e| e.id.eq_ignore_ascii_case(&profile.id))
+        {
+            *existing = profile;
+        } else {
+            let id = profile.id.clone();
+            self.exits.push(profile);
+            if self.proxy.active_exit_id.is_none() {
+                self.proxy.active_exit_id = Some(id);
+            }
+        }
+    }
+
+    pub fn set_active_exit(&mut self, id_or_name: &str) -> Result<ExitProfile> {
+        let hit = self
+            .find_exit(id_or_name)
+            .cloned()
+            .ok_or_else(|| AppError::Config(format!("Exit profile not found: {id_or_name}")))?;
+        self.proxy.active_exit_id = Some(hit.id.clone());
+        Ok(hit)
+    }
+
+    pub fn remove_exit(&mut self, id: &str) -> bool {
+        let before = self.exits.len();
+        self.exits.retain(|e| !e.id.eq_ignore_ascii_case(id));
+        if self
+            .proxy
+            .active_exit_id
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(id))
+        {
+            self.proxy.active_exit_id = self.exits.first().map(|e| e.id.clone());
+        }
+        self.exits.len() < before
+    }
+}

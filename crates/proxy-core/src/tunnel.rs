@@ -1,0 +1,866 @@
+use crate::error::{ProxyError, Result};
+use crate::probe::probe_direct_exit_ip_detailed;
+use crate::win_tcp::{is_port_open, kill_verified_process, local_listener_pids, process_identity};
+use app_core::{AppPaths, ExitMode, ExitProfile};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::fs;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const SSH_EXE_SUFFIXES: &[&str] = &[r"\ssh.exe", "/ssh", "ssh.exe"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelState {
+    pub pid: u32,
+    pub creation_ticks: u64,
+    pub exit_id: String,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub local_port: u16,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct TunnelStateStore {
+    #[serde(default)]
+    tunnels: Vec<TunnelState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitLinkState {
+    Connected,
+    Listening,
+    ProbeFailed,
+    Disconnected,
+    PortOccupied,
+    Unconfigured,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortOccupier {
+    pub pid: u32,
+    pub process_name: String,
+    pub exe_path: Option<String>,
+    pub is_ssh: bool,
+}
+
+pub fn tunnel_state_file(paths: &AppPaths) -> PathBuf {
+    paths.root().join("tunnel-state.json")
+}
+
+/// Strictly validate an SSH username (rejects leading/trailing whitespace, control chars,
+/// leading `-` option injection, `@`, `:`, quotes, and shell/glob metacharacters).
+pub fn validate_ssh_user(user: &str) -> Result<()> {
+    if user.is_empty()
+        || user.starts_with('-')
+        || user.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    '@' | ':' | '\'' | '"' | ';' | '&' | '|' | '/' | '\\' | '*' | '?' | '$' | '`'
+                )
+        })
+    {
+        return Err(ProxyError::ExitConfig(format!(
+            "Invalid SSH username: '{user}'"
+        )));
+    }
+    Ok(())
+}
+
+/// Strictly validate an SSH/SOCKS5 host: must be an IPv4/IPv6 literal (optional single `[...]`)
+/// or a valid RFC 1123 hostname (blocks option injection, `@` redirection, and MSYS globbing).
+pub fn validate_ssh_host(host: &str) -> Result<()> {
+    if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(ProxyError::ExitConfig(format!("Invalid host: '{host}'")));
+    }
+    let clean = if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
+        &host[1..host.len() - 1]
+    } else if host.contains('[') || host.contains(']') {
+        return Err(ProxyError::ExitConfig(format!("Invalid host: '{host}'")));
+    } else {
+        host
+    };
+    if clean.is_empty() || clean.starts_with('-') {
+        return Err(ProxyError::ExitConfig(format!("Invalid host: '{host}'")));
+    }
+    if clean.parse::<IpAddr>().is_ok() {
+        return Ok(());
+    }
+    // Allow link-local IPv6 with safe alphanumeric zone id (e.g. fe80::1%eth0).
+    if let Some((ip_part, zone)) = clean.split_once('%')
+        && ip_part.parse::<std::net::Ipv6Addr>().is_ok()
+        && !zone.is_empty()
+        && zone
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Ok(());
+    }
+    // RFC 1123 hostname: only ASCII letters, digits, hyphens, and dots; no empty labels.
+    let valid_hostname = !clean.starts_with('.')
+        && !clean.ends_with('.')
+        && clean.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if !valid_hostname {
+        return Err(ProxyError::ExitConfig(format!("Invalid host: '{host}'")));
+    }
+    Ok(())
+}
+
+/// Validate all static preconditions for an exit profile BEFORE mutating proxy client rules.
+pub fn validate_exit_preconditions(exit: &ExitProfile) -> Result<()> {
+    if !exit.is_configured() {
+        return Err(ProxyError::ExitConfig(format!(
+            "Exit '{}' has empty host or invalid port/local_port",
+            exit.name
+        )));
+    }
+    let host = exit.normalized_host();
+    validate_ssh_host(&host)?;
+    if exit.mode == ExitMode::Ssh {
+        validate_ssh_user(&exit.user)?;
+        let key_path = AppPaths::ssh_key_path()?;
+        if !key_path.is_file() {
+            return Err(ProxyError::Tunnel(format!(
+                "SSH private key not found at {}; initialize SSH key first (`agdeck exit init-ssh-key`)",
+                key_path.display()
+            )));
+        }
+        if find_ssh_exe().is_none() {
+            return Err(ProxyError::Tunnel(
+                "ssh.exe not found (install Git for Windows or OpenSSH Client)".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn find_ssh_exe() -> Option<PathBuf> {
+    let mut cands = vec![
+        PathBuf::from(r"C:\Program Files\Git\usr\bin\ssh.exe"),
+        PathBuf::from(r"D:\Program Files\Git\usr\bin\ssh.exe"),
+    ];
+    if let Ok(la) = env::var("LOCALAPPDATA") {
+        cands.push(PathBuf::from(la).join(r"Programs\Git\usr\bin\ssh.exe"));
+    }
+    if let Ok(sr) = env::var("SystemRoot") {
+        cands.push(PathBuf::from(sr).join(r"System32\OpenSSH\ssh.exe"));
+    }
+    if let Some(hit) = cands.into_iter().find(|p| p.is_file()) {
+        return Some(hit);
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let p = dir.join(if cfg!(windows) { "ssh.exe" } else { "ssh" });
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_ssh_keygen_exe() -> Option<PathBuf> {
+    let ssh = find_ssh_exe()?;
+    let sib = ssh.with_file_name(if cfg!(windows) {
+        "ssh-keygen.exe"
+    } else {
+        "ssh-keygen"
+    });
+    if sib.is_file() {
+        return Some(sib);
+    }
+    None
+}
+
+pub fn ensure_ssh_keypair() -> Result<PathBuf> {
+    let key_path = AppPaths::ssh_key_path()?;
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+    if key_path.is_file() {
+        // Regenerate missing `.pub` file from existing private key so `--push` always works.
+        if !pub_path.is_file()
+            && let Some(keygen) = find_ssh_keygen_exe()
+        {
+            let mut cmd = Command::new(keygen);
+            cmd.args(["-y", "-f"]).arg(&key_path).stdin(Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            if let Ok(out) = cmd.output()
+                && out.status.success()
+                && !out.stdout.is_empty()
+            {
+                let _ = app_core::paths::atomic_write_bytes(&pub_path, &out.stdout, false);
+            }
+        }
+        return Ok(key_path);
+    }
+    if let Some(parent) = key_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let keygen =
+        find_ssh_keygen_exe().ok_or_else(|| ProxyError::Tunnel("ssh-keygen not found".into()))?;
+    let mut cmd = Command::new(keygen);
+    cmd.args(["-t", "ed25519", "-N", "", "-C", "agdeck-la-tunnel", "-f"])
+        .arg(&key_path)
+        .stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(ProxyError::Tunnel(format!(
+            "ssh-keygen failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(key_path)
+}
+
+/// Test whether passwordless `BatchMode=yes` SSH key authentication already works against `exit`.
+pub fn test_ssh_key_login(exit: &ExitProfile) -> Result<bool> {
+    let host = exit.normalized_host();
+    validate_ssh_user(&exit.user)?;
+    validate_ssh_host(&host)?;
+    let key_path = AppPaths::ssh_key_path()?;
+    if !key_path.is_file() {
+        return Ok(false);
+    }
+    let ssh_exe = find_ssh_exe().ok_or_else(|| ProxyError::Tunnel("ssh.exe not found".into()))?;
+    let mut cmd = Command::new(ssh_exe);
+    cmd.args(["-i"])
+        .arg(&key_path)
+        .args([
+            "-p",
+            &exit.port.to_string(),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            &format!("{}@{}", exit.user, host),
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    Ok(cmd.status()?.success())
+}
+
+/// Interactively push `~/.ssh/id_ed25519_la.pub` to the VPS `authorized_keys` (uses TTY password prompt).
+pub fn push_ssh_pubkey_interactive(exit: &ExitProfile) -> Result<()> {
+    let host = exit.normalized_host();
+    validate_ssh_user(&exit.user)?;
+    validate_ssh_host(&host)?;
+    let key_path = ensure_ssh_keypair()?;
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+    let pub_key = fs::read_to_string(&pub_path).map_err(|e| {
+        ProxyError::Tunnel(format!(
+            "Failed to read public key {}: {e}",
+            pub_path.display()
+        ))
+    })?;
+    let pub_key = pub_key.trim();
+    if pub_key.is_empty() || pub_key.contains('\n') || pub_key.contains('\r') {
+        return Err(ProxyError::Tunnel(
+            "SSH public key is empty or malformed".into(),
+        ));
+    }
+    let ssh_exe = find_ssh_exe().ok_or_else(|| ProxyError::Tunnel("ssh.exe not found".into()))?;
+    let q_key = pub_key.replace('\'', "'\\''");
+    let remote_cmd = format!(
+        "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && \
+         chmod 600 ~/.ssh/authorized_keys && {{ grep -qxF -- '{q_key}' ~/.ssh/authorized_keys || \
+         printf '\\n%s\\n' '{q_key}' >> ~/.ssh/authorized_keys; }}"
+    );
+    let status = Command::new(ssh_exe)
+        .args([
+            "-p",
+            &exit.port.to_string(),
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            &format!("{}@{}", exit.user, host),
+            &remote_cmd,
+        ])
+        .status()?;
+    if !status.success() {
+        return Err(ProxyError::Tunnel(format!(
+            "SSH public key push exited with {status}"
+        )));
+    }
+    Ok(())
+}
+
+fn load_tunnel_store(paths: &AppPaths) -> TunnelStateStore {
+    let Ok(raw) = fs::read_to_string(tunnel_state_file(paths)) else {
+        return TunnelStateStore::default();
+    };
+    if let Ok(store) = serde_json::from_str::<TunnelStateStore>(&raw)
+        && !store.tunnels.is_empty()
+    {
+        return store;
+    }
+    if let Ok(single) = serde_json::from_str::<TunnelState>(&raw) {
+        return TunnelStateStore {
+            tunnels: vec![single],
+        };
+    }
+    TunnelStateStore::default()
+}
+
+fn save_tunnel_store(paths: &AppPaths, store: &TunnelStateStore) -> Result<()> {
+    paths.ensure_dirs()?;
+    if store.tunnels.is_empty() {
+        let _ = fs::remove_file(tunnel_state_file(paths));
+        return Ok(());
+    }
+    let json =
+        serde_json::to_string_pretty(store).map_err(|e| ProxyError::Tunnel(e.to_string()))?;
+    app_core::paths::atomic_write_bytes(&tunnel_state_file(paths), json.as_bytes(), false)?;
+    Ok(())
+}
+
+fn record_tunnel_state(paths: &AppPaths, st: TunnelState) -> Result<()> {
+    let mut store = load_tunnel_store(paths);
+    store
+        .tunnels
+        .retain(|t| t.local_port != st.local_port && t.pid != st.pid);
+    store.tunnels.push(st);
+    save_tunnel_store(paths, &store)
+}
+
+fn remove_tunnel_state_by_pid(paths: &AppPaths, pid: u32, local_port: u16) {
+    let mut store = load_tunnel_store(paths);
+    let before = store.tunnels.len();
+    store
+        .tunnels
+        .retain(|t| !(t.pid == pid && t.local_port == local_port));
+    if store.tunnels.len() != before {
+        let _ = save_tunnel_store(paths, &store);
+    }
+}
+
+fn remove_tunnel_state_for_port(paths: &AppPaths, local_port: u16) {
+    let mut store = load_tunnel_store(paths);
+    let before = store.tunnels.len();
+    store.tunnels.retain(|t| t.local_port != local_port);
+    if store.tunnels.len() != before {
+        let _ = save_tunnel_store(paths, &store);
+    }
+}
+
+fn is_ssh_exe_path(exe_path: &str) -> bool {
+    let low = exe_path.to_ascii_lowercase();
+    SSH_EXE_SUFFIXES.iter().any(|s| low.ends_with(s))
+}
+
+fn is_managed_ssh_pid(paths: &AppPaths, pid: u32, local_port: u16) -> Option<TunnelState> {
+    let (exe_path, ticks) = process_identity(pid)?;
+    if !is_ssh_exe_path(&exe_path) {
+        return None;
+    }
+    let store = load_tunnel_store(paths);
+    store
+        .tunnels
+        .into_iter()
+        .find(|st| st.pid == pid && st.creation_ticks == ticks && st.local_port == local_port)
+}
+
+/// Fast local check of exit reachability without performing a remote HTTPS round-trip.
+pub fn quick_exit_state(paths: &AppPaths, exit: &ExitProfile) -> ExitLinkState {
+    if !exit.is_configured() {
+        return ExitLinkState::Unconfigured;
+    }
+    match exit.mode {
+        ExitMode::Socks5 => {
+            let host = exit.normalized_host();
+            let timeout = if matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+                250
+            } else {
+                700
+            };
+            if is_port_open(&host, exit.port, timeout) {
+                ExitLinkState::Listening
+            } else {
+                ExitLinkState::Disconnected
+            }
+        }
+        ExitMode::Ssh => {
+            let pids = local_listener_pids(exit.local_port);
+            if pids.is_empty() {
+                return ExitLinkState::Disconnected;
+            }
+            if pids.len() == 1
+                && let Some(st) = is_managed_ssh_pid(paths, pids[0], exit.local_port)
+                && st.host.eq_ignore_ascii_case(&exit.normalized_host())
+                && st.port == exit.port
+                && st.user == exit.user
+            {
+                return ExitLinkState::Listening;
+            }
+            ExitLinkState::PortOccupied
+        }
+    }
+}
+
+/// Inspect all local TCP listener processes currently bound to `port` (process name, path, and
+/// whether it is verified as an `ssh.exe` / `ssh` binary).
+pub fn inspect_port_occupiers(port: u16) -> Vec<PortOccupier> {
+    if port == 0 {
+        return Vec::new();
+    }
+    local_listener_pids(port)
+        .into_iter()
+        .map(|pid| match process_identity(pid) {
+            Some((exe_path, _)) => {
+                let low = exe_path.to_ascii_lowercase();
+                let is_ssh = SSH_EXE_SUFFIXES.iter().any(|s| low.ends_with(s));
+                let process_name = Path::new(&exe_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                PortOccupier {
+                    pid,
+                    process_name,
+                    exe_path: Some(exe_path),
+                    is_ssh,
+                }
+            }
+            None => PortOccupier {
+                pid,
+                process_name: "unknown".into(),
+                exe_path: None,
+                is_ssh: false,
+            },
+        })
+        .collect()
+}
+
+/// Safely terminate external (unmanaged) `ssh.exe` listeners on `port` after explicit user consent.
+/// Strictly refuses to kill anything if ANY listener on `port` is not verified as `ssh.exe`.
+pub fn stop_external_ssh_on_port(port: u16) -> Result<Vec<u32>> {
+    let pids = local_listener_pids(port);
+    if pids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut verified: Vec<(u32, u64)> = Vec::new();
+    for pid in &pids {
+        let Some((exe_path, ticks)) = process_identity(*pid) else {
+            return Err(ProxyError::PortOccupied {
+                port,
+                detail: format!(
+                    "PID {pid} on port {port} could not be verified as ssh.exe; refusing to terminate"
+                ),
+            });
+        };
+        let low = exe_path.to_ascii_lowercase();
+        let is_ssh = SSH_EXE_SUFFIXES.iter().any(|s| low.ends_with(s));
+        if !is_ssh {
+            let name = Path::new(&exe_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&exe_path);
+            return Err(ProxyError::PortOccupied {
+                port,
+                detail: format!(
+                    "Port {port} is occupied by non-SSH process '{name}' (PID {pid}); refusing to terminate"
+                ),
+            });
+        }
+        verified.push((*pid, ticks));
+    }
+
+    let mut terminated = Vec::new();
+    for (pid, ticks) in verified {
+        match kill_verified_process(pid, ticks, SSH_EXE_SUFFIXES) {
+            Ok(true) => terminated.push(pid),
+            Ok(false) => {}
+            Err(detail) => {
+                return Err(ProxyError::Tunnel(format!(
+                    "Failed to terminate external ssh.exe PID {pid} on port {port}: {detail}"
+                )));
+            }
+        }
+    }
+
+    for _ in 0..20 {
+        if local_listener_pids(port).is_empty() {
+            return Ok(terminated);
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Err(ProxyError::PortOccupied {
+        port,
+        detail: format!("Port {port} remained busy after terminating external ssh.exe"),
+    })
+}
+
+/// Stop any tracked managed SSH tunnel bound to `local_port`, verifying identity atomically on a single OS handle.
+pub fn stop_ssh_tunnel(paths: &AppPaths, local_port: u16) -> Result<bool> {
+    let store = load_tunnel_store(paths);
+    let tracked: Vec<TunnelState> = store
+        .tunnels
+        .into_iter()
+        .filter(|t| t.local_port == local_port)
+        .collect();
+
+    let mut stopped_any = false;
+    for entry in &tracked {
+        match kill_verified_process(entry.pid, entry.creation_ticks, SSH_EXE_SUFFIXES) {
+            Ok(true) => {
+                stopped_any = true;
+                remove_tunnel_state_by_pid(paths, entry.pid, entry.local_port);
+            }
+            Ok(false) => {
+                // Process already exited or PID recycled -> safe to clear stale record.
+                remove_tunnel_state_by_pid(paths, entry.pid, entry.local_port);
+            }
+            Err(detail) => {
+                return Err(ProxyError::Tunnel(format!(
+                    "Failed to stop managed SSH tunnel PID {}: {detail}",
+                    entry.pid
+                )));
+            }
+        }
+    }
+
+    if stopped_any {
+        for _ in 0..15 {
+            let remaining = local_listener_pids(local_port);
+            if !remaining
+                .iter()
+                .any(|pid| tracked.iter().any(|t| t.pid == *pid))
+            {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        return Err(ProxyError::Tunnel(format!(
+            "Local port {local_port} was not released after stopping managed SSH tunnel"
+        )));
+    }
+
+    let pids = local_listener_pids(local_port);
+    if pids.is_empty() {
+        remove_tunnel_state_for_port(paths, local_port);
+        return Ok(false);
+    }
+    Err(ProxyError::PortOccupied {
+        port: local_port,
+        detail: format!(
+            "PIDs {:?} are not verified as an AgDeck-managed SSH tunnel",
+            pids
+        ),
+    })
+}
+
+/// Stop every AgDeck-managed SSH tunnel recorded in `tunnel-state.json`, except one that matches
+/// `keep_matching` (same `local_port`, `host`, `port`, and `user`).
+pub fn stop_mismatched_managed_tunnels(
+    paths: &AppPaths,
+    keep_matching: Option<&ExitProfile>,
+) -> Result<Vec<u16>> {
+    let store = load_tunnel_store(paths);
+    let mut stopped_ports = Vec::new();
+    for entry in store.tunnels {
+        let should_keep = keep_matching.is_some_and(|ex| {
+            ex.mode == ExitMode::Ssh
+                && entry.local_port == ex.local_port
+                && entry.host.eq_ignore_ascii_case(&ex.normalized_host())
+                && entry.port == ex.port
+                && entry.user == ex.user
+        });
+        if should_keep {
+            continue;
+        }
+        match kill_verified_process(entry.pid, entry.creation_ticks, SSH_EXE_SUFFIXES) {
+            Ok(true) => {
+                remove_tunnel_state_by_pid(paths, entry.pid, entry.local_port);
+                stopped_ports.push(entry.local_port);
+            }
+            Ok(false) => {
+                remove_tunnel_state_by_pid(paths, entry.pid, entry.local_port);
+            }
+            Err(detail) => {
+                return Err(ProxyError::Tunnel(format!(
+                    "Failed to terminate previous managed SSH tunnel PID {} (port {}): {detail}",
+                    entry.pid, entry.local_port
+                )));
+            }
+        }
+    }
+    for &p in &stopped_ports {
+        for _ in 0..15 {
+            if local_listener_pids(p).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
+    Ok(stopped_ports)
+}
+
+/// Stop every AgDeck-managed SSH tunnel recorded in `tunnel-state.json` except `except_port`.
+pub fn stop_all_managed_tunnels(paths: &AppPaths, except_port: Option<u16>) -> Result<Vec<u16>> {
+    let store = load_tunnel_store(paths);
+    let mut stopped_ports = Vec::new();
+    for entry in store.tunnels {
+        if except_port == Some(entry.local_port) {
+            continue;
+        }
+        match kill_verified_process(entry.pid, entry.creation_ticks, SSH_EXE_SUFFIXES) {
+            Ok(true) => {
+                remove_tunnel_state_by_pid(paths, entry.pid, entry.local_port);
+                stopped_ports.push(entry.local_port);
+            }
+            Ok(false) => {
+                remove_tunnel_state_by_pid(paths, entry.pid, entry.local_port);
+            }
+            Err(detail) => {
+                return Err(ProxyError::Tunnel(format!(
+                    "Failed to stop managed SSH tunnel PID {} (port {}): {detail}",
+                    entry.pid, entry.local_port
+                )));
+            }
+        }
+    }
+    Ok(stopped_ports)
+}
+
+/// Start (or verify/self-heal) the active exit and return the verified direct exit IP.
+pub fn start_and_verify_exit(
+    paths: &AppPaths,
+    exit: &ExitProfile,
+    socks_pass: Option<&str>,
+) -> Result<String> {
+    validate_exit_preconditions(exit)?;
+    match exit.mode {
+        ExitMode::Socks5 => {
+            let host = exit.normalized_host();
+            if !is_port_open(&host, exit.port, 1500) {
+                return Err(ProxyError::Tunnel(format!(
+                    "Cannot reach SOCKS5 endpoint {}:{}",
+                    host, exit.port
+                )));
+            }
+            probe_direct_exit_ip_detailed(exit, socks_pass, 8).map_err(|detail| {
+                ProxyError::Tunnel(format!(
+                    "SOCKS5 port {}:{} is open, but exit IP probe failed ({detail})",
+                    host, exit.port
+                ))
+            })
+        }
+        ExitMode::Ssh => start_and_verify_ssh_tunnel(paths, exit),
+    }
+}
+
+fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<String> {
+    let host = exit.normalized_host();
+    validate_ssh_user(&exit.user)?;
+    validate_ssh_host(&host)?;
+
+    let pids = local_listener_pids(exit.local_port);
+    if !pids.is_empty() {
+        if pids.len() != 1 {
+            return Err(ProxyError::PortOccupied {
+                port: exit.local_port,
+                detail: format!("Multiple processes listening: {:?}", pids),
+            });
+        }
+        let Some(existing) = is_managed_ssh_pid(paths, pids[0], exit.local_port) else {
+            return Err(ProxyError::PortOccupied {
+                port: exit.local_port,
+                detail: format!("Occupied by unmanaged PID {}", pids[0]),
+            });
+        };
+        if existing.host.eq_ignore_ascii_case(&host)
+            && existing.port == exit.port
+            && existing.user == exit.user
+            && let Ok(ip) = probe_direct_exit_ip_detailed(exit, None, 8)
+        {
+            return Ok(ip);
+        }
+        // Managed tunnel is stale or belongs to a different exit -> rebuild cleanly.
+        stop_ssh_tunnel(paths, exit.local_port)?;
+    }
+
+    let key_path = AppPaths::ssh_key_path()?;
+    if !key_path.is_file() {
+        return Err(ProxyError::Tunnel(format!(
+            "SSH private key not found at {}; initialize SSH key first",
+            key_path.display()
+        )));
+    }
+    let ssh_exe = find_ssh_exe().ok_or_else(|| {
+        ProxyError::Tunnel("ssh.exe not found (install Git for Windows or OpenSSH Client)".into())
+    })?;
+
+    paths.ensure_dirs()?;
+    let ssh_log = paths
+        .logs_dir()
+        .join(format!("ssh-{}.log", exit.local_port));
+    let _ = fs::remove_file(&ssh_log);
+
+    let mut cmd = Command::new(&ssh_exe);
+    cmd.args(["-NT", "-E"])
+        .arg(&ssh_log)
+        .args([
+            "-o",
+            "ClearAllForwardings=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-D",
+            &format!("127.0.0.1:{}", exit.local_port),
+            "-i",
+        ])
+        .arg(&key_path)
+        .args([
+            "-p",
+            &exit.port.to_string(),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=20",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            &format!("{}@{}", exit.user, host),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // Use CREATE_NO_WINDOW alone (combining with DETACHED_PROCESS causes Windows to ignore CREATE_NO_WINDOW).
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn()?;
+    let child_pid = child.id();
+
+    for _ in 0..25 {
+        if let Ok(Some(status)) = child.try_wait() {
+            let tail = read_log_tail(&ssh_log);
+            return Err(ProxyError::Tunnel(format!(
+                "SSH exited early ({status}). {tail}"
+            )));
+        }
+        let owners = local_listener_pids(exit.local_port);
+        if !owners.is_empty() {
+            if !owners.contains(&child_pid) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ProxyError::PortOccupied {
+                    port: exit.local_port,
+                    detail: format!("Port hijacked during startup by PIDs {:?}", owners),
+                });
+            }
+            let ip = match probe_direct_exit_ip_detailed(exit, None, 8) {
+                Ok(ip) => ip,
+                Err(probe_err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let tail = read_log_tail(&ssh_log);
+                    return Err(ProxyError::Tunnel(format!(
+                        "SSH port opened but direct SOCKS5 probe failed ({probe_err}). {tail}"
+                    )));
+                }
+            };
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = read_log_tail(&ssh_log);
+                return Err(ProxyError::Tunnel(format!(
+                    "SSH exited immediately after probe ({status}). {tail}"
+                )));
+            }
+            let (_, ticks) = match process_identity(child_pid) {
+                Some(id) => id,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ProxyError::Tunnel(format!(
+                        "Unable to query process identity for spawned SSH PID {child_pid}"
+                    )));
+                }
+            };
+            if let Err(err) = record_tunnel_state(
+                paths,
+                TunnelState {
+                    pid: child_pid,
+                    creation_ticks: ticks,
+                    exit_id: exit.id.clone(),
+                    host,
+                    port: exit.port,
+                    user: exit.user.clone(),
+                    local_port: exit.local_port,
+                },
+            ) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(err);
+            }
+            return Ok(ip);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let tail = read_log_tail(&ssh_log);
+    Err(ProxyError::Tunnel(format!(
+        "Timed out waiting for SSH tunnel to listen on 127.0.0.1:{}. {tail}",
+        exit.local_port
+    )))
+}
+
+fn read_log_tail(path: &Path) -> String {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    raw.lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ")
+}

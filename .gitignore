@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+*.pdb
+*.agbundle
+*.dpapi
+*.vault
+*.log
+*.key
+*.bak
+id_ed25519*
+.env
+settings.ini
+accounts.json
+switch.js
