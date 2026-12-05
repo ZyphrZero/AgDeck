@@ -1,3 +1,4 @@
+pub mod askpass;
 pub mod clash_verge;
 pub mod client;
 pub mod error;
@@ -9,11 +10,13 @@ pub mod win_tcp;
 
 use app_core::{
     AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, ProxyMode, SecretStore,
-    acquire_process_lock, crypto::exit_socks_pass_key,
+    acquire_process_lock,
+    crypto::{exit_socks_pass_key, exit_ssh_pass_key},
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
 
+pub use askpass::{AskpassServerGuard, ENV_ASKPASS_TOKEN, try_run_ssh_askpass_helper};
 pub use client::{ActiveClientKind, ClientContext, resolve_client_context};
 pub use error::{ProxyError, Result};
 pub use probe::{
@@ -26,8 +29,8 @@ pub use routing::{
 };
 pub use tunnel::{
     ExitLinkState, PortOccupier, ensure_ssh_keypair, inspect_port_occupiers,
-    push_ssh_pubkey_interactive, quick_exit_state, stop_external_ssh_on_port, test_ssh_key_login,
-    validate_exit_preconditions,
+    push_ssh_pubkey_interactive, push_ssh_pubkey_with_password, quick_exit_state,
+    stop_external_ssh_on_port, test_ssh_key_login, validate_exit_preconditions,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,13 +150,14 @@ pub fn enable_exit_flow(
     let exit = exit_override
         .or_else(|| config.active_exit())
         .ok_or_else(|| ProxyError::ExitConfig("No active exit profile configured".into()))?;
-    validate_exit_preconditions(exit)?;
+    let socks_pass = secrets.get(&exit_socks_pass_key(&exit.id));
+    let ssh_pass = secrets.get(&exit_ssh_pass_key(&exit.id));
+    validate_exit_preconditions(exit, ssh_pass.is_some_and(|s| !s.is_empty()))?;
     if !config.proxy.pin_google && !config.proxy.pin_claude && !config.proxy.pin_chatgpt {
         return Err(ProxyError::ExitConfig(
             "All AI service pins (Google / Claude / ChatGPT) are disabled; enable at least one pin before activating Fail-Closed exit".into(),
         ));
     }
-    let socks_pass = secrets.get(&exit_socks_pass_key(&exit.id));
     let ctx = resolve_client_context(&config.proxy);
     check_dual_client_hazard(&ctx, &config.proxy)?;
 
@@ -170,23 +174,30 @@ pub fn enable_exit_flow(
         install_route_for_client(&ctx, exit, socks_pass, &config.proxy, true)?;
     logs.append(&mut route_logs);
 
-    let direct_ip = match tunnel::start_and_verify_exit(paths, exit, socks_pass) {
-        Ok(ip) => ip,
-        Err(err) => {
-            // If we were switching to an override exit and startup failed, try to restore the
-            // previous active exit's route so `config.toml` and Clash live YAML stay aligned.
-            if let Some(prev_exit) = exit_override.and_then(|_| config.active_exit())
-                && !prev_exit.id.eq_ignore_ascii_case(&exit.id)
-                && prev_exit.is_configured()
-            {
-                let prev_pass = secrets.get(&exit_socks_pass_key(&prev_exit.id));
-                let fresh_ctx = resolve_client_context(&config.proxy);
-                let _ =
-                    install_route_for_client(&fresh_ctx, prev_exit, prev_pass, &config.proxy, true);
+    let (direct_ip, mut tunnel_logs) =
+        match tunnel::start_and_verify_exit(paths, exit, socks_pass, ssh_pass) {
+            Ok(res) => res,
+            Err(err) => {
+                // If we were switching to an override exit and startup failed, try to restore the
+                // previous active exit's route so `config.toml` and Clash live YAML stay aligned.
+                if let Some(prev_exit) = exit_override.and_then(|_| config.active_exit())
+                    && !prev_exit.id.eq_ignore_ascii_case(&exit.id)
+                    && prev_exit.is_configured()
+                {
+                    let prev_pass = secrets.get(&exit_socks_pass_key(&prev_exit.id));
+                    let fresh_ctx = resolve_client_context(&config.proxy);
+                    let _ = install_route_for_client(
+                        &fresh_ctx,
+                        prev_exit,
+                        prev_pass,
+                        &config.proxy,
+                        true,
+                    );
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
+        };
+    logs.append(&mut tunnel_logs);
     logs.push(format!(
         "Exit '{}' verified -> direct IP {direct_ip}",
         exit.name
@@ -243,7 +254,10 @@ pub fn takeover_external_ssh_and_enable_exit_flow(
     let exit = override_exit
         .or_else(|| config.active_exit())
         .ok_or_else(|| ProxyError::ExitConfig("No active exit profile configured".into()))?;
-    tunnel::validate_exit_preconditions(exit)?;
+    let has_ssh_pass = secrets
+        .get(&exit_ssh_pass_key(&exit.id))
+        .is_some_and(|s| !s.is_empty());
+    tunnel::validate_exit_preconditions(exit, has_ssh_pass)?;
 
     let mut pre_logs = Vec::new();
     if exit.mode == ExitMode::Ssh {
@@ -618,9 +632,10 @@ rules:
         exit.local_port = 17891;
         let args: Vec<String> = tunnel::build_ssh_tunnel_args(
             std::path::Path::new("ssh-17891.log"),
-            std::path::Path::new("id_ed25519_la"),
+            Some(std::path::Path::new("id_ed25519_la")),
             &exit,
             "198.51.100.10",
+            false,
         )
         .into_iter()
         .map(|s| s.to_string_lossy().into_owned())
@@ -635,5 +650,27 @@ rules:
         assert!(args.iter().any(|a| a == "127.0.0.1:17891"));
         assert!(args.iter().any(|a| a == "ControlMaster=no"));
         assert!(args.iter().any(|a| a == "ControlPath=none"));
+        assert!(args.iter().any(|a| a == "BatchMode=yes"));
+
+        // Password ASKPASS fallback mode must disable BatchMode and keep -D forwarding intact.
+        let pw_args: Vec<String> = tunnel::build_ssh_tunnel_args(
+            std::path::Path::new("ssh-17891.log"),
+            None,
+            &exit,
+            "198.51.100.10",
+            true,
+        )
+        .into_iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+        assert!(pw_args.iter().any(|a| a == "-D"));
+        assert!(pw_args.iter().any(|a| a == "127.0.0.1:17891"));
+        assert!(pw_args.iter().any(|a| a == "BatchMode=no"));
+        assert!(pw_args.iter().any(|a| a == "NumberOfPasswordPrompts=1"));
+        assert!(
+            pw_args
+                .iter()
+                .any(|a| a == "PreferredAuthentications=publickey,password,keyboard-interactive")
+        );
     }
 }

@@ -108,8 +108,8 @@ agdeck config set --proxy-mode direct-local --mixed-port 7890   # 免 TUN 本地
 agdeck config set --proxy-mode fail-closed --client-type flclash --force-http1 true
 
 # 多出口防漏操作
-agdeck exit add-ssh --id vps-la --name "LA VPS" --host 203.0.113.10 --port 22 --user root
-agdeck exit init-ssh-key --push              # 生成 Ed25519 密钥并向当前活跃 SSH 出口推送公钥
+agdeck exit add-ssh --id vps-la --name "LA VPS" --host 203.0.113.10 --port 22 --user root --with-password  # 密码经 DPAPI 加密，开启出口时自动生成/推送公钥或直连（也可设 AGDECK_SSH_PASS）
+agdeck exit init-ssh-key --push              # 可选：手动生成 Ed25519 密钥并向当前活跃 SSH 出口推送公钥（已存密码时自动无交互推送）
 # 密码留空时交互式无回显输入，或通过环境变量 AGDECK_SOCKS_PASS 传入
 agdeck exit add-socks5 --id home-us --name "US Home" --host 127.0.0.1 --port 10808
 agdeck exit enable                           # 外部 ssh.exe 占端口时可加 --takeover-ssh 安全接管

@@ -49,6 +49,10 @@ fn load_i18n_for(config: Option<&AppConfig>) -> I18n {
 }
 
 fn main() {
+    if let Some(code) = proxy_core::try_run_ssh_askpass_helper() {
+        std::process::exit(code);
+    }
+
     let is_internal_trampoline = std::env::args_os()
         .nth(1)
         .is_some_and(|a| a == "_spawn-detached");

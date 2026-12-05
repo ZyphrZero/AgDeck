@@ -3,7 +3,7 @@ mod theme;
 mod tui;
 
 use anyhow::{Context, Result, bail};
-use app_core::crypto::exit_socks_pass_key;
+use app_core::crypto::{exit_socks_pass_key, exit_ssh_pass_key};
 use app_core::{
     AccountPublicView, AccountQuotaSnapshot, AccountSortMode, AppConfig, AppPaths, ClientType,
     ExitMode, ExitProfile, I18n, OAuthClientKind, ProxyMode, QuotaAccountStatus, QuotaCacheFile,
@@ -262,6 +262,10 @@ fn run_monitor_exec(target: &str, proxy: &str, work_dir: Option<&std::path::Path
 }
 
 fn main() -> Result<()> {
+    if let Some(code) = proxy_core::try_run_ssh_askpass_helper() {
+        std::process::exit(code);
+    }
+
     let cli = Cli::parse();
 
     // Handle hidden internal subprocesses first so they never initialize TUI/config unnecessarily.
@@ -783,6 +787,8 @@ fn main() -> Result<()> {
                 port,
                 user,
                 local_port,
+                with_password,
+                clear_pass,
             } => {
                 let id = id.trim().to_string();
                 let name = name.trim().to_string();
@@ -795,20 +801,56 @@ fn main() -> Result<()> {
                 proxy_core::tunnel::validate_ssh_user(&user)?;
                 proxy_core::tunnel::validate_ssh_host(&host)?;
 
+                let secret_key = exit_ssh_pass_key(&id);
+                let final_pass: Option<String> = if clear_pass {
+                    Some(String::new())
+                } else if let Ok(env_val) = std::env::var("AGDECK_SSH_PASS")
+                    && !env_val.is_empty()
+                {
+                    Some(env_val)
+                } else if with_password {
+                    let has_existing = secrets.get(&secret_key).is_some();
+                    let label = if has_existing {
+                        "SSH password (leave empty to keep existing; use --clear-pass to remove)"
+                    } else {
+                        "SSH password (encrypted via DPAPI for automated key-push & login)"
+                    };
+                    let entered = resolve_secret_input(None, "AGDECK_SSH_PASS", label, true)?;
+                    (!entered.is_empty()).then_some(entered)
+                } else {
+                    None
+                };
+
                 let _lock = app_core::acquire_process_lock(&paths)?;
                 config = AppConfig::load_or_default(&paths)?;
-                let mut profile = ExitProfile::default_ssh(id, name);
+                secrets = SecretStore::load_or_default(&paths)?;
+
+                let mut profile = ExitProfile::default_ssh(&id, name);
                 profile.host = host;
                 profile.port = port;
                 profile.user = user;
                 profile.local_port = local_port;
+                if let Some(p) = final_pass {
+                    if p.is_empty() {
+                        secrets.remove(&secret_key);
+                        profile.has_secret = false;
+                    } else {
+                        secrets.set(&secret_key, p);
+                        profile.has_secret = true;
+                    }
+                    secrets.save(&paths)?;
+                } else {
+                    profile.has_secret = secrets.get(&secret_key).is_some();
+                }
+
                 config.upsert_exit(profile.clone());
                 config.save(&paths)?;
                 emit(&profile, cli.json, |e| {
                     println!(
-                        "[OK] Saved SSH exit '{}' ({})",
+                        "[OK] Saved SSH exit '{}' ({}, password_saved={})",
                         e.name,
-                        e.display_endpoint()
+                        e.display_endpoint(),
+                        e.has_secret
                     );
                 })?;
             }
@@ -897,6 +939,7 @@ fn main() -> Result<()> {
                 let removed = config.remove_exit(&id);
                 if removed {
                     secrets.remove(&exit_socks_pass_key(&id));
+                    secrets.remove(&exit_ssh_pass_key(&id));
                     secrets.save(&paths)?;
                     config.save(&paths)?;
                 }
@@ -1004,9 +1047,14 @@ fn main() -> Result<()> {
                 })?;
             }
             ExitCmd::InitSshKey { push } => {
-                if push && cli.json {
+                let saved_ssh_pass = config
+                    .active_exit()
+                    .filter(|e| e.mode == ExitMode::Ssh && e.is_configured())
+                    .and_then(|e| secrets.get(&exit_ssh_pass_key(&e.id)).map(str::to_string))
+                    .filter(|s| !s.is_empty());
+                if push && cli.json && saved_ssh_pass.is_none() {
                     bail!(
-                        "`init-ssh-key --push` requires interactive TTY input and cannot be combined with `--json`"
+                        "`init-ssh-key --push` requires a saved SSH password or interactive TTY input and cannot be combined with `--json`"
                     );
                 }
                 let kp = proxy_core::ensure_ssh_keypair()?;
@@ -1020,7 +1068,11 @@ fn main() -> Result<()> {
                     if proxy_core::test_ssh_key_login(exit)? {
                         key_login_ok = Some(true);
                     } else {
-                        proxy_core::push_ssh_pubkey_interactive(exit)?;
+                        if let Some(ref pw) = saved_ssh_pass {
+                            proxy_core::push_ssh_pubkey_with_password(exit, pw)?;
+                        } else {
+                            proxy_core::push_ssh_pubkey_interactive(exit)?;
+                        }
                         pushed = true;
                         key_login_ok = Some(proxy_core::test_ssh_key_login(exit)?);
                     }

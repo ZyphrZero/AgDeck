@@ -106,8 +106,8 @@ agdeck config set --proxy-mode direct-local --mixed-port 7890   # Direct TUN-fre
 agdeck config set --proxy-mode fail-closed --client-type flclash --force-http1 true
 
 # Multi-exit Fail-Closed operations
-agdeck exit add-ssh --id vps-la --name "LA VPS" --host 203.0.113.10 --port 22 --user root
-agdeck exit init-ssh-key --push              # Generate Ed25519 key & push pubkey to active SSH exit
+agdeck exit add-ssh --id vps-la --name "LA VPS" --host 203.0.113.10 --port 22 --user root --with-password  # Optional DPAPI-encrypted SSH password (or AGDECK_SSH_PASS) for auto key-push & login
+agdeck exit init-ssh-key --push              # Optional: manually generate Ed25519 key & push pubkey (non-interactive when SSH password is saved)
 # Leave password omitted for a masked stdin prompt, or pass via AGDECK_SOCKS_PASS
 agdeck exit add-socks5 --id home-us --name "US Home" --host 127.0.0.1 --port 10808
 agdeck exit enable                           # Add --takeover-ssh if an external ssh.exe holds the port

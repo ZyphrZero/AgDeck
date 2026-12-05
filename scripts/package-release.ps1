@@ -69,9 +69,11 @@ Write-Host "[2/3] Staging single-entry layout into $OutDir ..." -ForegroundColor
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
 
-# Clean up any previous `.old` helper left behind by an in-use rename.
-Get-ChildItem -LiteralPath $BinDir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
-    Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+# Clean up any previous `.old` binaries left behind by an in-use rename.
+foreach ($dir in @($OutDir, $BinDir)) {
+    Get-ChildItem -LiteralPath $dir -Filter '*.old' -ErrorAction SilentlyContinue | ForEach-Object {
+        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+    }
 }
 
 # Remove any legacy flat sibling binaries left over at top level of OutDir.
@@ -82,19 +84,23 @@ foreach ($legacy in @('agdeck-tray.exe', 'ag-patcher.exe')) {
     }
 }
 
-Copy-Item -LiteralPath $SrcCli -Destination $DstCli -Force
-try {
-    Copy-Item -LiteralPath $SrcTray -Destination $DstTray -Force -ErrorAction Stop
-} catch {
-    # Windows forbids overwriting a running .exe in place, but allows an atomic same-volume rename;
-    # opening agdeck.exe will then auto-detect the path mismatch and gracefully replace the old tray.
-    $oldBackup = "$DstTray.$(Get-Date -Format 'yyyyMMddHHmmss').old"
-    Move-Item -LiteralPath $DstTray -Destination $oldBackup -Force
-    Copy-Item -LiteralPath $SrcTray -Destination $DstTray -Force
-    Write-Host "  (Renamed running tray binary to $(Split-Path -Leaf $oldBackup); reopening agdeck.exe will auto-replace it)" -ForegroundColor Yellow
+function Copy-BinarySafe {
+    param([string]$Src, [string]$Dst, [string]$Label)
+    try {
+        Copy-Item -LiteralPath $Src -Destination $Dst -Force -ErrorAction Stop
+    } catch {
+        # Windows forbids overwriting a running .exe in place, but allows an atomic same-volume rename.
+        $oldBackup = "$Dst.$(Get-Date -Format 'yyyyMMddHHmmss').old"
+        Move-Item -LiteralPath $Dst -Destination $oldBackup -Force
+        Copy-Item -LiteralPath $Src -Destination $Dst -Force
+        Write-Host "  (Renamed running $Label binary to $(Split-Path -Leaf $oldBackup); reopen agdeck.exe to use the new build)" -ForegroundColor Yellow
+    }
 }
+
+Copy-BinarySafe -Src $SrcCli -Dst $DstCli -Label 'CLI'
+Copy-BinarySafe -Src $SrcTray -Dst $DstTray -Label 'tray'
 if (Test-Path -LiteralPath $SrcPatcher) {
-    Copy-Item -LiteralPath $SrcPatcher -Destination (Join-Path $BinDir 'ag-patcher.exe') -Force
+    Copy-BinarySafe -Src $SrcPatcher -Dst (Join-Path $BinDir 'ag-patcher.exe') -Label 'patcher'
 }
 
 Write-Host '[3/3] Done! Single-entry package ready:' -ForegroundColor Green
@@ -103,3 +109,4 @@ Write-Host "  Helper : $DstTray"
 if (Test-Path -LiteralPath (Join-Path $BinDir 'ag-patcher.exe')) {
     Write-Host "  Patcher: $(Join-Path $BinDir 'ag-patcher.exe')"
 }
+exit 0

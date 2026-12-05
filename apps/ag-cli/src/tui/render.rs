@@ -1543,6 +1543,21 @@ fn build_exit_detail_lines<'a>(st: &TuiState, selected: Option<&ExitsItem>) -> V
                         },
                         e.local_port
                     )));
+                    lines.push(Line::from(format!(
+                        "{}: {}",
+                        if is_zh { "SSH 认证" } else { "SSH Auth" },
+                        if e.has_secret {
+                            if is_zh {
+                                "已加密保存密码（开启出口时自动配置免密公钥 / 直连）"
+                            } else {
+                                "DPAPI password saved (auto key-push + ASKPASS fallback)"
+                            }
+                        } else if is_zh {
+                            "仅 Ed25519 密钥免密（编辑可填写 SSH 密码以全自动配置）"
+                        } else {
+                            "Ed25519 key only (edit to add SSH password for auto-setup)"
+                        }
+                    )));
                 } else {
                     lines.push(Line::from(format!(
                         "{}: {}   {}: {}",
@@ -3610,7 +3625,8 @@ fn centered_modal_rect(pct_x: u16, pct_y: u16, min_w: u16, min_h: u16, r: Rect) 
 fn render_exit_form(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, form: &ExitFormState) {
     let p = st.theme.palette;
     let is_zh = st.is_zh();
-    let rect = centered_modal_rect(68, 62, 58, 17, area);
+    let min_h = if form.mode == ExitMode::Ssh { 20 } else { 17 };
+    let rect = centered_modal_rect(72, 68, 62, min_h, area);
     frame.render_widget(Clear, rect);
 
     let title = match (form.mode, form.editing_id.is_some(), is_zh) {
@@ -3628,13 +3644,14 @@ fn render_exit_form(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, form: 
     frame.render_widget(block, rect);
 
     let labels = form.field_labels(is_zh);
+    let pw_idx = form.password_field_index();
     let mut y = inner.y;
     for (idx, lbl) in labels.iter().enumerate() {
         if y + 1 >= inner.y + inner.height {
             break;
         }
         let focused = idx == form.focus;
-        let is_pass = form.mode == ExitMode::Socks5 && idx == 4;
+        let is_pass = idx == pw_idx;
         let raw_val = &form.fields[idx];
         let shown = if is_pass {
             if raw_val.is_empty() && form.editing_id.is_some() && form.had_existing_secret {
@@ -3649,8 +3666,14 @@ fn render_exit_form(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, form: 
                 } else {
                     "(leave blank to keep existing secret)".into()
                 }
+            } else if raw_val.is_empty() && form.mode == ExitMode::Ssh {
+                if is_zh {
+                    "(留空走密钥；填密码将自动推公钥免密或直连)".into()
+                } else {
+                    "(blank = key only; password = auto key-push / login)".into()
+                }
             } else {
-                raw_val.chars().map(|_| '*').collect()
+                raw_val.chars().map(|_| '•').collect()
             }
         } else {
             raw_val.clone()
@@ -3667,7 +3690,7 @@ fn render_exit_form(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, form: 
                 format!(
                     "{} {}  ",
                     if focused { "▸" } else { " " },
-                    pad_width(lbl, 18)
+                    pad_width(lbl, 24)
                 ),
                 Style::default().fg(if focused { p.selection_fg } else { p.text3 }),
             ),
@@ -3678,9 +3701,8 @@ fn render_exit_form(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, form: 
         y = y.saturating_add(2);
     }
 
-    // Optional clear-existing-secret toggle when editing SOCKS5 with a saved password
-    if form.mode == ExitMode::Socks5
-        && form.editing_id.is_some()
+    // Optional clear-existing-secret toggle when editing SSH or SOCKS5 with a saved password
+    if form.editing_id.is_some()
         && form.had_existing_secret
         && y < inner.y + inner.height.saturating_sub(2)
     {
@@ -3689,11 +3711,16 @@ fn render_exit_form(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState, form: 
         } else {
             "[ ]"
         };
+        let kind_lbl = if form.mode == ExitMode::Ssh {
+            "SSH"
+        } else {
+            "SOCKS5"
+        };
         let t_rect = Rect::new(inner.x, y, inner.width, 1);
         let txt = if is_zh {
-            format!("  {mark} 点击清除当前已保存的 SOCKS5 密码")
+            format!("  {mark} 点击清除当前已保存的 {kind_lbl} 密码")
         } else {
-            format!("  {mark} Click to clear existing saved SOCKS5 password")
+            format!("  {mark} Click to clear existing saved {kind_lbl} password")
         };
         frame.render_widget(
             Paragraph::new(txt).style(Style::default().fg(p.warning)),

@@ -1564,8 +1564,10 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "ureq",
+ "uuid",
  "windows-sys 0.59.0",
  "winreg",
+ "zeroize",
 ]
 
 [[package]]

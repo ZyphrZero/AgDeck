@@ -19,6 +19,10 @@ pub fn exit_socks_pass_key(exit_id: &str) -> String {
     format!("exit:{exit_id}:socks_pass")
 }
 
+pub fn exit_ssh_pass_key(exit_id: &str) -> String {
+    format!("exit:{exit_id}:ssh_pass")
+}
+
 #[cfg(windows)]
 pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>> {
     use std::ptr::{null, null_mut};

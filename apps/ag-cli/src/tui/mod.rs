@@ -8,7 +8,7 @@ use crate::tui::state::{
 };
 use crate::{target_override_for, target_patch_overrides};
 use anyhow::{Result, bail};
-use app_core::crypto::exit_socks_pass_key;
+use app_core::crypto::{exit_socks_pass_key, exit_ssh_pass_key};
 use app_core::{
     AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, I18n, OAuthClientKind, ProxyMode,
     QuotaCacheFile, SecretStore,
@@ -1106,7 +1106,7 @@ fn handle_mouse(
                 };
             }
             HitAction::FormFocusField(idx) => match &mut st.overlay {
-                Overlay::ExitForm(f) => f.focus = idx.min(4),
+                Overlay::ExitForm(f) => f.focus = idx.min(f.field_count().saturating_sub(1)),
                 Overlay::OAuthForm(f) => f.focus = idx.min(1),
                 _ => {}
             },
@@ -1114,7 +1114,8 @@ fn handle_mouse(
                 if let Overlay::ExitForm(f) = &mut st.overlay {
                     f.clear_existing_secret = !f.clear_existing_secret;
                     if f.clear_existing_secret {
-                        f.fields[4].clear();
+                        let pw_idx = f.password_field_index();
+                        f.fields[pw_idx].clear();
                     }
                 }
             }
@@ -1979,20 +1980,22 @@ fn handle_exit_form_key(
         submit_exit_form(st, form, tx, poll_inflight);
         return;
     }
+    let n = form.field_count();
+    let pw_idx = form.password_field_index();
     match key.code {
         KeyCode::Esc => {
             st.overlay = Overlay::None;
         }
         KeyCode::Tab | KeyCode::Down => {
-            form.focus = (form.focus + 1) % 5;
+            form.focus = (form.focus + 1) % n;
             st.overlay = Overlay::ExitForm(form);
         }
         KeyCode::BackTab | KeyCode::Up => {
-            form.focus = (form.focus + 4) % 5;
+            form.focus = (form.focus + n - 1) % n;
             st.overlay = Overlay::ExitForm(form);
         }
         KeyCode::Enter => {
-            if form.focus < 4 {
+            if form.focus + 1 < n {
                 form.focus += 1;
                 st.overlay = Overlay::ExitForm(form);
             } else {
@@ -2005,7 +2008,7 @@ fn handle_exit_form_key(
             st.overlay = Overlay::ExitForm(form);
         }
         KeyCode::Char(c) if !is_ctrl_shortcut_without_alt(key.modifiers) => {
-            if form.mode == ExitMode::Socks5 && form.focus == 4 {
+            if form.focus == pw_idx {
                 form.clear_existing_secret = false;
             }
             form.fields[form.focus].push(c);
@@ -2095,31 +2098,65 @@ fn submit_exit_form(
                     return;
                 }
             };
+            let pass = form.fields.get(5).cloned().unwrap_or_default();
             let editing_id = form.editing_id.clone();
-            let mut saved_profile: Option<ExitProfile> = None;
-            match update_config_locked(st, |cfg| {
+            let clear_secret = form.clear_existing_secret;
+            let res: Result<ExitProfile> = (|| {
+                let _lock = app_core::acquire_process_lock(&st.paths)?;
+                let mut cfg = AppConfig::load_or_default(&st.paths)?;
+                let mut sec = SecretStore::load_or_default(&st.paths)?;
                 let id = editing_id
                     .clone()
                     .unwrap_or_else(|| unique_slugify_id(&name, &cfg.exits));
+                let secret_key = exit_ssh_pass_key(&id);
                 let mut p = ExitProfile::default_ssh(&id, &name);
                 p.host = host.clone();
                 p.port = port;
                 p.user = user.clone();
                 p.local_port = local_port;
-                saved_profile = Some(p.clone());
-                cfg.upsert_exit(p);
-                Ok(())
-            }) {
-                Ok(()) => {
-                    let p = saved_profile.unwrap();
+                if clear_secret {
+                    sec.remove(&secret_key);
+                    p.has_secret = false;
+                } else if !pass.is_empty() {
+                    sec.set(&secret_key, pass);
+                    p.has_secret = true;
+                } else if editing_id.is_some() {
+                    // Leave blank during Edit -> preserve existing DPAPI SSH password!
+                    p.has_secret = sec.get(&secret_key).is_some();
+                } else {
+                    sec.remove(&secret_key);
+                    p.has_secret = false;
+                }
+                sec.save(&st.paths)?;
+                cfg.upsert_exit(p.clone());
+                cfg.save(&st.paths)?;
+                st.secrets = sec;
+                st.config = cfg;
+                Ok(p)
+            })();
+            match res {
+                Ok(p) => {
                     st.overlay = Overlay::None;
                     st.push_log(format!(
-                        "[OK] Saved SSH exit '{}' ({})",
+                        "[OK] Saved SSH exit '{}' ({}, password_saved={})",
                         p.name,
-                        p.display_endpoint()
+                        p.display_endpoint(),
+                        p.has_secret
                     ));
                     st.status_banner = if is_zh {
-                        format!("[OK] 已保存 SSH 出口「{}」", p.name)
+                        if p.has_secret {
+                            format!(
+                                "[OK] 已保存 SSH 出口「{}」（密码已加密，按 E 开启时自动配置免密/建连）",
+                                p.name
+                            )
+                        } else {
+                            format!("[OK] 已保存 SSH 出口「{}」", p.name)
+                        }
+                    } else if p.has_secret {
+                        format!(
+                            "[OK] Saved SSH exit '{}' (password encrypted; press E for automated setup)",
+                            p.name
+                        )
                     } else {
                         format!("[OK] Saved SSH exit '{}'", p.name)
                     };
@@ -3650,6 +3687,7 @@ fn execute_confirmed_command(
                     let mut sec = SecretStore::load_or_default(&st.paths)?;
                     cfg.remove_exit(&e.id);
                     sec.remove(&exit_socks_pass_key(&e.id));
+                    sec.remove(&exit_ssh_pass_key(&e.id));
                     sec.save(&st.paths)?;
                     cfg.save(&st.paths)?;
                     st.config = cfg;
@@ -3872,16 +3910,70 @@ fn execute_confirmed_command(
                             let pub_path = PathBuf::from(format!("{}.pub", kp.display()));
                             let pub_key = std::fs::read_to_string(&pub_path)
                                 .unwrap_or_else(|_| "(unable to read .pub file)".into());
-                            let rlines = vec![
+                            let mut rlines = vec![
                                 format!("私钥路径: {}", kp.display()),
                                 format!("公钥路径: {}", pub_path.display()),
+                            ];
+                            let mut banner_msg = "[OK] SSH 密钥已就绪".to_string();
+                            if let Some(exit) = cfg_snapshot
+                                .active_exit()
+                                .filter(|e| e.mode == ExitMode::Ssh && e.is_configured())
+                            {
+                                let saved_pw = sec_snapshot
+                                    .get(&exit_ssh_pass_key(&exit.id))
+                                    .filter(|s| !s.is_empty());
+                                if proxy_core::test_ssh_key_login(exit).unwrap_or(false) {
+                                    rlines.push(format!(
+                                        "自动检测: 活跃出口「{}」已支持免密密钥登录",
+                                        exit.name
+                                    ));
+                                    banner_msg =
+                                        format!("[OK] SSH 出口「{}」免密登录已就绪", exit.name);
+                                } else if let Some(pw) = saved_pw {
+                                    match proxy_core::push_ssh_pubkey_with_password(exit, pw) {
+                                        Ok(()) => {
+                                            let ok = proxy_core::test_ssh_key_login(exit)
+                                                .unwrap_or(false);
+                                            rlines.push(format!(
+                                                "自动推送: 已使用保存的密码将公钥推送到「{}」（免密验证={}）",
+                                                exit.name,
+                                                if ok { "通过" } else { "远端可能禁用了公钥，开启出口时将自动回退密码直连" }
+                                            ));
+                                            logs.push(format!(
+                                                "[OK] Auto-pushed SSH pubkey to '{}' (key_login_ok={ok})",
+                                                exit.name
+                                            ));
+                                            banner_msg = format!(
+                                                "[OK] 已自动推送 SSH 公钥到「{}」",
+                                                exit.name
+                                            );
+                                        }
+                                        Err(e) => {
+                                            rlines.push(format!(
+                                                "自动推送失败（{}）：{e}",
+                                                exit.name
+                                            ));
+                                            logs.push(format!(
+                                                "[ERR] Auto pubkey push failed: {e}"
+                                            ));
+                                            banner_msg = format!("[ERR] 自动推送公钥失败：{e}");
+                                        }
+                                    }
+                                } else {
+                                    rlines.push(format!(
+                                        "提示: 活跃出口「{}」未保存 SSH 密码——按 W 编辑填写密码后开启出口即可全自动配置免密",
+                                        exit.name
+                                    ));
+                                }
+                            }
+                            rlines.extend([
                                 String::new(),
-                                "下方为你的 SSH 公钥（按 C/Y 或点按钮复制，追加到 VPS 的 ~/.ssh/authorized_keys）：".into(),
+                                "下方为你的 SSH 公钥（按 C/Y 或点按钮复制，也可手动追加到 VPS 的 ~/.ssh/authorized_keys）：".into(),
                                 String::new(),
                                 pub_key.trim().to_string(),
                                 String::new(),
                                 "命令行一键自动推送：agdeck exit init-ssh-key --push".into(),
-                            ];
+                            ]);
                             logs.push(format!("[OK] SSH key ready at {}", kp.display()));
                             report = Some((
                                 if is_zh {
@@ -3891,7 +3983,7 @@ fn execute_confirmed_command(
                                 },
                                 rlines,
                             ));
-                            "[OK] SSH 密钥已就绪".into()
+                            banner_msg
                         }
                         Err(e) => {
                             logs.push(format!("[ERR] {e}"));
@@ -4617,6 +4709,59 @@ mod tests {
         let edit_form = ExitFormState::from_existing(&st.config.exits[1]);
         submit_exit_form(&mut st, edit_form, &tx, &inflight);
         assert!(st.config.exits[1].has_secret);
+
+        // Verify 6-field SSH ExitForm persists encrypted SSH password, preserves on blank edit,
+        // masks raw password on screen, and clears when requested!
+        let mut ssh_form = ExitFormState::new_ssh();
+        assert_eq!(ssh_form.field_count(), 6);
+        assert_eq!(ssh_form.password_field_index(), 5);
+        ssh_form.fields[0] = "Auto VPS".into();
+        ssh_form.fields[1] = "203.0.113.55".into();
+        ssh_form.fields[2] = "22".into();
+        ssh_form.fields[3] = "root".into();
+        ssh_form.fields[4] = "17892".into();
+        ssh_form.fields[5] = "SshTopSecret!99".into();
+        st.overlay = Overlay::ExitForm(ssh_form.clone());
+        {
+            let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+            term.draw(|f| render::draw(f, &mut st)).unwrap();
+            let buf = term.backend().buffer();
+            let raw_text: String = (0..34)
+                .map(|y| (0..120).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !raw_text.contains("SshTopSecret!99"),
+                "SSH password must be masked in ExitForm modal!"
+            );
+            assert!(raw_text.contains("••••"));
+        }
+        submit_exit_form(&mut st, ssh_form, &tx, &inflight);
+        assert!(matches!(st.overlay, Overlay::None));
+        let ssh_saved = st
+            .config
+            .exits
+            .iter()
+            .find(|e| e.name == "Auto VPS")
+            .unwrap()
+            .clone();
+        assert!(ssh_saved.has_secret);
+        assert_eq!(
+            st.secrets.get(&exit_ssh_pass_key(&ssh_saved.id)),
+            Some("SshTopSecret!99")
+        );
+        // Blank edit preserves existing DPAPI SSH password.
+        let ssh_edit = ExitFormState::from_existing(&ssh_saved);
+        submit_exit_form(&mut st, ssh_edit, &tx, &inflight);
+        assert_eq!(
+            st.secrets.get(&exit_ssh_pass_key(&ssh_saved.id)),
+            Some("SshTopSecret!99")
+        );
+        // Clear toggle deletes the DPAPI SSH password.
+        let mut ssh_clear = ExitFormState::from_existing(&ssh_saved);
+        ssh_clear.clear_existing_secret = true;
+        submit_exit_form(&mut st, ssh_clear, &tx, &inflight);
+        assert!(st.secrets.get(&exit_ssh_pass_key(&ssh_saved.id)).is_none());
 
         // Verify Ctrl+a does NOT inject into Palette or Input overlays.
         st.overlay = Overlay::CommandPalette;

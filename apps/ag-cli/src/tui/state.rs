@@ -96,10 +96,10 @@ pub struct ExitFormState {
     pub editing_id: Option<String>,
     pub had_existing_secret: bool,
     pub clear_existing_secret: bool,
-    /// 5 fields:
-    /// - SSH:    [name, host, port, user, local_port]
-    /// - SOCKS5: [name, host, port, user, pass]
-    pub fields: [String; 5],
+    /// Fields:
+    /// - SSH (6):    [name, host, port, user, local_port, ssh_pass]
+    /// - SOCKS5 (5): [name, host, port, user, pass]
+    pub fields: Vec<String>,
     pub focus: usize,
     pub error: Option<String>,
 }
@@ -111,12 +111,13 @@ impl ExitFormState {
             editing_id: None,
             had_existing_secret: false,
             clear_existing_secret: false,
-            fields: [
+            fields: vec![
                 String::new(),
                 String::new(),
                 "22".into(),
                 "root".into(),
                 "17891".into(),
+                String::new(),
             ],
             focus: 0,
             error: None,
@@ -129,7 +130,7 @@ impl ExitFormState {
             editing_id: None,
             had_existing_secret: false,
             clear_existing_secret: false,
-            fields: [
+            fields: vec![
                 String::new(),
                 String::new(),
                 "1080".into(),
@@ -143,14 +144,15 @@ impl ExitFormState {
 
     pub fn from_existing(profile: &ExitProfile) -> Self {
         let fields = match profile.mode {
-            ExitMode::Ssh => [
+            ExitMode::Ssh => vec![
                 profile.name.clone(),
                 profile.host.clone(),
                 profile.port.to_string(),
                 profile.user.clone(),
                 profile.local_port.to_string(),
+                String::new(),
             ],
-            ExitMode::Socks5 => [
+            ExitMode::Socks5 => vec![
                 profile.name.clone(),
                 profile.host.clone(),
                 profile.port.to_string(),
@@ -169,30 +171,43 @@ impl ExitFormState {
         }
     }
 
-    pub fn field_labels(&self, is_zh: bool) -> [&'static str; 5] {
+    pub fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
+    pub fn password_field_index(&self) -> usize {
+        match self.mode {
+            ExitMode::Ssh => 5,
+            ExitMode::Socks5 => 4,
+        }
+    }
+
+    pub fn field_labels(&self, is_zh: bool) -> &'static [&'static str] {
         match (self.mode, is_zh) {
-            (ExitMode::Ssh, true) => [
+            (ExitMode::Ssh, true) => &[
                 "出口名称",
                 "VPS 地址 / IP",
                 "SSH 端口",
                 "SSH 用户名",
                 "本地转发端口",
+                "SSH 密码（可选，自动免密）",
             ],
-            (ExitMode::Ssh, false) => [
+            (ExitMode::Ssh, false) => &[
                 "Profile Name",
                 "VPS Host / IP",
                 "SSH Port",
                 "SSH User",
                 "Local SOCKS Port",
+                "SSH Password (optional)",
             ],
-            (ExitMode::Socks5, true) => [
+            (ExitMode::Socks5, true) => &[
                 "出口名称",
                 "服务器地址 / IP",
                 "SOCKS5 端口",
                 "用户名（可选）",
                 "密码（可选，自动遮罩）",
             ],
-            (ExitMode::Socks5, false) => [
+            (ExitMode::Socks5, false) => &[
                 "Profile Name",
                 "Server Host / IP",
                 "SOCKS5 Port",

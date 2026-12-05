@@ -1,3 +1,4 @@
+use crate::askpass::AskpassServerGuard;
 use crate::error::{ProxyError, Result};
 use crate::probe::probe_direct_exit_ip_detailed;
 use crate::win_tcp::{is_port_open, kill_verified_process, local_listener_pids, process_identity};
@@ -118,7 +119,7 @@ pub fn validate_ssh_host(host: &str) -> Result<()> {
 }
 
 /// Validate all static preconditions for an exit profile BEFORE mutating proxy client rules.
-pub fn validate_exit_preconditions(exit: &ExitProfile) -> Result<()> {
+pub fn validate_exit_preconditions(exit: &ExitProfile, has_ssh_password: bool) -> Result<()> {
     if !exit.is_configured() {
         return Err(ProxyError::ExitConfig(format!(
             "Exit '{}' has empty host or invalid port/local_port",
@@ -129,17 +130,17 @@ pub fn validate_exit_preconditions(exit: &ExitProfile) -> Result<()> {
     validate_ssh_host(&host)?;
     if exit.mode == ExitMode::Ssh {
         validate_ssh_user(&exit.user)?;
-        let key_path = AppPaths::ssh_key_path()?;
-        if !key_path.is_file() {
-            return Err(ProxyError::Tunnel(format!(
-                "SSH private key not found at {}; initialize SSH key first (`agdeck exit init-ssh-key`)",
-                key_path.display()
-            )));
-        }
         if find_ssh_exe().is_none() {
             return Err(ProxyError::Tunnel(
                 "ssh.exe not found (install Git for Windows or OpenSSH Client)".into(),
             ));
+        }
+        let key_path = AppPaths::ssh_key_path()?;
+        if !key_path.is_file() && !has_ssh_password {
+            return Err(ProxyError::Tunnel(format!(
+                "SSH private key not found at {} and no SSH password saved; edit this exit to enter an SSH password for automatic setup, or run `agdeck exit init-ssh-key --push`",
+                key_path.display()
+            )));
         }
     }
     Ok(())
@@ -277,27 +278,8 @@ pub fn push_ssh_pubkey_interactive(exit: &ExitProfile) -> Result<()> {
     let host = exit.normalized_host();
     validate_ssh_user(&exit.user)?;
     validate_ssh_host(&host)?;
-    let key_path = ensure_ssh_keypair()?;
-    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
-    let pub_key = fs::read_to_string(&pub_path).map_err(|e| {
-        ProxyError::Tunnel(format!(
-            "Failed to read public key {}: {e}",
-            pub_path.display()
-        ))
-    })?;
-    let pub_key = pub_key.trim();
-    if pub_key.is_empty() || pub_key.contains('\n') || pub_key.contains('\r') {
-        return Err(ProxyError::Tunnel(
-            "SSH public key is empty or malformed".into(),
-        ));
-    }
+    let remote_cmd = build_pubkey_install_remote_cmd()?;
     let ssh_exe = find_ssh_exe().ok_or_else(|| ProxyError::Tunnel("ssh.exe not found".into()))?;
-    let q_key = pub_key.replace('\'', "'\\''");
-    let remote_cmd = format!(
-        "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && \
-         chmod 600 ~/.ssh/authorized_keys && {{ grep -qxF -- '{q_key}' ~/.ssh/authorized_keys || \
-         printf '\\n%s\\n' '{q_key}' >> ~/.ssh/authorized_keys; }}"
-    );
     let status = Command::new(ssh_exe)
         .args([
             "-p",
@@ -315,6 +297,90 @@ pub fn push_ssh_pubkey_interactive(exit: &ExitProfile) -> Result<()> {
         return Err(ProxyError::Tunnel(format!(
             "SSH public key push exited with {status}"
         )));
+    }
+    Ok(())
+}
+
+fn build_pubkey_install_remote_cmd() -> Result<String> {
+    let key_path = ensure_ssh_keypair()?;
+    let pub_path = PathBuf::from(format!("{}.pub", key_path.display()));
+    let pub_key = fs::read_to_string(&pub_path).map_err(|e| {
+        ProxyError::Tunnel(format!(
+            "Failed to read public key {}: {e}",
+            pub_path.display()
+        ))
+    })?;
+    let pub_key = pub_key.trim();
+    if pub_key.is_empty() || pub_key.contains('\n') || pub_key.contains('\r') {
+        return Err(ProxyError::Tunnel(
+            "SSH public key is empty or malformed".into(),
+        ));
+    }
+    let q_key = pub_key.replace('\'', "'\\''");
+    Ok(format!(
+        "umask 077 && mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && \
+         chmod 600 ~/.ssh/authorized_keys && {{ grep -qxF -- '{q_key}' ~/.ssh/authorized_keys || \
+         printf '\\n%s\\n' '{q_key}' >> ~/.ssh/authorized_keys; }}"
+    ))
+}
+
+/// Automatically push `~/.ssh/id_ed25519_la.pub` to the VPS `authorized_keys` non-interactively
+/// using a saved SSH password served over AgDeck's one-shot local `SSH_ASKPASS` named pipe.
+pub fn push_ssh_pubkey_with_password(exit: &ExitProfile, password: &str) -> Result<()> {
+    let host = exit.normalized_host();
+    validate_ssh_user(&exit.user)?;
+    validate_ssh_host(&host)?;
+    let remote_cmd = build_pubkey_install_remote_cmd()?;
+    let ssh_exe = find_ssh_exe().ok_or_else(|| ProxyError::Tunnel("ssh.exe not found".into()))?;
+
+    let askpass = AskpassServerGuard::start(password, 2)?;
+    let mut cmd = Command::new(ssh_exe);
+    cmd.args([
+        "-T",
+        "-p",
+        &exit.port.to_string(),
+        "-o",
+        "BatchMode=no",
+        "-o",
+        "NumberOfPasswordPrompts=1",
+        "-o",
+        "PubkeyAuthentication=no",
+        "-o",
+        "PreferredAuthentications=password,keyboard-interactive",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+        "-o",
+        "ClearAllForwardings=yes",
+        "-o",
+        "ConnectTimeout=12",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "--",
+        &format!("{}@{}", exit.user, host),
+        &remote_cmd,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    askpass.apply_to_command(&mut cmd);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let out = cmd.output()?;
+    drop(askpass);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(ProxyError::Tunnel(if stderr.is_empty() {
+            format!("Automated SSH public key push exited with {}", out.status)
+        } else {
+            format!("Automated SSH public key push failed: {stderr}")
+        }));
     }
     Ok(())
 }
@@ -656,13 +722,15 @@ pub fn stop_all_managed_tunnels(paths: &AppPaths, except_port: Option<u16>) -> R
     Ok(stopped_ports)
 }
 
-/// Start (or verify/self-heal) the active exit and return the verified direct exit IP.
+/// Start (or verify/self-heal) the active exit and return `(verified_direct_ip, tunnel_logs)`.
 pub fn start_and_verify_exit(
     paths: &AppPaths,
     exit: &ExitProfile,
     socks_pass: Option<&str>,
-) -> Result<String> {
-    validate_exit_preconditions(exit)?;
+    ssh_pass: Option<&str>,
+) -> Result<(String, Vec<String>)> {
+    let has_ssh_pass = ssh_pass.is_some_and(|s| !s.is_empty());
+    validate_exit_preconditions(exit, has_ssh_pass)?;
     match exit.mode {
         ExitMode::Socks5 => {
             let host = exit.normalized_host();
@@ -672,14 +740,15 @@ pub fn start_and_verify_exit(
                     host, exit.port
                 )));
             }
-            probe_direct_exit_ip_detailed(exit, socks_pass, 8).map_err(|detail| {
+            let ip = probe_direct_exit_ip_detailed(exit, socks_pass, 8).map_err(|detail| {
                 ProxyError::Tunnel(format!(
                     "SOCKS5 port {}:{} is open, but exit IP probe failed ({detail})",
                     host, exit.port
                 ))
-            })
+            })?;
+            Ok((ip, Vec::new()))
         }
-        ExitMode::Ssh => start_and_verify_ssh_tunnel(paths, exit),
+        ExitMode::Ssh => start_and_verify_ssh_tunnel(paths, exit, ssh_pass),
     }
 }
 
@@ -690,28 +759,23 @@ pub fn start_and_verify_exit(
 /// from ever listening!
 pub(crate) fn build_ssh_tunnel_args(
     ssh_log: &Path,
-    key_path: &Path,
+    key_path: Option<&Path>,
     exit: &ExitProfile,
     host: &str,
+    use_password_askpass: bool,
 ) -> Vec<std::ffi::OsString> {
-    vec![
+    let mut args: Vec<std::ffi::OsString> = vec![
         "-NT".into(),
         "-E".into(),
         ssh_log.as_os_str().to_os_string(),
-        "-o".into(),
-        "IdentitiesOnly=yes".into(),
         "-o".into(),
         "ControlMaster=no".into(),
         "-o".into(),
         "ControlPath=none".into(),
         "-D".into(),
         format!("127.0.0.1:{}", exit.local_port).into(),
-        "-i".into(),
-        key_path.as_os_str().to_os_string(),
         "-p".into(),
         exit.port.to_string().into(),
-        "-o".into(),
-        "BatchMode=yes".into(),
         "-o".into(),
         "ExitOnForwardFailure=yes".into(),
         "-o".into(),
@@ -722,12 +786,34 @@ pub(crate) fn build_ssh_tunnel_args(
         "ServerAliveCountMax=3".into(),
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
-        "--".into(),
-        format!("{}@{}", exit.user, host).into(),
-    ]
+    ];
+    if let Some(kp) = key_path {
+        args.push("-o".into());
+        args.push("IdentitiesOnly=yes".into());
+        args.push("-i".into());
+        args.push(kp.as_os_str().to_os_string());
+    }
+    if use_password_askpass {
+        args.push("-o".into());
+        args.push("BatchMode=no".into());
+        args.push("-o".into());
+        args.push("NumberOfPasswordPrompts=1".into());
+        args.push("-o".into());
+        args.push("PreferredAuthentications=publickey,password,keyboard-interactive".into());
+    } else {
+        args.push("-o".into());
+        args.push("BatchMode=yes".into());
+    }
+    args.push("--".into());
+    args.push(format!("{}@{}", exit.user, host).into());
+    args
 }
 
-fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<String> {
+fn start_and_verify_ssh_tunnel(
+    paths: &AppPaths,
+    exit: &ExitProfile,
+    ssh_pass: Option<&str>,
+) -> Result<(String, Vec<String>)> {
     let host = exit.normalized_host();
     validate_ssh_user(&exit.user)?;
     validate_ssh_host(&host)?;
@@ -751,34 +837,124 @@ fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<S
             && existing.user == exit.user
             && let Ok(ip) = probe_direct_exit_ip_detailed(exit, None, 8)
         {
-            return Ok(ip);
+            return Ok((ip, Vec::new()));
         }
         // Managed tunnel is stale or belongs to a different exit -> rebuild cleanly.
         stop_ssh_tunnel(paths, exit.local_port)?;
     }
 
-    let key_path = AppPaths::ssh_key_path()?;
-    if !key_path.is_file() {
-        return Err(ProxyError::Tunnel(format!(
-            "SSH private key not found at {}; initialize SSH key first",
-            key_path.display()
-        )));
-    }
     let ssh_exe = find_ssh_exe().ok_or_else(|| {
         ProxyError::Tunnel("ssh.exe not found (install Git for Windows or OpenSSH Client)".into())
     })?;
+    let ssh_pass_opt = ssh_pass.filter(|s| !s.is_empty());
+    let mut logs = Vec::new();
 
+    // Auto-bootstrap Ed25519 keypair when possible; when a saved SSH password exists, automatically
+    // authorize the public key on first connect so subsequent connections are instant & passwordless,
+    // and fall back cleanly to SSH_ASKPASS password authentication if pubkey auth is disallowed.
+    let key_path_opt = match ensure_ssh_keypair() {
+        Ok(kp) => Some(kp),
+        Err(e) if ssh_pass_opt.is_some() => {
+            logs.push(format!(
+                "[WARN] Ed25519 keygen unavailable ({e}); using automated SSH password login"
+            ));
+            None
+        }
+        Err(e) => return Err(e),
+    };
+
+    let tunnel_password: Option<&str> = match ssh_pass_opt {
+        None => None,
+        Some(pw) => {
+            let key_already_ok =
+                key_path_opt.is_some() && test_ssh_key_login(exit).unwrap_or(false);
+            if key_already_ok {
+                logs.push(
+                    "SSH Ed25519 key already authorized on VPS; opening passwordless tunnel".into(),
+                );
+                None
+            } else if key_path_opt.is_some() {
+                match push_ssh_pubkey_with_password(exit, pw) {
+                    Ok(()) => {
+                        if test_ssh_key_login(exit).unwrap_or(false) {
+                            logs.push(
+                                "[OK] Auto-authorized Ed25519 SSH key on VPS; future connects will be passwordless"
+                                    .into(),
+                            );
+                            None
+                        } else {
+                            logs.push(
+                                "[WARN] Public key pushed but VPS still requires password auth; opening automated SSH_ASKPASS tunnel"
+                                    .into(),
+                            );
+                            Some(pw)
+                        }
+                    }
+                    Err(push_err) => {
+                        let low = push_err.to_string().to_ascii_lowercase();
+                        if low.contains("permission denied") || low.contains("authentication fail")
+                        {
+                            return Err(ProxyError::Tunnel(format!(
+                                "SSH password authentication failed (Permission denied) for {}@{}:{} — please verify username and password. ({push_err})",
+                                exit.user, host, exit.port
+                            )));
+                        }
+                        logs.push(format!(
+                            "[WARN] Auto key-push skipped ({push_err}); falling back to automated SSH_ASKPASS tunnel"
+                        ));
+                        Some(pw)
+                    }
+                }
+            } else {
+                Some(pw)
+            }
+        }
+    };
+
+    let ip = spawn_and_wait_ssh_tunnel(
+        paths,
+        exit,
+        &host,
+        &ssh_exe,
+        key_path_opt.as_deref(),
+        tunnel_password,
+    )?;
+    Ok((ip, logs))
+}
+
+fn spawn_and_wait_ssh_tunnel(
+    paths: &AppPaths,
+    exit: &ExitProfile,
+    host: &str,
+    ssh_exe: &Path,
+    key_path: Option<&Path>,
+    password_for_tunnel: Option<&str>,
+) -> Result<String> {
     paths.ensure_dirs()?;
     let ssh_log = paths
         .logs_dir()
         .join(format!("ssh-{}.log", exit.local_port));
     let _ = fs::remove_file(&ssh_log);
 
-    let mut cmd = Command::new(&ssh_exe);
-    cmd.args(build_ssh_tunnel_args(&ssh_log, &key_path, exit, &host))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    let askpass_guard = match password_for_tunnel {
+        Some(pw) => Some(AskpassServerGuard::start(pw, 2)?),
+        None => None,
+    };
+
+    let mut cmd = Command::new(ssh_exe);
+    cmd.args(build_ssh_tunnel_args(
+        &ssh_log,
+        key_path,
+        exit,
+        host,
+        askpass_guard.is_some(),
+    ))
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    if let Some(ref guard) = askpass_guard {
+        guard.apply_to_command(&mut cmd);
+    }
 
     #[cfg(windows)]
     {
@@ -791,17 +967,28 @@ fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<S
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
 
-    // Wait up to ~15.2s (> ConnectTimeout=10s) so slow handshakes complete and real connect failures
-    // finish writing diagnostic errors to `ssh-<port>.log` before we time out.
+    // Wait up to ~15.2s (> ConnectTimeout=10s) while keeping `askpass_guard` alive during handshake
+    // so slow handshakes complete and real connect failures finish writing `ssh-<port>.log`.
     for _ in 0..38 {
         if let Ok(Some(status)) = child.try_wait() {
+            drop(askpass_guard);
             let tail = read_log_tail(&ssh_log);
+            let hint = if tail.to_ascii_lowercase().contains("permission denied") {
+                if password_for_tunnel.is_some() {
+                    " (SSH password rejected — verify username/password)"
+                } else {
+                    " (SSH key not authorized — edit exit to enter SSH password for auto-setup, or run `agdeck exit init-ssh-key --push`)"
+                }
+            } else {
+                ""
+            };
             return Err(ProxyError::Tunnel(format!(
-                "SSH exited early ({status}). {tail}"
+                "SSH exited early ({status}){hint}. {tail}"
             )));
         }
         let owners = local_listener_pids(exit.local_port);
         if !owners.is_empty() {
+            drop(askpass_guard);
             if !owners.contains(&child_pid) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -843,7 +1030,7 @@ fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<S
                     pid: child_pid,
                     creation_ticks: ticks,
                     exit_id: exit.id.clone(),
-                    host,
+                    host: host.to_string(),
                     port: exit.port,
                     user: exit.user.clone(),
                     local_port: exit.local_port,
@@ -858,6 +1045,7 @@ fn start_and_verify_ssh_tunnel(paths: &AppPaths, exit: &ExitProfile) -> Result<S
         std::thread::sleep(Duration::from_millis(400));
     }
 
+    drop(askpass_guard);
     let _ = child.kill();
     let _ = child.wait();
     let tail = read_log_tail(&ssh_log);

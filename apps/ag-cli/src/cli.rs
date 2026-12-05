@@ -227,7 +227,7 @@ pub enum ExitCmd {
     List,
     /// Switch active exit profile
     Use { id_or_name: String },
-    /// Add or update an SSH VPS exit profile
+    /// Add or update an SSH VPS exit profile (optional password stored encrypted via DPAPI for automated key-push & login)
     AddSsh {
         #[arg(long)]
         id: String,
@@ -241,6 +241,12 @@ pub enum ExitCmd {
         user: String,
         #[arg(long, default_value_t = 17891)]
         local_port: u16,
+        /// Prompt without echo for an optional SSH password (or pass via AGDECK_SSH_PASS env var)
+        #[arg(long)]
+        with_password: bool,
+        /// Explicitly clear any saved SSH password for this profile
+        #[arg(long)]
+        clear_pass: bool,
     },
     /// Add or update a SOCKS5 exit profile (password stored encrypted via DPAPI; omit --pass to prompt or clear with --clear-pass)
     AddSocks5 {
