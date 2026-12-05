@@ -15,8 +15,24 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Calibrated official Antigravity Hub egress User-Agent (aligned with Antigravity-Manager baseline).
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const DEFAULT_HUB_USER_AGENT: &str =
+    "antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=arm64; cl=1026637980)";
+#[cfg(all(windows, not(target_arch = "aarch64")))]
 pub const DEFAULT_HUB_USER_AGENT: &str =
     "antigravity/hub/2.34.0 (aidev_client; os_type=windows; arch=amd64; cl=1026637980)";
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub const DEFAULT_HUB_USER_AGENT: &str =
+    "antigravity/hub/2.34.0 (aidev_client; os_type=macos; arch=arm64; cl=1026637980)";
+#[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+pub const DEFAULT_HUB_USER_AGENT: &str =
+    "antigravity/hub/2.34.0 (aidev_client; os_type=macos; arch=amd64; cl=1026637980)";
+#[cfg(all(unix, not(target_os = "macos"), target_arch = "aarch64"))]
+pub const DEFAULT_HUB_USER_AGENT: &str =
+    "antigravity/hub/2.34.0 (aidev_client; os_type=linux; arch=arm64; cl=1026637980)";
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "aarch64")))]
+pub const DEFAULT_HUB_USER_AGENT: &str =
+    "antigravity/hub/2.34.0 (aidev_client; os_type=linux; arch=amd64; cl=1026637980)";
 
 const LOAD_CODE_ASSIST_ENDPOINTS: [&str; 3] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",

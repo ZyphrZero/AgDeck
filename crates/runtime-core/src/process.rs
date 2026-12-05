@@ -59,8 +59,24 @@ pub(crate) fn path_matches_dir_or_file(
     if p_low == e_low {
         return true;
     }
-    if let Some(dir) = exp.parent() {
-        let d_low = normalize_win_path(dir);
+    if let Some(parent) = exp.parent() {
+        // On macOS `.app` bundles (`.../Contents/MacOS/Antigravity`), `language_server` lives
+        // under sibling `.../Contents/Resources/bin/`, so scope to `Contents/` when present.
+        let scope_dir = if parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("MacOS"))
+            && parent
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("Contents"))
+        {
+            parent.parent().unwrap_or(parent)
+        } else {
+            parent
+        };
+        let d_low = normalize_win_path(scope_dir);
         if !d_low.is_empty() && (p_low == d_low || p_low.starts_with(&format!("{d_low}\\"))) {
             return true;
         }
@@ -92,11 +108,13 @@ pub fn find_app_language_server_pids(app_exe: Option<&Path>) -> Vec<u32> {
 
 /// Return PIDs in the current session for Antigravity IDE matching `ide_exe` (supports both `Antigravity IDE.exe` and `Antigravity.exe` under IDE dir).
 pub fn find_ide_pids(ide_exe: Option<&Path>) -> Vec<u32> {
-    let mut names = vec!["Antigravity IDE"];
+    let mut names = vec!["Antigravity IDE", "antigravity-ide"];
     if ide_exe
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("Antigravity.exe"))
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("Antigravity.exe") || n.eq_ignore_ascii_case("Antigravity")
+        })
     {
         names.push("Antigravity");
     }
@@ -167,6 +185,10 @@ pub fn stop_pids_graceful(
     #[cfg(windows)]
     for pid in gui_pids {
         let _ = send_taskkill_pid(pid, false);
+    }
+    #[cfg(unix)]
+    for pid in gui_pids {
+        let _ = proxy_core::win_tcp::kill_pid_graceful(pid);
     }
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     while Instant::now() < deadline {

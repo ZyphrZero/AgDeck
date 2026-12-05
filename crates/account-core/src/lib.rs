@@ -61,7 +61,7 @@ pub struct WriteCredentialsOptions {
 impl Default for WriteCredentialsOptions {
     fn default() -> Self {
         Self {
-            write_keyring: cfg!(windows),
+            write_keyring: true,
             write_files: true,
             write_vscdb: true,
             write_device: true,
@@ -123,22 +123,33 @@ pub fn apply_account_credentials_with_roots(
         None
     };
 
+    let mut keyring_written = false;
     if opts.write_keyring {
         let (payload, trimmed_optional) = build_keyring_payload_bounded(acc);
         if trimmed_optional {
             warnings.push(
-                "Trimmed optional fields (id_token / ephemeral access_token) from Windows Credential Manager entry to stay within 2560-byte OS limit."
+                "Trimmed optional fields (id_token / ephemeral access_token) from OS keyring entry to stay within 2560-byte limit."
                     .into(),
             );
         }
-        write_windows_credential(KEYRING_TARGET, KEYRING_USER, &payload)?;
+        match write_windows_credential(KEYRING_TARGET, KEYRING_USER, &payload) {
+            Ok(()) => {
+                keyring_written = true;
+            }
+            Err(err) if !cfg!(windows) && (opts.write_files || opts.write_vscdb) => {
+                warnings.push(format!(
+                    "OS keyring sync skipped ({err}); credentials will still be synchronized via ~/.gemini/* and state.vscdb."
+                ));
+            }
+            Err(err) => return Err(err),
+        }
     }
     let files_written = if opts.write_files {
         match write_gemini_files(acc, None) {
             Ok(written) => written,
             Err(err) => {
                 // Roll back Keyring from the backup we just captured to avoid split-brain state.
-                if opts.write_keyring
+                if keyring_written
                     && let Some(ref bak) = backup_file
                     && let Ok(prev_raw) = read_keyring_backup_raw(bak)
                 {
@@ -172,7 +183,7 @@ pub fn apply_account_credentials_with_roots(
 
     Ok(WriteCredentialsReport {
         backup_file,
-        keyring_written: opts.write_keyring,
+        keyring_written,
         files_written,
         vscdb_written,
         storage_written,

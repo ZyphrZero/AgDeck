@@ -119,22 +119,280 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-const NON_WIN_TAG: &[u8; 8] = b"AGPLAIN0";
+const NON_WIN_LEGACY_TAG: &[u8; 8] = b"AGPLAIN0";
+#[cfg(not(windows))]
+const NON_WIN_GCM_TAG: &[u8; 8] = b"AGLOCL01";
+#[cfg(not(windows))]
+const UNIX_VAULT_SERVICE: &str = "com.zyphrzero.agdeck.vault";
+#[cfg(not(windows))]
+const UNIX_VAULT_ACCOUNT: &str = "master-key";
+
+#[cfg(not(windows))]
+fn encode_hex_bytes(bytes: &[u8]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Zeroizing::new(s)
+}
+
+#[cfg(not(windows))]
+fn decode_hex_32(raw: &str) -> Option<Zeroizing<[u8; 32]>> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.is_ascii() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Zeroizing::new([0u8; 32]);
+    for i in 0..32 {
+        let hi = (bytes[i * 2] as char).to_digit(16)? as u8;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)? as u8;
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+#[cfg(target_os = "macos")]
+fn try_read_os_master_key() -> Option<Zeroizing<[u8; 32]>> {
+    if std::env::var_os("AGDECK_DISABLE_OS_KEYRING").is_some() {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            UNIX_VAULT_SERVICE,
+            "-a",
+            UNIX_VAULT_ACCOUNT,
+            "-w",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = Zeroizing::new(String::from_utf8(out.stdout).ok()?);
+    decode_hex_32(&text)
+}
+
+#[cfg(target_os = "macos")]
+fn try_store_os_master_key(key: &[u8; 32]) -> bool {
+    use std::io::Write;
+    if std::env::var_os("AGDECK_DISABLE_OS_KEYRING").is_some() {
+        return false;
+    }
+    let hex = encode_hex_bytes(key);
+    let script = Zeroizing::new(format!(
+        "add-generic-password -U -s \"{UNIX_VAULT_SERVICE}\" -a \"{UNIX_VAULT_ACCOUNT}\" -w \"{}\"\n",
+        hex.as_str()
+    ));
+    let Ok(mut child) = std::process::Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(script.as_bytes()).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn try_read_os_master_key() -> Option<Zeroizing<[u8; 32]>> {
+    if std::env::var_os("AGDECK_DISABLE_OS_KEYRING").is_some()
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+    {
+        return None;
+    }
+    let out = std::process::Command::new("secret-tool")
+        .args([
+            "lookup",
+            "service",
+            UNIX_VAULT_SERVICE,
+            "account",
+            UNIX_VAULT_ACCOUNT,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = Zeroizing::new(String::from_utf8(out.stdout).ok()?);
+    decode_hex_32(&text)
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+fn try_store_os_master_key(key: &[u8; 32]) -> bool {
+    use std::io::Write;
+    if std::env::var_os("AGDECK_DISABLE_OS_KEYRING").is_some()
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+    {
+        return false;
+    }
+    let hex = encode_hex_bytes(key);
+    let Ok(mut child) = std::process::Command::new("secret-tool")
+        .args([
+            "store",
+            "--label=AgDeck Local Vault Key",
+            "service",
+            UNIX_VAULT_SERVICE,
+            "account",
+            UNIX_VAULT_ACCOUNT,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && stdin.write_all(hex.as_bytes()).is_err()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+#[cfg(not(windows))]
+fn unix_fallback_keyfile_path() -> Result<std::path::PathBuf> {
+    let paths = AppPaths::resolve(None)?;
+    Ok(paths.root().join(".master.key"))
+}
+
+#[cfg(not(windows))]
+fn load_or_create_unix_master_key() -> Result<Zeroizing<[u8; 32]>> {
+    use std::io::Write;
+    use std::sync::OnceLock;
+
+    static CACHED_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+    if let Some(existing) = CACHED_KEY.get() {
+        return Ok(Zeroizing::new(*existing));
+    }
+
+    // 1. Check OS Keychain / Freedesktop Secret Service first.
+    if let Some(k) = try_read_os_master_key() {
+        let _ = CACHED_KEY.set(*k);
+        return Ok(k);
+    }
+
+    // 2. Check existing 0o600 local keyfile fallback (used on headless Linux / locked CI keychain).
+    let keyfile = unix_fallback_keyfile_path()?;
+    if let Ok(raw) = fs::read_to_string(&keyfile)
+        && let Some(k) = decode_hex_32(&raw)
+    {
+        let _ = CACHED_KEY.set(*k);
+        return Ok(k);
+    }
+
+    // 3. Generate a fresh 256-bit random master key and persist atomically.
+    let rng = SystemRandom::new();
+    let mut fresh = Zeroizing::new([0u8; 32]);
+    rng.fill(&mut *fresh)
+        .map_err(|_| AppError::Crypto("CSPRNG failure generating local vault key".into()))?;
+
+    if try_store_os_master_key(&fresh) {
+        let _ = CACHED_KEY.set(*fresh);
+        return Ok(fresh);
+    }
+
+    if let Some(parent) = keyfile.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let hex = encode_hex_bytes(&fresh);
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&keyfile) {
+        Ok(mut f) => {
+            f.write_all(hex.as_bytes())?;
+            f.sync_all()?;
+            let _ = CACHED_KEY.set(*fresh);
+            Ok(fresh)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let raw = fs::read_to_string(&keyfile)?;
+            let k = decode_hex_32(&raw)
+                .ok_or_else(|| AppError::Crypto("Corrupted local vault keyfile".into()))?;
+            let _ = CACHED_KEY.set(*k);
+            Ok(k)
+        }
+        Err(e) => Err(AppError::Io(e)),
+    }
+}
 
 #[cfg(not(windows))]
 pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(NON_WIN_TAG.len() + plaintext.len());
-    out.extend_from_slice(NON_WIN_TAG);
-    out.extend_from_slice(plaintext);
+    let master = load_or_create_unix_master_key()?;
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| AppError::Crypto("CSPRNG failure generating local vault nonce".into()))?;
+
+    let unbound = UnboundKey::new(&AES_256_GCM, &*master)
+        .map_err(|_| AppError::Crypto("AES-256-GCM key setup failed".into()))?;
+    let key = LessSafeKey::new(unbound);
+
+    let mut header = Vec::with_capacity(NON_WIN_GCM_TAG.len() + NONCE_LEN);
+    header.extend_from_slice(NON_WIN_GCM_TAG);
+    header.extend_from_slice(&nonce_bytes);
+
+    let mut in_out = plaintext.to_vec();
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    key.seal_in_place_append_tag(nonce, Aad::from(&header), &mut in_out)
+        .map_err(|_| AppError::Crypto("AES-256-GCM seal failed for local vault".into()))?;
+
+    let mut out = header;
+    out.extend_from_slice(&in_out);
     Ok(out)
 }
 
 #[cfg(not(windows))]
 pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
-    ciphertext
-        .strip_prefix(NON_WIN_TAG)
-        .map(|s| s.to_vec())
-        .ok_or_else(|| AppError::Crypto("Invalid local vault envelope".into()))
+    if let Some(legacy) = ciphertext.strip_prefix(NON_WIN_LEGACY_TAG) {
+        return Ok(legacy.to_vec());
+    }
+    let header_len = NON_WIN_GCM_TAG.len() + NONCE_LEN;
+    if ciphertext.len() < header_len + AES_256_GCM.tag_len()
+        || &ciphertext[..NON_WIN_GCM_TAG.len()] != NON_WIN_GCM_TAG
+    {
+        return Err(AppError::Crypto("Invalid local vault envelope".into()));
+    }
+    let master = load_or_create_unix_master_key()?;
+    let header = &ciphertext[..header_len];
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    nonce_bytes.copy_from_slice(&ciphertext[NON_WIN_GCM_TAG.len()..header_len]);
+
+    let unbound = UnboundKey::new(&AES_256_GCM, &*master)
+        .map_err(|_| AppError::Crypto("AES-256-GCM key setup failed".into()))?;
+    let key = LessSafeKey::new(unbound);
+
+    let mut buf = Zeroizing::new(ciphertext[header_len..].to_vec());
+    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+    let plain = key
+        .open_in_place(nonce, Aad::from(header), &mut buf)
+        .map_err(|_| AppError::Crypto("Failed to decrypt local vault envelope".into()))?;
+    Ok(plain.to_vec())
 }
 
 /// Encrypt a cross-PC migration bundle with PBKDF2-HMAC-SHA256 (600,000 iters) + AES-256-GCM.

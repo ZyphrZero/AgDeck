@@ -22,6 +22,17 @@ fn pipe_path_for_token(token: &str) -> String {
     format!(r"\\.\pipe\agdeck-askpass-{token}")
 }
 
+#[cfg(unix)]
+fn unix_askpass_dir() -> PathBuf {
+    let uid = unsafe { libc::getuid() };
+    PathBuf::from(format!("/tmp/agdeck-ap-{uid}"))
+}
+
+#[cfg(unix)]
+fn unix_socket_path_for_token(token: &str) -> PathBuf {
+    unix_askpass_dir().join(format!("s-{token}.sock"))
+}
+
 /// Guard against ever feeding a saved password into an OpenSSH host-key / MITM confirmation prompt.
 pub fn should_emit_password_for_prompt(prompt: Option<&str>) -> bool {
     let Some(p) = prompt.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -96,11 +107,25 @@ fn read_password_from_pipe(token: &str) -> std::io::Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text))
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn read_password_from_pipe(token: &str) -> std::io::Result<Zeroizing<String>> {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    let sock_path = unix_socket_path_for_token(token);
+    let mut stream = UnixStream::connect(&sock_path)?;
+    let mut raw = Zeroizing::new(Vec::new());
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8(raw.to_vec())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(Zeroizing::new(text))
+}
+
+#[cfg(not(any(windows, unix)))]
 fn read_password_from_pipe(_token: &str) -> std::io::Result<Zeroizing<String>> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "SSH_ASKPASS named pipe helper is only supported on Windows",
+        "SSH_ASKPASS helper is not supported on this platform",
     ))
 }
 
@@ -116,6 +141,8 @@ pub struct AskpassServerGuard {
     done: Arc<AtomicBool>,
     #[cfg(windows)]
     pipe_name: String,
+    #[cfg(unix)]
+    socket_path: PathBuf,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -241,11 +268,83 @@ impl AskpassServerGuard {
                 thread: Some(thread),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            use std::net::Shutdown;
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::UnixListener;
+
+            let dir = unix_askpass_dir();
+            if let Ok(meta) = std::fs::symlink_metadata(&dir)
+                && meta.file_type().is_symlink()
+            {
+                return Err(ProxyError::Tunnel(format!(
+                    "Refusing to use symlinked SSH_ASKPASS socket dir: {}",
+                    dir.display()
+                )));
+            }
+            std::fs::create_dir_all(&dir)?;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+
+            let token = uuid::Uuid::new_v4().simple().to_string();
+            let socket_path = unix_socket_path_for_token(&token);
+            let _ = std::fs::remove_file(&socket_path);
+
+            let listener = UnixListener::bind(&socket_path).map_err(|e| {
+                ProxyError::Tunnel(format!(
+                    "Failed to bind SSH_ASKPASS unix socket {}: {e}",
+                    socket_path.display()
+                ))
+            })?;
+            if let Err(e) =
+                std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&socket_path);
+                return Err(ProxyError::Io(e));
+            }
+
+            let secret = Zeroizing::new(password.to_string());
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_bg = Arc::clone(&done);
+            let uses = max_uses.max(1);
+            let bg_sock = socket_path.clone();
+
+            let thread = std::thread::spawn(move || {
+                let _mark_done = DoneOnDrop(done_bg);
+                let mut remaining = uses;
+                while remaining > 0 && !stop_bg.load(Ordering::Acquire) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = stream.write_all(secret.as_bytes());
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(Shutdown::Both);
+                    remaining -= 1;
+                }
+                drop(listener);
+                let _ = std::fs::remove_file(&bg_sock);
+                drop(secret);
+            });
+
+            Ok(Self {
+                token,
+                helper_exe,
+                stop,
+                done,
+                socket_path,
+                thread: Some(thread),
+            })
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = (password, max_uses, helper_exe);
             Err(ProxyError::Tunnel(
-                "Automated SSH password ASKPASS pipe is only supported on Windows".into(),
+                "Automated SSH password ASKPASS helper is not supported on this platform".into(),
             ))
         }
     }
@@ -281,8 +380,26 @@ impl Drop for AskpassServerGuard {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            for _ in 0..100 {
+                if self.done.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = UnixStream::connect(&self.socket_path);
+                if self.done.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
+        }
+        #[cfg(unix)]
+        {
+            let _ = std::fs::remove_file(&self.socket_path);
         }
     }
 }
@@ -308,7 +425,7 @@ mod tests {
         )));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn named_pipe_serves_password_once_and_shuts_down_cleanly_on_drop() {
         let guard = AskpassServerGuard::start("p@ssw0rd!测试", 1).unwrap();

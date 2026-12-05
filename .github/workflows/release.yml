@@ -11,7 +11,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -30,34 +34,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --workspace
-      - name: Package Windows bundle
+      - name: Package Windows single-entry bundle
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist/agdeck-windows-x64 | Out-Null
+          New-Item -ItemType Directory -Force -Path dist/agdeck-windows-x64/bin | Out-Null
           Copy-Item target/release/agdeck.exe dist/agdeck-windows-x64/
-          Copy-Item target/release/agdeck-tray.exe dist/agdeck-windows-x64/
-          Copy-Item target/release/ag-patcher.exe dist/agdeck-windows-x64/
+          Copy-Item target/release/agdeck-tray.exe dist/agdeck-windows-x64/bin/
+          Copy-Item target/release/ag-patcher.exe dist/agdeck-windows-x64/bin/
           Copy-Item LICENSE, README.md, README_EN.md dist/agdeck-windows-x64/
           Compress-Archive -Path dist/agdeck-windows-x64/* -DestinationPath dist/agdeck-windows-x64.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-x64
+          name: agdeck-windows-x64
           path: dist/agdeck-windows-x64.zip
 
-  build-patcher-posix:
+  build-posix:
     needs: [verify]
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            artifact: ag-patcher-linux-x64
+            bundle: agdeck-linux-x64
+            patcher: ag-patcher-linux-x64
           - os: macos-latest
             target: aarch64-apple-darwin
-            artifact: ag-patcher-macos-arm64
+            bundle: agdeck-macos-arm64
+            patcher: ag-patcher-macos-arm64
           - os: macos-latest
             target: x86_64-apple-darwin
-            artifact: ag-patcher-macos-x64
+            bundle: agdeck-macos-x64
+            patcher: ag-patcher-macos-x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -66,25 +74,32 @@ jobs:
           components: clippy
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -p app-core -p patcher-core -p ag-patcher-cli --target ${{ matrix.target }} --all-targets -- -D warnings
-      - name: Run native POSIX unit tests
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo test -p app-core -p patcher-core -p ag-patcher-cli
-      - run: cargo build --release -p ag-patcher-cli --target ${{ matrix.target }}
-      - name: Package POSIX tar.gz bundle (GPL-3.0)
+      - run: cargo clippy --workspace --target ${{ matrix.target }} --all-targets -- -D warnings
+      - run: cargo build --release --workspace --target ${{ matrix.target }}
+      - name: Package full POSIX single-entry bundle & standalone patcher (GPL-3.0)
         run: |
-          mkdir -p "dist/${{ matrix.artifact }}"
-          cp "target/${{ matrix.target }}/release/ag-patcher" "dist/${{ matrix.artifact }}/ag-patcher"
-          chmod +x "dist/${{ matrix.artifact }}/ag-patcher"
-          cp LICENSE README.md README_EN.md "dist/${{ matrix.artifact }}/"
-          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
+          mkdir -p "dist/${{ matrix.bundle }}/bin"
+          cp "target/${{ matrix.target }}/release/agdeck" "dist/${{ matrix.bundle }}/agdeck"
+          cp "target/${{ matrix.target }}/release/agdeck-tray" "dist/${{ matrix.bundle }}/bin/agdeck-tray"
+          cp "target/${{ matrix.target }}/release/ag-patcher" "dist/${{ matrix.bundle }}/bin/ag-patcher"
+          chmod +x "dist/${{ matrix.bundle }}/agdeck" "dist/${{ matrix.bundle }}/bin/agdeck-tray" "dist/${{ matrix.bundle }}/bin/ag-patcher"
+          cp LICENSE README.md README_EN.md "dist/${{ matrix.bundle }}/"
+          tar -czf "dist/${{ matrix.bundle }}.tar.gz" -C dist "${{ matrix.bundle }}"
+
+          mkdir -p "dist/${{ matrix.patcher }}"
+          cp "target/${{ matrix.target }}/release/ag-patcher" "dist/${{ matrix.patcher }}/ag-patcher"
+          chmod +x "dist/${{ matrix.patcher }}/ag-patcher"
+          cp LICENSE README.md README_EN.md "dist/${{ matrix.patcher }}/"
+          tar -czf "dist/${{ matrix.patcher }}.tar.gz" -C dist "${{ matrix.patcher }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.tar.gz
+          name: ${{ matrix.bundle }}
+          path: |
+            dist/${{ matrix.bundle }}.tar.gz
+            dist/${{ matrix.patcher }}.tar.gz
 
   publish:
-    needs: [build-windows, build-patcher-posix]
+    needs: [build-windows, build-posix]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:

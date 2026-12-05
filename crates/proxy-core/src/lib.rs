@@ -615,8 +615,8 @@ rules:
         let port = listener.local_addr().unwrap().port();
         let occupiers = inspect_port_occupiers(port);
         #[cfg(windows)]
-        {
-            assert!(!occupiers.is_empty());
+        assert!(!occupiers.is_empty());
+        if !occupiers.is_empty() {
             assert!(occupiers.iter().all(|o| !o.is_ssh));
             assert!(stop_external_ssh_on_port(port).is_err());
         }

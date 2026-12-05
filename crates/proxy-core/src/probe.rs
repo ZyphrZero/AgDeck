@@ -505,18 +505,35 @@ pub fn run_local_proxy_probes(mixed_port: u16) -> ProbeSummary {
 }
 
 pub fn find_git_bash() -> Option<PathBuf> {
-    let mut cands = vec![
-        PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"),
-        PathBuf::from(r"D:\Program Files\Git\bin\bash.exe"),
-        PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe"),
-        PathBuf::from(r"D:\Program Files\Git\usr\bin\bash.exe"),
-    ];
-    if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        cands.push(PathBuf::from(&la).join(r"Programs\Git\bin\bash.exe"));
-        cands.push(PathBuf::from(&la).join(r"Programs\Git\usr\bin\bash.exe"));
+    #[cfg(windows)]
+    {
+        let mut cands = vec![
+            PathBuf::from(r"C:\Program Files\Git\bin\bash.exe"),
+            PathBuf::from(r"D:\Program Files\Git\bin\bash.exe"),
+            PathBuf::from(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            PathBuf::from(r"D:\Program Files\Git\usr\bin\bash.exe"),
+        ];
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            cands.push(PathBuf::from(&la).join(r"Programs\Git\bin\bash.exe"));
+            cands.push(PathBuf::from(&la).join(r"Programs\Git\usr\bin\bash.exe"));
+        }
+        if let Some(hit) = cands.into_iter().find(|p| p.is_file()) {
+            return Some(hit);
+        }
     }
-    if let Some(hit) = cands.into_iter().find(|p| p.is_file()) {
-        return Some(hit);
+    #[cfg(not(windows))]
+    {
+        for p in [
+            "/opt/homebrew/bin/bash",
+            "/usr/local/bin/bash",
+            "/usr/bin/bash",
+            "/bin/bash",
+        ] {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
     }
     // Fallback: locate via PATH (Git's bash.exe or sibling of git.exe), skipping WSL bash stubs.
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -532,14 +549,16 @@ pub fn find_git_bash() -> Option<PathBuf> {
                     return Some(b);
                 }
             }
-            let g = dir.join("git.exe");
-            if g.is_file()
-                && let Some(root) = dir.parent()
-            {
-                for rel in [r"bin\bash.exe", r"usr\bin\bash.exe"] {
-                    let cand = root.join(rel);
-                    if cand.is_file() {
-                        return Some(cand);
+            if cfg!(windows) {
+                let g = dir.join("git.exe");
+                if g.is_file()
+                    && let Some(root) = dir.parent()
+                {
+                    for rel in [r"bin\bash.exe", r"usr\bin\bash.exe"] {
+                        let cand = root.join(rel);
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
                     }
                 }
             }
@@ -548,15 +567,17 @@ pub fn find_git_bash() -> Option<PathBuf> {
     None
 }
 
-/// Run `ipforai.cc/sh` through Git Bash (`--noprofile --norc`, positional `"$@"`, strict HTTPS-only curl,
+/// Run `ipforai.cc/sh` through bash (`--noprofile --norc`, positional `"$@"`, strict HTTPS-only curl,
 /// CRLF stripping, `bash -n` validation, and a 120-second execution timeout).
 pub fn run_ipforai_check(mixed_port: u16, extra_args: &[&str]) -> Result<String> {
     const TIMEOUT_SECS: u64 = 120;
     let bash = find_git_bash().ok_or_else(|| {
-        ProxyError::Probe(
+        let msg = if cfg!(windows) {
             "Git Bash not found; install Git for Windows for ipforai.cc/sh, or use built-in Rust probes"
-                .into(),
-        )
+        } else {
+            "bash not found in PATH or /bin/bash; install bash for ipforai.cc/sh, or use built-in Rust probes"
+        };
+        ProxyError::Probe(msg.into())
     })?;
     let proxy = format!("http://127.0.0.1:{mixed_port}");
     let mut final_args: Vec<String> = Vec::new();

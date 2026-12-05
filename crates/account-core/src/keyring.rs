@@ -357,9 +357,91 @@ pub fn read_windows_credential_raw(target: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-#[cfg(not(windows))]
-pub fn read_windows_credential_raw(_target: &str) -> Result<Option<Vec<u8>>> {
-    Ok(None)
+#[cfg(target_os = "macos")]
+fn decode_macos_security_secret(raw: &[u8]) -> Vec<u8> {
+    let trimmed = std::str::from_utf8(raw)
+        .map(|s| s.trim_end_matches(['\r', '\n']))
+        .unwrap_or("");
+    if !trimmed.is_empty()
+        && trimmed.len().is_multiple_of(2)
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let mut decoded = Vec::with_capacity(trimmed.len() / 2);
+        let bytes = trimmed.as_bytes();
+        let mut ok = true;
+        for i in (0..bytes.len()).step_by(2) {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i] as char).to_digit(16),
+                (bytes[i + 1] as char).to_digit(16),
+            ) {
+                decoded.push(((hi << 4) | lo) as u8);
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok && decoded.starts_with(b"{") {
+            return decoded;
+        }
+    }
+    let mut out = raw.to_vec();
+    while matches!(out.last(), Some(b'\n' | b'\r')) {
+        out.pop();
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_windows_credential_raw(target: &str) -> Result<Option<Vec<u8>>> {
+    if target.contains('\0') {
+        return Err(AccountError::Keyring(
+            "Credential target name must not contain NUL bytes".into(),
+        ));
+    }
+    if std::env::var_os("AGDECK_DISABLE_OS_KEYRING").is_some() {
+        return Ok(None);
+    }
+    let Ok(out) = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", target, "-w"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Ok(None);
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    if out.stdout.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(decode_macos_security_secret(&out.stdout)))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn read_windows_credential_raw(target: &str) -> Result<Option<Vec<u8>>> {
+    if target.contains('\0') {
+        return Err(AccountError::Keyring(
+            "Credential target name must not contain NUL bytes".into(),
+        ));
+    }
+    if std::env::var_os("AGDECK_DISABLE_OS_KEYRING").is_some()
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+    {
+        return Ok(None);
+    }
+    let Ok(out) = std::process::Command::new("secret-tool")
+        .args(["lookup", "service", target])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return Ok(None);
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(out.stdout))
 }
 
 /// Read the decoded credential string for `gemini:antigravity` from Windows Credential Manager.
@@ -427,11 +509,102 @@ pub fn write_windows_credential_raw(target: &str, user_name: &str, bytes: &[u8])
     Ok(())
 }
 
-#[cfg(not(windows))]
-pub fn write_windows_credential_raw(_target: &str, _user_name: &str, _bytes: &[u8]) -> Result<()> {
-    Err(AccountError::Keyring(
-        "Windows Credential Manager is only available on Windows".into(),
-    ))
+#[cfg(target_os = "macos")]
+pub fn write_windows_credential_raw(target: &str, user_name: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    if target.contains('\0') || user_name.contains('\0') {
+        return Err(AccountError::Keyring(
+            "Credential target/user name must not contain NUL bytes".into(),
+        ));
+    }
+    if std::env::var_os("AGDECK_DISABLE_OS_KEYRING").is_some() {
+        return Err(AccountError::Keyring(
+            "macOS Keychain access disabled via AGDECK_DISABLE_OS_KEYRING".into(),
+        ));
+    }
+    let mut hex = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    for &b in bytes {
+        hex.push(HEX[(b >> 4) as usize] as char);
+        hex.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    let esc_target = target.replace('\\', "\\\\").replace('"', "\\\"");
+    let esc_user = user_name.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = Zeroizing::new(format!(
+        "add-generic-password -U -s \"{esc_target}\" -a \"{esc_user}\" -X {}\n",
+        hex.as_str()
+    ));
+    let mut child = std::process::Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| AccountError::Keyring(format!("Failed to invoke macOS security tool: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|e| AccountError::Keyring(format!("Write to macOS security stdin: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| AccountError::Keyring(format!("Wait for macOS security tool: {e}")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AccountError::Keyring(format!(
+            "macOS Keychain write failed ({}): {err}",
+            out.status
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub fn write_windows_credential_raw(target: &str, user_name: &str, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    if target.contains('\0') || user_name.contains('\0') {
+        return Err(AccountError::Keyring(
+            "Credential target/user name must not contain NUL bytes".into(),
+        ));
+    }
+    if std::env::var_os("AGDECK_DISABLE_OS_KEYRING").is_some()
+        || std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+    {
+        return Err(AccountError::Keyring(
+            "Linux Secret Service (D-Bus session) is unavailable".into(),
+        ));
+    }
+    let mut child = std::process::Command::new("secret-tool")
+        .args([
+            "store",
+            "--label=Antigravity",
+            "service",
+            target,
+            "account",
+            user_name,
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| AccountError::Keyring(format!("Failed to invoke secret-tool: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(bytes)
+            .map_err(|e| AccountError::Keyring(format!("Write to secret-tool stdin: {e}")))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| AccountError::Keyring(format!("Wait for secret-tool: {e}")))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(AccountError::Keyring(format!(
+            "Linux Secret Service write failed ({}): {err}",
+            out.status
+        )));
+    }
+    Ok(())
 }
 
 /// Write a UTF-8 credential blob atomically into Windows Credential Manager.

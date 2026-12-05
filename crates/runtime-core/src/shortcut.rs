@@ -1,6 +1,7 @@
 use crate::discovery::{find_antigravity_app_exe, find_antigravity_ide_exe};
 use crate::error::{Result, RuntimeError};
 use crate::launcher::LaunchTarget;
+#[cfg(windows)]
 use crate::uac_bridge::quote_windows_arg;
 use app_core::AppConfig;
 use serde::{Deserialize, Serialize};
@@ -67,19 +68,59 @@ pub fn resolve_desktop_dir() -> Result<PathBuf> {
 }
 
 pub fn shortcut_path(target: LaunchTarget) -> Result<PathBuf> {
-    let name = match target {
-        LaunchTarget::App => "Antigravity APP (AgDeck 免TUN).lnk",
-        LaunchTarget::Ide => "Antigravity IDE (AgDeck 免TUN).lnk",
-        LaunchTarget::Cli => {
-            return Err(RuntimeError::Shortcut(
-                "Desktop shortcuts apply to APP and IDE only".into(),
-            ));
-        }
-    };
-    Ok(resolve_desktop_dir()?.join(name))
+    #[cfg(windows)]
+    {
+        let name = match target {
+            LaunchTarget::App => "Antigravity APP (AgDeck 免TUN).lnk",
+            LaunchTarget::Ide => "Antigravity IDE (AgDeck 免TUN).lnk",
+            LaunchTarget::Cli => {
+                return Err(RuntimeError::Shortcut(
+                    "Desktop shortcuts apply to APP and IDE only".into(),
+                ));
+            }
+        };
+        Ok(resolve_desktop_dir()?.join(name))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let name = match target {
+            LaunchTarget::App => "Antigravity APP (AgDeck).command",
+            LaunchTarget::Ide => "Antigravity IDE (AgDeck).command",
+            LaunchTarget::Cli => {
+                return Err(RuntimeError::Shortcut(
+                    "Desktop shortcuts apply to APP and IDE only".into(),
+                ));
+            }
+        };
+        Ok(resolve_desktop_dir()?.join(name))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let name = match target {
+            LaunchTarget::App => "agdeck-antigravity-app.desktop",
+            LaunchTarget::Ide => "agdeck-antigravity-ide.desktop",
+            LaunchTarget::Cli => {
+                return Err(RuntimeError::Shortcut(
+                    "Desktop shortcuts apply to APP and IDE only".into(),
+                ));
+            }
+        };
+        let apps_dir = std::env::var("XDG_DATA_HOME")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                app_core::paths::user_home_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(".local")
+                    .join("share")
+            })
+            .join("applications");
+        Ok(apps_dir.join(name))
+    }
 }
 
-/// Locate the windowless `agdeck-tray.exe` binary (`bin\agdeck-tray.exe` or sibling).
+/// Locate the `agdeck-tray` binary (`bin/agdeck-tray` or sibling).
 /// Returns `(path, is_tray_helper)`.
 pub fn resolve_tray_helper_exe() -> (PathBuf, bool) {
     if let Some(tray) = crate::tray::find_tray_exe() {
@@ -88,7 +129,12 @@ pub fn resolve_tray_helper_exe() -> (PathBuf, bool) {
     if let Ok(cur) = std::env::current_exe() {
         return (cur, false);
     }
-    (PathBuf::from("agdeck-tray.exe"), false)
+    let fallback = if cfg!(windows) {
+        "agdeck-tray.exe"
+    } else {
+        "agdeck-tray"
+    };
+    (PathBuf::from(fallback), false)
 }
 
 pub fn inspect_shortcut(target: LaunchTarget) -> Result<ShortcutStatus> {
@@ -177,19 +223,6 @@ pub fn create_desktop_shortcut_at(
             .unwrap_or_else(|| PathBuf::from("."))
     };
 
-    let mut arg_parts = Vec::new();
-    if let Some(dir) = custom_data_dir {
-        arg_parts.push("--data-dir".to_string());
-        arg_parts.push(quote_windows_arg(&dir.display().to_string()));
-    }
-    arg_parts.push("launch".to_string());
-    arg_parts.push("--target".to_string());
-    arg_parts.push(target.as_str().to_string());
-    // Only pass `--gui-notify` when targeting `agdeck-tray.exe` (`agdeck.exe` does not accept `--gui-notify`).
-    if is_tray {
-        arg_parts.push("--gui-notify".to_string());
-    }
-    let args = arg_parts.join(" ");
     let desc = format!(
         "Launch {} via AgDeck TUN-free Fail-Closed proxy {MARKER}",
         target.as_str()
@@ -197,6 +230,20 @@ pub fn create_desktop_shortcut_at(
 
     #[cfg(windows)]
     {
+        let mut arg_parts = Vec::new();
+        if let Some(dir) = custom_data_dir {
+            arg_parts.push("--data-dir".to_string());
+            arg_parts.push(quote_windows_arg(&dir.display().to_string()));
+        }
+        arg_parts.push("launch".to_string());
+        arg_parts.push("--target".to_string());
+        arg_parts.push(target.as_str().to_string());
+        // Only pass `--gui-notify` when targeting `agdeck-tray.exe` (`agdeck.exe` does not accept `--gui-notify`).
+        if is_tray {
+            arg_parts.push("--gui-notify".to_string());
+        }
+        let args = arg_parts.join(" ");
+
         use std::os::windows::process::CommandExt;
         use std::process::{Command, Stdio};
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -237,12 +284,66 @@ $s.Save()
             )));
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (icon_exe, helper, work_dir, args, desc);
-        return Err(RuntimeError::Shortcut(
-            "Desktop shortcuts are only supported on Windows".into(),
-        ));
+        use std::os::unix::fs::PermissionsExt;
+        let _ = icon_exe;
+        let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut cmd_parts = vec![sh_quote(&helper.display().to_string())];
+        if let Some(dir) = custom_data_dir {
+            cmd_parts.push("--data-dir".into());
+            cmd_parts.push(sh_quote(&dir.display().to_string()));
+        }
+        cmd_parts.push("launch".into());
+        cmd_parts.push("--target".into());
+        cmd_parts.push(target.as_str().into());
+        if is_tray {
+            cmd_parts.push("--gui-notify".into());
+        }
+        let script = format!(
+            "#!/bin/sh\n# {desc}\ncd {} || exit 1\nexec {}\n",
+            sh_quote(&work_dir.display().to_string()),
+            cmd_parts.join(" ")
+        );
+        app_core::paths::atomic_write_bytes(&lnk, script.as_bytes(), false)?;
+        std::fs::set_permissions(&lnk, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = icon_exe;
+        let desktop_quote = |s: &str| -> String {
+            let esc = s
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$")
+                .replace('`', "\\`")
+                .replace('%', "%%");
+            format!("\"{esc}\"")
+        };
+        let mut exec_parts = vec![desktop_quote(&helper.display().to_string())];
+        if let Some(dir) = custom_data_dir {
+            exec_parts.push("--data-dir".into());
+            exec_parts.push(desktop_quote(&dir.display().to_string()));
+        }
+        exec_parts.push("launch".into());
+        exec_parts.push("--target".into());
+        exec_parts.push(target.as_str().into());
+        if is_tray {
+            exec_parts.push("--gui-notify".into());
+        }
+        let title = match target {
+            LaunchTarget::App => "Antigravity APP (AgDeck)",
+            LaunchTarget::Ide => "Antigravity IDE (AgDeck)",
+            LaunchTarget::Cli => "Antigravity CLI (AgDeck)",
+        };
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nVersion=1.0\nName={title}\nComment={desc}\nExec={}\nPath={}\nTerminal=false\nCategories=Development;\n",
+            exec_parts.join(" "),
+            work_dir.display()
+        );
+        app_core::paths::atomic_write_bytes(&lnk, entry.as_bytes(), false)?;
+        std::fs::set_permissions(&lnk, std::fs::Permissions::from_mode(0o755))?;
     }
 
     Ok(lnk)

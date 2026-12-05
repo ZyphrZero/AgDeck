@@ -38,14 +38,15 @@ pub use shortcut::{
     remove_desktop_shortcut, resolve_desktop_dir,
 };
 pub use tray::{
-    TRAY_WINDOW_CLASS, TrayStartOutcome, TrayStatus, TuiSingleInstanceGuard,
-    acquire_tui_single_instance, clear_current_tray_instance_record, ensure_console_stdio_attached,
-    ensure_tray_started, find_cli_exe, find_cli_exe_near, find_tray_exe, find_tray_exe_near,
-    focus_existing_tui_window, format_tray_autostart_command, inspect_tray_status,
-    is_running_tray_stale, is_same_exe_path, is_tray_autostart_enabled, is_tray_running,
-    is_tui_running, refresh_tui_instance_hwnd, set_tray_autostart, should_sync_autostart_command,
-    spawn_console_process, stop_tray_helper, tray_instance_hash, tray_mutex_name,
-    tray_window_title, tui_mutex_name, write_current_tray_instance_record,
+    TRAY_WINDOW_CLASS, TraySingleInstanceGuard, TrayStartOutcome, TrayStatus,
+    TuiSingleInstanceGuard, acquire_tray_single_instance, acquire_tui_single_instance,
+    clear_current_tray_instance_record, ensure_console_stdio_attached, ensure_tray_started,
+    find_cli_exe, find_cli_exe_near, find_tray_exe, find_tray_exe_near, focus_existing_tui_window,
+    format_tray_autostart_command, inspect_tray_status, is_running_tray_stale, is_same_exe_path,
+    is_tray_autostart_enabled, is_tray_running, is_tui_running, refresh_tui_instance_hwnd,
+    set_tray_autostart, should_sync_autostart_command, spawn_console_process, stop_tray_helper,
+    tray_instance_hash, tray_mutex_name, tray_window_title, tui_mutex_name,
+    write_current_tray_instance_record,
 };
 pub use uac_bridge::{
     PatchOp, UacWorkerEnvelope, execute_patch_op_direct, is_elevated, quote_windows_arg,
@@ -99,13 +100,20 @@ mod tests {
     #[test]
     fn process_path_boundary_and_arg_tokenizer_and_strict_shell_env() {
         use std::path::{Path, PathBuf};
-        let app_exe =
-            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Antigravity\Antigravity.exe");
-        let app_ls = PathBuf::from(
-            r"C:\Users\Alice\AppData\Local\Programs\Antigravity\resources\language_server.exe",
+        #[cfg(windows)]
+        let (app_exe, app_ls, ide_exe) = (
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Antigravity\Antigravity.exe"),
+            PathBuf::from(
+                r"C:\Users\Alice\AppData\Local\Programs\Antigravity\resources\language_server.exe",
+            ),
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Antigravity IDE\Antigravity.exe"),
         );
-        let ide_exe =
-            PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Antigravity IDE\Antigravity.exe");
+        #[cfg(not(windows))]
+        let (app_exe, app_ls, ide_exe) = (
+            Path::new("/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+            PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/language_server"),
+            PathBuf::from("/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity"),
+        );
 
         assert!(process::path_matches_dir_or_file(
             Some(&app_ls),
@@ -319,7 +327,7 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn tui_single_instance_mutex_blocks_second_console_and_isolates_data_dirs() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -350,5 +358,20 @@ mod tests {
         // Re-acquiring after clean drop must succeed again.
         let guard_a2 = acquire_tui_single_instance(&paths_a).unwrap();
         assert!(guard_a2.is_some());
+
+        // Tray single-instance lock must behave identically across Windows and Unix.
+        assert!(!is_tray_running(&paths_a));
+        let tray_a = acquire_tray_single_instance(&paths_a)
+            .unwrap()
+            .expect("first tray instance must acquire lock");
+        assert!(is_tray_running(&paths_a));
+        assert!(acquire_tray_single_instance(&paths_a).unwrap().is_none());
+        let tray_b = acquire_tray_single_instance(&paths_b)
+            .unwrap()
+            .expect("distinct data dir tray must be independent");
+        assert!(is_tray_running(&paths_b));
+        drop(tray_b);
+        drop(tray_a);
+        assert!(!is_tray_running(&paths_a));
     }
 }

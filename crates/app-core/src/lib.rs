@@ -58,6 +58,22 @@ mod tests {
         let enc = dpapi_protect(msg).unwrap();
         let dec = dpapi_unprotect(&enc).unwrap();
         assert_eq!(dec, msg);
+
+        // Ciphertext must not contain plaintext and must reject bit flips.
+        assert!(!enc.windows(msg.len()).any(|w| w == msg));
+        let mut tampered = enc.clone();
+        if let Some(last) = tampered.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(dpapi_unprotect(&tampered).is_err());
+
+        #[cfg(not(windows))]
+        {
+            assert!(enc.starts_with(b"AGLOCL01"));
+            let mut legacy = b"AGPLAIN0".to_vec();
+            legacy.extend_from_slice(msg);
+            assert_eq!(dpapi_unprotect(&legacy).unwrap(), msg);
+        }
     }
 
     #[test]

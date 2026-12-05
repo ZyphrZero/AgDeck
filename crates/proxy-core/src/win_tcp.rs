@@ -158,7 +158,106 @@ pub fn local_listener_pids(port: u16) -> Vec<u32> {
     pids.into_iter().collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn local_listener_pids(port: u16) -> Vec<u32> {
+    use std::collections::BTreeSet;
+    use std::process::{Command, Stdio};
+
+    if port == 0 {
+        return Vec::new();
+    }
+    let mut pids = BTreeSet::new();
+    let sport = format!(":{port}");
+    if let Ok(out) = Command::new("ss")
+        .args(["-H", "-ltnp", "sport", "=", &sport])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            let local_addr = cols[3];
+            let is_local_or_any = local_addr.starts_with("127.")
+                || local_addr.starts_with("0.0.0.0:")
+                || local_addr.starts_with("*:")
+                || local_addr.starts_with("[::1]:")
+                || local_addr.starts_with("[::]:")
+                || local_addr.starts_with(":::");
+            if !is_local_or_any {
+                continue;
+            }
+            let mut rest = line;
+            while let Some(idx) = rest.find("pid=") {
+                rest = &rest[idx + 4..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(pid) = digits.parse::<u32>()
+                    && pid > 0
+                {
+                    pids.insert(pid);
+                }
+            }
+        }
+        if !pids.is_empty() {
+            return pids.into_iter().collect();
+        }
+    }
+    lsof_listener_pids(port)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn local_listener_pids(port: u16) -> Vec<u32> {
+    if port == 0 {
+        return Vec::new();
+    }
+    lsof_listener_pids(port)
+}
+
+#[cfg(unix)]
+fn lsof_listener_pids(port: u16) -> Vec<u32> {
+    use std::collections::BTreeSet;
+    use std::process::{Command, Stdio};
+
+    let spec = format!("-iTCP:{port}");
+    let Ok(out) = Command::new("lsof")
+        .args(["-nP", &spec, "-sTCP:LISTEN", "-Fpn"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut pids = BTreeSet::new();
+    let mut cur_pid: Option<u32> = None;
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = line.strip_prefix('p') {
+            cur_pid = p.trim().parse::<u32>().ok().filter(|&v| v > 0);
+        } else if let Some(n) = line.strip_prefix('n')
+            && let Some(pid) = cur_pid
+        {
+            let addr = n.trim();
+            let is_local_or_any = addr.starts_with("127.")
+                || addr.starts_with("0.0.0.0:")
+                || addr.starts_with("*:")
+                || addr.starts_with("[::1]:")
+                || addr.starts_with("[::]:")
+                || addr.starts_with("localhost:");
+            if is_local_or_any {
+                pids.insert(pid);
+            }
+        }
+    }
+    pids.into_iter().collect()
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn local_listener_pids(_port: u16) -> Vec<u32> {
     Vec::new()
 }
@@ -217,7 +316,120 @@ pub fn find_running_processes(names: &[&str]) -> Vec<(u32, Option<PathBuf>)> {
     out
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn normalize_unix_proc_targets(names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .map(|n| {
+            let low = n.to_ascii_lowercase();
+            low.strip_suffix(".exe").unwrap_or(&low).to_string()
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+pub fn find_running_processes(names: &[&str]) -> Vec<(u32, Option<PathBuf>)> {
+    let targets = normalize_unix_proc_targets(names);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Ok(pid) = fname.to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let proc_dir = entry.path();
+        let exe_path = std::fs::read_link(proc_dir.join("exe")).ok().map(|p| {
+            let s = p.to_string_lossy();
+            if let Some(clean) = s.strip_suffix(" (deleted)") {
+                PathBuf::from(clean)
+            } else {
+                p
+            }
+        });
+        let comm = std::fs::read_to_string(proc_dir.join("comm"))
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let exe_base = exe_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        let cmd_base = std::fs::read(proc_dir.join("cmdline"))
+            .ok()
+            .and_then(|raw| raw.split(|&b| b == 0).next().map(|s| s.to_vec()))
+            .and_then(|arg0| String::from_utf8(arg0).ok())
+            .and_then(|arg0| {
+                PathBuf::from(arg0)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+            });
+
+        let matched = targets.iter().any(|t| {
+            exe_base.as_deref() == Some(t.as_str())
+                || comm.as_deref() == Some(t.as_str())
+                || cmd_base.as_deref() == Some(t.as_str())
+        });
+        if matched {
+            out.push((pid, exe_path));
+        }
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn find_running_processes(names: &[&str]) -> Vec<(u32, Option<PathBuf>)> {
+    use std::process::{Command, Stdio};
+
+    let targets = normalize_unix_proc_targets(names);
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("ps")
+        .args(["-axo", "pid=,comm="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim_start();
+        let Some(ws) = trimmed.find(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = trimmed[..ws].parse::<u32>() else {
+            continue;
+        };
+        let comm = trimmed[ws..].trim();
+        if comm.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(comm);
+        let base = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(comm)
+            .to_ascii_lowercase();
+        if targets.iter().any(|t| t == &base) {
+            let full = path.is_absolute().then_some(path);
+            found.push((pid, full));
+        }
+    }
+    found
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn find_running_processes(_names: &[&str]) -> Vec<(u32, Option<PathBuf>)> {
     Vec::new()
 }
@@ -280,7 +492,96 @@ pub fn process_identity(pid: u32) -> Option<(String, u64)> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+
+#[cfg(target_os = "linux")]
+pub fn process_identity(pid: u32) -> Option<(String, u64)> {
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let exe = std::fs::read_link(proc_dir.join("exe")).ok().map(|p| {
+        let s = p.to_string_lossy();
+        s.strip_suffix(" (deleted)").unwrap_or(&s).to_string()
+    })?;
+    let stat_raw = std::fs::read_to_string(proc_dir.join("stat")).ok()?;
+    let rparen = stat_raw.rfind(')')?;
+    let after = stat_raw.get(rparen + 2..)?;
+    let fields: Vec<&str> = after.split_whitespace().collect();
+    // After `)` the fields start at field #3 (state), so field #22 (starttime) is index 19.
+    let start_ticks: u64 = fields.get(19)?.parse().ok()?;
+
+    let boot_secs: u64 = std::fs::read_to_string("/proc/stat")
+        .ok()
+        .and_then(|raw| {
+            raw.lines()
+                .find_map(|l| l.strip_prefix("btime ")?.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    let clk_tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    let hz = if clk_tck > 0 { clk_tck as u128 } else { 100 };
+    let since_boot_100ns = (u128::from(start_ticks) * 10_000_000u128) / hz;
+    let unix_100ns = u128::from(boot_secs) * 10_000_000u128 + since_boot_100ns;
+    let filetime = u128::from(WINDOWS_EPOCH_DIFF_100NS).saturating_add(unix_100ns);
+    let ticks = u64::try_from(filetime).unwrap_or(u64::MAX);
+    Some((exe, ticks))
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn process_identity(pid: u32) -> Option<(String, u64)> {
+    use chrono::TimeZone;
+    use std::process::{Command, Stdio};
+
+    let out = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "lstart=,comm="])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let line = String::from_utf8_lossy(&out.stdout);
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // `lstart` outputs 5 whitespace-separated fields (e.g. `Sat Dec  5 18:10:00 2026`),
+    // followed by the full command path in `comm`.
+    let mut parts = trimmed.split_whitespace();
+    let f1 = parts.next()?;
+    let f2 = parts.next()?;
+    let f3 = parts.next()?;
+    let f4 = parts.next()?;
+    let f5 = parts.next()?;
+    let lstart_str = format!("{f1} {f2} {f3} {f4} {f5}");
+
+    // Locate where the 5th token ends in the original string to preserve spaces in the path.
+    let mut pos = 0usize;
+    for _ in 0..5 {
+        let rest = &trimmed[pos..];
+        let lead = rest.len() - rest.trim_start().len();
+        pos += lead;
+        let tok_len = trimmed[pos..]
+            .find(char::is_whitespace)
+            .unwrap_or(trimmed.len() - pos);
+        pos += tok_len;
+    }
+    let comm = trimmed[pos..].trim();
+    if comm.is_empty() {
+        return None;
+    }
+
+    let naive = chrono::NaiveDateTime::parse_from_str(&lstart_str, "%a %b %e %H:%M:%S %Y").ok()?;
+    let unix_secs = chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|dt| dt.timestamp().max(0) as u64)
+        .unwrap_or_else(|| naive.and_utc().timestamp().max(0) as u64);
+    let ticks = WINDOWS_EPOCH_DIFF_100NS.saturating_add(unix_secs.saturating_mul(10_000_000));
+    Some((comm.to_string(), ticks))
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn process_identity(_pid: u32) -> Option<(String, u64)> {
     None
 }
@@ -340,7 +641,43 @@ pub fn kill_verified_process(
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn kill_verified_process(
+    pid: u32,
+    expected_ticks: u64,
+    expected_suffixes: &[&str],
+) -> std::result::Result<bool, String> {
+    let Some((path, ticks)) = process_identity(pid) else {
+        return Ok(false);
+    };
+    let low = path.replace('\\', "/").to_ascii_lowercase();
+    let suffix_ok = expected_suffixes.iter().any(|s| {
+        let norm = s.replace('\\', "/").to_ascii_lowercase();
+        let no_exe = norm.strip_suffix(".exe").unwrap_or(&norm);
+        low.ends_with(&norm) || low.ends_with(no_exe)
+    });
+    if ticks != expected_ticks || !suffix_ok {
+        return Ok(false);
+    }
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(false);
+        }
+        return Err(format!("kill(SIGTERM, {pid}) failed: {err}"));
+    }
+    for _ in 0..10 {
+        std::thread::sleep(Duration::from_millis(50));
+        if process_identity(pid).is_none_or(|(_, t)| t != expected_ticks) {
+            return Ok(true);
+        }
+    }
+    let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    Ok(true)
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn kill_verified_process(
     _pid: u32,
     _expected_ticks: u64,
@@ -364,7 +701,51 @@ pub fn kill_pid(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn kill_pid_graceful(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
+}
+
+#[cfg(not(unix))]
+pub fn kill_pid_graceful(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(unix)]
+pub fn kill_pid(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) == 0 }
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn kill_pid(_pid: u32) -> bool {
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_process_identity_and_local_listener_detection_work() {
+        let pid = std::process::id();
+        let (exe, ticks) = process_identity(pid).expect("current process identity must resolve");
+        assert!(!exe.trim().is_empty());
+        assert!(ticks > 0);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(is_local_port_open(port, 300));
+        let owners = local_listener_pids(port);
+        // On minimal containers without `ss`/`lsof`, owners may be empty, but when detected it must include us.
+        if !owners.is_empty() {
+            assert!(owners.contains(&pid));
+        }
+        drop(listener);
+    }
 }

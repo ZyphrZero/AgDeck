@@ -5,12 +5,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const TRAY_WINDOW_CLASS: &str = "AgDeckTrayWindowClass";
+#[cfg(windows)]
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(windows)]
 const RUN_VALUE_NAME: &str = "AgDeckTray";
 /// 100-nanosecond ticks between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
+#[cfg(not(windows))]
 const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,28 +72,105 @@ fn tray_instance_record_path(paths: &AppPaths) -> PathBuf {
     paths.root().join("tray-instance.json")
 }
 
-/// Persist the current tray process identity so status/upgrade checks remain accurate even during
-/// early startup or across Windows desktops/UIPI boundaries.
-pub fn write_current_tray_instance_record(paths: &AppPaths) {
+#[cfg(unix)]
+fn tray_lock_path(paths: &AppPaths) -> PathBuf {
+    paths.root().join("tray.lock")
+}
+
+#[cfg(unix)]
+fn tui_lock_path(paths: &AppPaths) -> PathBuf {
+    paths.root().join("tui.lock")
+}
+
+/// Cross-platform RAII single-instance guard for the system tray process.
+pub struct TraySingleInstanceGuard {
     #[cfg(windows)]
-    {
-        let pid = std::process::id();
-        let Some((exe_str, created_ft)) = proxy_core::win_tcp::process_identity(pid) else {
-            return;
-        };
-        let rec = TrayInstanceRecord {
-            pid,
-            exe_path: PathBuf::from(exe_str),
-            created_ft,
-        };
-        let _ = std::fs::create_dir_all(paths.root());
-        if let Ok(json) = serde_json::to_vec(&rec) {
-            let _ = std::fs::write(tray_instance_record_path(paths), json);
+    handle: usize,
+    #[cfg(unix)]
+    lock_file: std::fs::File,
+}
+
+impl Drop for TraySingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            if self.handle != 0 {
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(
+                        self.handle as windows_sys::Win32::Foundation::HANDLE,
+                    );
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs2::FileExt::unlock(&self.lock_file);
         }
     }
-    #[cfg(not(windows))]
+}
+
+/// Acquire a per-data-dir single-instance lock for `agdeck-tray`.
+/// Returns `Ok(Some(guard))` if acquired, or `Ok(None)` if another tray instance is already active.
+pub fn acquire_tray_single_instance(paths: &AppPaths) -> Result<Option<TraySingleInstanceGuard>> {
+    let _ = std::fs::create_dir_all(paths.root());
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let wide = to_wide(&tray_mutex_name(paths));
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(RuntimeError::Tray(format!(
+                "Failed to create tray single-instance mutex: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Ok(None);
+        }
+        Ok(Some(TraySingleInstanceGuard {
+            handle: handle as usize,
+        }))
+    }
+    #[cfg(unix)]
+    {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(tray_lock_path(paths))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(TraySingleInstanceGuard { lock_file: file })),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) => Err(RuntimeError::Io(err)),
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = paths;
+        Ok(Some(TraySingleInstanceGuard {}))
+    }
+}
+
+/// Persist the current tray process identity so status/upgrade checks remain accurate across
+/// Windows desktops/UIPI boundaries and Unix sessions.
+pub fn write_current_tray_instance_record(paths: &AppPaths) {
+    let pid = std::process::id();
+    let Some((exe_str, created_ft)) = proxy_core::win_tcp::process_identity(pid) else {
+        return;
+    };
+    let rec = TrayInstanceRecord {
+        pid,
+        exe_path: PathBuf::from(exe_str),
+        created_ft,
+    };
+    let _ = std::fs::create_dir_all(paths.root());
+    if let Ok(json) = serde_json::to_vec(&rec) {
+        let _ = std::fs::write(tray_instance_record_path(paths), json);
     }
 }
 
@@ -230,7 +311,7 @@ pub fn is_same_exe_path(a: &Path, b: &Path) -> bool {
     normalize_exe_path(a) == normalize_exe_path(b)
 }
 
-#[cfg_attr(windows, allow(dead_code))]
+#[cfg(not(windows))]
 fn system_time_to_filetime_100ns(st: SystemTime) -> Option<u64> {
     let dur = st.duration_since(UNIX_EPOCH).ok()?;
     let ticks_since_unix = dur
@@ -373,7 +454,29 @@ fn inspect_running_tray_process(paths: &AppPaths) -> Option<(u32, PathBuf, u64)>
     None
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn inspect_running_tray_process(paths: &AppPaths) -> Option<(u32, PathBuf, u64)> {
+    if !is_tray_running(paths) {
+        return None;
+    }
+    if let Ok(raw) = std::fs::read(tray_instance_record_path(paths))
+        && let Ok(rec) = serde_json::from_slice::<TrayInstanceRecord>(&raw)
+        && let Some((exe_str, live_created_ft)) = proxy_core::win_tcp::process_identity(rec.pid)
+        && live_created_ft == rec.created_ft
+    {
+        return Some((rec.pid, PathBuf::from(exe_str), live_created_ft));
+    }
+    let running_trays = proxy_core::win_tcp::find_running_processes(&["agdeck-tray"]);
+    if running_trays.len() == 1 {
+        let (pid, _) = &running_trays[0];
+        if let Some((exe_str, created_ft)) = proxy_core::win_tcp::process_identity(*pid) {
+            return Some((*pid, PathBuf::from(exe_str), created_ft));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(windows, unix)))]
 fn inspect_running_tray_process(_paths: &AppPaths) -> Option<(u32, PathBuf, u64)> {
     None
 }
@@ -395,11 +498,64 @@ pub fn is_tray_running(paths: &AppPaths) -> bool {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let lock = tray_lock_path(paths);
+        if !lock.exists() {
+            return false;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+        else {
+            return false;
+        };
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                let _ = fs2::FileExt::unlock(&file);
+                false
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => true,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = paths;
         false
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_path() -> Result<PathBuf> {
+    Ok(app_core::paths::user_home_dir()?
+        .join("Library")
+        .join("LaunchAgents")
+        .join("com.zyphrzero.agdeck.tray.plist"))
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn linux_autostart_desktop_path() -> Result<PathBuf> {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            app_core::paths::user_home_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(".config")
+        });
+    Ok(base.join("autostart").join("agdeck-tray.desktop"))
 }
 
 #[cfg(windows)]
@@ -422,7 +578,26 @@ pub fn is_tray_autostart_enabled() -> bool {
     {
         read_tray_autostart_command().is_some()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_launch_agent_path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|s| s.contains("agdeck-tray"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux_autostart_desktop_path()
+            .ok()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|s| {
+                s.contains("agdeck-tray")
+                    && !s
+                        .lines()
+                        .any(|l| l.trim().eq_ignore_ascii_case("Hidden=true"))
+            })
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         false
     }
@@ -437,9 +612,27 @@ fn sync_autostart_if_needed(target_exe: &Path, custom_data_dir: Option<&Path>) {
             let _ = set_tray_autostart(None, true);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = (target_exe, custom_data_dir);
+        if custom_data_dir.is_none()
+            && let Ok(plist_path) = macos_launch_agent_path()
+            && let Ok(raw) = std::fs::read_to_string(&plist_path)
+            && !raw.contains("--data-dir")
+            && !raw.contains(&xml_escape(&target_exe.to_string_lossy()))
+        {
+            let _ = set_tray_autostart(None, true);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if custom_data_dir.is_none()
+            && let Ok(desk_path) = linux_autostart_desktop_path()
+            && let Ok(raw) = std::fs::read_to_string(&desk_path)
+            && let Some(exec_line) = raw.lines().find_map(|l| l.trim().strip_prefix("Exec="))
+            && should_sync_autostart_command(exec_line, target_exe, None)
+        {
+            let _ = set_tray_autostart(None, true);
+        }
     }
 }
 
@@ -477,11 +670,90 @@ pub fn set_tray_autostart(custom_data_dir: Option<&Path>, enable: bool) -> Resul
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let plist_path = macos_launch_agent_path()?;
+        if enable {
+            let exe = find_tray_exe().ok_or_else(|| {
+                RuntimeError::Tray(
+                    "agdeck-tray not found in bin/ or next to agdeck; keep bin/agdeck-tray with agdeck".into(),
+                )
+            })?;
+            let mut args = vec![exe.to_string_lossy().into_owned()];
+            if let Some(dir) = custom_data_dir {
+                args.push("--data-dir".into());
+                args.push(dir.to_string_lossy().into_owned());
+            }
+            args.push("tray".into());
+            args.push("--quiet-if-running".into());
+            let mut arg_xml = String::new();
+            for a in &args {
+                arg_xml.push_str(&format!("        <string>{}</string>\n", xml_escape(a)));
+            }
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\">\n\
+                 <dict>\n\
+                     <key>Label</key>\n\
+                     <string>com.zyphrzero.agdeck.tray</string>\n\
+                     <key>ProgramArguments</key>\n\
+                     <array>\n\
+                 {arg_xml}\
+                     </array>\n\
+                     <key>RunAtLoad</key>\n\
+                     <true/>\n\
+                     <key>KeepAlive</key>\n\
+                     <false/>\n\
+                 </dict>\n\
+                 </plist>\n"
+            );
+            app_core::paths::atomic_write_bytes(&plist_path, plist.as_bytes(), false)?;
+        } else if plist_path.exists() {
+            let _ = std::fs::remove_file(&plist_path);
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let desk_path = linux_autostart_desktop_path()?;
+        if enable {
+            let exe = find_tray_exe().ok_or_else(|| {
+                RuntimeError::Tray(
+                    "agdeck-tray not found in bin/ or next to agdeck; keep bin/agdeck-tray with agdeck".into(),
+                )
+            })?;
+            let desktop_quote = |s: &str| -> String {
+                let esc = s
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+                    .replace('$', "\\$")
+                    .replace('`', "\\`")
+                    .replace('%', "%%");
+                format!("\"{esc}\"")
+            };
+            let mut parts = vec![desktop_quote(&exe.to_string_lossy())];
+            if let Some(dir) = custom_data_dir {
+                parts.push("--data-dir".into());
+                parts.push(desktop_quote(&dir.to_string_lossy()));
+            }
+            parts.push("tray".into());
+            parts.push("--quiet-if-running".into());
+            let entry = format!(
+                "[Desktop Entry]\nType=Application\nVersion=1.0\nName=AgDeck Tray\nComment=AgDeck system tray companion\nExec={}\nTerminal=false\nHidden=false\nX-GNOME-Autostart-enabled=true\n",
+                parts.join(" ")
+            );
+            app_core::paths::atomic_write_bytes(&desk_path, entry.as_bytes(), false)?;
+        } else if desk_path.exists() {
+            let _ = std::fs::remove_file(&desk_path);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (custom_data_dir, enable);
         Err(RuntimeError::Tray(
-            "Windows system tray autostart is only supported on Windows".into(),
+            "System tray autostart is not supported on this platform".into(),
         ))
     }
 }
@@ -591,8 +863,7 @@ fn spawn_windows_clean_stdio(
     Ok(())
 }
 
-/// Spawn a console executable (such as `agdeck.exe` TUI) in a brand-new interactive console window
-/// with fresh `CONIN$`/`CONOUT$` handles guaranteed (never inheriting `NUL` or pipe handles).
+/// Spawn a console executable (such as `agdeck` TUI) in a brand-new interactive terminal window.
 pub fn spawn_console_process(exe: &Path, args: &[String], work_dir: Option<&Path>) -> Result<()> {
     #[cfg(windows)]
     {
@@ -604,7 +875,96 @@ pub fn spawn_console_process(exe: &Path, args: &[String], work_dir: Option<&Path
             CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let mut cmd_parts = Vec::new();
+        if let Some(dir) = work_dir.filter(|d| d.is_dir()) {
+            cmd_parts.push(format!("cd {} &&", sh_quote(&dir.to_string_lossy())));
+        }
+        cmd_parts.push(sh_quote(&exe.to_string_lossy()));
+        for a in args {
+            cmd_parts.push(sh_quote(a));
+        }
+        let shell_cmd = cmd_parts.join(" ");
+        let status = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application \"Terminal\"",
+                "-e",
+                "activate",
+                "-e",
+                "do script (item 1 of argv)",
+                "-e",
+                "end tell",
+                "-e",
+                "end run",
+                "--",
+                &shell_cmd,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(RuntimeError::Tray(format!(
+                "Failed to launch Terminal.app via osascript ({status})"
+            )));
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let which_term = |name: &str| -> Option<PathBuf> {
+            let path_var = std::env::var_os("PATH")?;
+            for dir in std::env::split_paths(&path_var) {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+            None
+        };
+        let candidates: &[(&str, &[&str])] = &[
+            ("x-terminal-emulator", &["-e"]),
+            ("gnome-terminal", &["--"]),
+            ("konsole", &["-e"]),
+            ("xfce4-terminal", &["-x"]),
+            ("kitty", &["--"]),
+            ("alacritty", &["-e"]),
+            ("wezterm", &["start", "--"]),
+            ("foot", &["--"]),
+            ("xterm", &["-T", "AgDeck", "-e"]),
+        ];
+        for (term, sep) in candidates {
+            if let Some(term_path) = which_term(term) {
+                let mut cmd = Command::new(term_path);
+                cmd.args(*sep)
+                    .arg(exe)
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .process_group(0);
+                if let Some(dir) = work_dir.filter(|d| d.is_dir()) {
+                    cmd.current_dir(dir);
+                }
+                if cmd.spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        Err(RuntimeError::Tray(
+            "No supported Linux terminal emulator found in PATH (tried x-terminal-emulator, gnome-terminal, konsole, xfce4-terminal, kitty, alacritty, wezterm, foot, xterm)".into(),
+        ))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (exe, args, work_dir);
         Ok(())
@@ -712,9 +1072,38 @@ fn spawn_tray_process(
     )
 }
 
-/// Ensure the resident system tray icon (`agdeck-tray.exe`) is running and matches the current
+#[cfg(unix)]
+fn spawn_tray_process(
+    exe: &Path,
+    custom_data_dir: Option<&Path>,
+    quiet_if_running: bool,
+) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new(exe);
+    if let Some(dir) = custom_data_dir {
+        cmd.arg("--data-dir").arg(dir);
+    }
+    cmd.arg("tray");
+    if quiet_if_running {
+        cmd.arg("--quiet-if-running");
+    }
+    if let Some(parent) = exe.parent().filter(|d| d.is_dir()) {
+        cmd.current_dir(parent);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| RuntimeError::Tray(format!("Failed to start {}: {e}", exe.display())))?;
+    Ok(())
+}
+
+/// Ensure the resident system tray icon (`agdeck-tray`) is running and matches the current
 /// build/location for this `paths` root. If an older or mismatched tray process is already
-/// running, gracefully stops it via `WM_CLOSE` and launches the current helper automatically.
+/// running, gracefully stops it and launches the current helper automatically.
 pub fn ensure_tray_started(
     paths: &AppPaths,
     custom_data_dir: Option<&Path>,
@@ -732,7 +1121,7 @@ pub fn ensure_tray_started(
                 file_mtime_filetime_100ns(&target_exe),
             )
         {
-            #[cfg(windows)]
+            #[cfg(any(windows, unix))]
             {
                 let _ = stop_tray_helper(paths)?;
                 if is_tray_running(paths) {
@@ -744,7 +1133,7 @@ pub fn ensure_tray_started(
                 sync_autostart_if_needed(&target_exe, custom_data_dir);
                 return Ok(TrayStartOutcome::ReplacedOutdated);
             }
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, unix)))]
             {
                 let _ = (custom_data_dir, quiet_if_running);
                 return Ok(TrayStartOutcome::AlreadyUpToDate);
@@ -754,22 +1143,24 @@ pub fn ensure_tray_started(
         return Ok(TrayStartOutcome::AlreadyUpToDate);
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
         let exe = find_tray_exe().ok_or_else(|| {
-            RuntimeError::Tray(
-                "agdeck-tray.exe not found in bin\\ or next to agdeck.exe; keep bin\\agdeck-tray.exe with agdeck.exe".into(),
-            )
+            let name = tray_exe_filename();
+            let cli = cli_exe_filename();
+            RuntimeError::Tray(format!(
+                "{name} not found in bin/ or next to {cli}; keep bin/{name} with {cli}"
+            ))
         })?;
         spawn_tray_process(&exe, custom_data_dir, quiet_if_running)?;
         sync_autostart_if_needed(&exe, custom_data_dir);
         Ok(TrayStartOutcome::Started)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = (custom_data_dir, quiet_if_running);
         Err(RuntimeError::Tray(
-            "System tray icon helper is only supported on Windows".into(),
+            "System tray icon helper is not supported on this platform".into(),
         ))
     }
 }
@@ -814,7 +1205,27 @@ pub fn stop_tray_helper(paths: &AppPaths) -> Result<bool> {
         }
         Ok(!is_tray_running(paths))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::time::Duration;
+        if !is_tray_running(paths) {
+            return Ok(false);
+        }
+        let Some((pid, _, _)) = inspect_running_tray_process(paths) else {
+            return Err(RuntimeError::Tray(
+                "Tray lock is active, but running tray PID could not be resolved".into(),
+            ));
+        };
+        let _ = proxy_core::win_tcp::kill_pid_graceful(pid);
+        for _ in 0..55 {
+            if !is_tray_running(paths) {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(!is_tray_running(paths))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = paths;
         Ok(false)
@@ -839,12 +1250,14 @@ fn tui_instance_record_path(paths: &AppPaths) -> PathBuf {
     paths.root().join("tui-instance.json")
 }
 
-/// RAII single-instance mutex guard for the interactive AgDeck TUI console.
+/// RAII single-instance mutex/lock guard for the interactive AgDeck TUI console.
 /// Guarantees at most one TUI console per data directory and cleans up `tui-instance.json` on exit.
 pub struct TuiSingleInstanceGuard {
     paths: AppPaths,
     #[cfg(windows)]
     handle: usize,
+    #[cfg(unix)]
+    lock_file: std::fs::File,
 }
 
 impl Drop for TuiSingleInstanceGuard {
@@ -867,6 +1280,10 @@ impl Drop for TuiSingleInstanceGuard {
                     );
                 }
             }
+        }
+        #[cfg(unix)]
+        {
+            let _ = fs2::FileExt::unlock(&self.lock_file);
         }
     }
 }
@@ -1117,7 +1534,29 @@ pub fn is_tui_running(paths: &AppPaths) -> bool {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let lock = tui_lock_path(paths);
+        if !lock.exists() {
+            return false;
+        }
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+        else {
+            return false;
+        };
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {
+                let _ = fs2::FileExt::unlock(&file);
+                false
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => true,
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = paths;
         false
@@ -1177,7 +1616,43 @@ pub fn acquire_tui_single_instance(paths: &AppPaths) -> Result<Option<TuiSingleI
             handle: handle as usize,
         }))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::io::{IsTerminal, Write};
+        let _ = std::fs::create_dir_all(paths.root());
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(tui_lock_path(paths))?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(None),
+            Err(err) => return Err(RuntimeError::Io(err)),
+        }
+        if std::io::stdout().is_terminal() {
+            let _ = write!(std::io::stdout(), "\x1b]0;AgDeck\x07");
+            let _ = std::io::stdout().flush();
+        }
+        let pid = std::process::id();
+        let created_ft = proxy_core::win_tcp::process_identity(pid)
+            .map(|(_, ft)| ft)
+            .unwrap_or(0);
+        let rec = TuiInstanceRecord {
+            pid,
+            created_ft,
+            host_hwnd: 0,
+        };
+        if let Ok(json) = serde_json::to_vec(&rec) {
+            let _ = std::fs::write(tui_instance_record_path(paths), json);
+        }
+        Ok(Some(TuiSingleInstanceGuard {
+            paths: paths.clone(),
+            lock_file: file,
+        }))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         Ok(Some(TuiSingleInstanceGuard {
             paths: paths.clone(),
@@ -1256,7 +1731,71 @@ pub fn focus_existing_tui_window(paths: &AppPaths) -> bool {
         }
         true
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::{Command, Stdio};
+        if !is_tui_running(paths) {
+            return false;
+        }
+        let out = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                "tell application \"Terminal\"",
+                "-e",
+                "set matched to false",
+                "-e",
+                "repeat with w in windows",
+                "-e",
+                "if (name of w contains \"AgDeck\") then",
+                "-e",
+                "set index of w to 1",
+                "-e",
+                "set matched to true",
+                "-e",
+                "exit repeat",
+                "-e",
+                "end if",
+                "-e",
+                "end repeat",
+                "-e",
+                "if matched then activate",
+                "-e",
+                "return matched",
+                "-e",
+                "end tell",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        out.ok().is_some_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true"
+        })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        use std::process::{Command, Stdio};
+        if !is_tui_running(paths) {
+            return false;
+        }
+        if Command::new("wmctrl")
+            .args(["-a", "AgDeck"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return true;
+        }
+        Command::new("xdotool")
+            .args(["search", "--name", "AgDeck", "windowactivate"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = paths;
         false

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(windows)]
 use std::sync::OnceLock;
 
 pub const VERGE_APP_ID: &str = "io.github.clash-verge-rev.clash-verge-rev";
@@ -46,6 +47,7 @@ pub struct ClientContext {
     pub route_state: RouteState,
 }
 
+#[cfg(windows)]
 fn roaming_appdata_dir() -> PathBuf {
     if let Ok(appdata) = env::var("APPDATA")
         && !appdata.trim().is_empty()
@@ -58,11 +60,90 @@ fn roaming_appdata_dir() -> PathBuf {
 }
 
 pub fn flclash_data_dir() -> PathBuf {
-    roaming_appdata_dir().join("com.follow").join("clash")
+    #[cfg(windows)]
+    {
+        roaming_appdata_dir().join("com.follow").join("clash")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = app_core::paths::user_home_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cands = [
+            home.join("Library")
+                .join("Application Support")
+                .join("com.follow.clash"),
+            home.join("Library")
+                .join("Application Support")
+                .join("FlClash"),
+            home.join(".config").join("flclash"),
+        ];
+        cands
+            .iter()
+            .find(|d| d.exists())
+            .cloned()
+            .unwrap_or_else(|| cands[0].clone())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let home = app_core::paths::user_home_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut cands = Vec::new();
+        if let Ok(xdg_cfg) = env::var("XDG_CONFIG_HOME")
+            && !xdg_cfg.trim().is_empty()
+        {
+            cands.push(PathBuf::from(&xdg_cfg).join("flclash"));
+            cands.push(PathBuf::from(&xdg_cfg).join("com.follow.clash"));
+        }
+        if let Ok(xdg_data) = env::var("XDG_DATA_HOME")
+            && !xdg_data.trim().is_empty()
+        {
+            cands.push(PathBuf::from(&xdg_data).join("com.follow.clash"));
+        }
+        cands.push(home.join(".config").join("flclash"));
+        cands.push(home.join(".local").join("share").join("com.follow.clash"));
+        cands
+            .iter()
+            .find(|d| d.exists())
+            .cloned()
+            .unwrap_or_else(|| home.join(".config").join("flclash"))
+    }
 }
 
 pub fn verge_default_home_dir() -> PathBuf {
-    roaming_appdata_dir().join(VERGE_APP_ID)
+    #[cfg(windows)]
+    {
+        roaming_appdata_dir().join(VERGE_APP_ID)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        app_core::paths::user_home_dir()
+            .map(|h| {
+                h.join("Library")
+                    .join("Application Support")
+                    .join(VERGE_APP_ID)
+            })
+            .unwrap_or_else(|_| PathBuf::from("."))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let home = app_core::paths::user_home_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut cands = Vec::new();
+        if let Ok(xdg_data) = env::var("XDG_DATA_HOME")
+            && !xdg_data.trim().is_empty()
+        {
+            cands.push(PathBuf::from(xdg_data).join(VERGE_APP_ID));
+        }
+        cands.push(home.join(".local").join("share").join(VERGE_APP_ID));
+        if let Ok(xdg_cfg) = env::var("XDG_CONFIG_HOME")
+            && !xdg_cfg.trim().is_empty()
+        {
+            cands.push(PathBuf::from(xdg_cfg).join(VERGE_APP_ID));
+        }
+        cands.push(home.join(".config").join(VERGE_APP_ID));
+        cands
+            .iter()
+            .find(|d| d.exists())
+            .cloned()
+            .unwrap_or_else(|| home.join(".local").join("share").join(VERGE_APP_ID))
+    }
 }
 
 pub fn resolve_verge_home_dir(exe: Option<&Path>, configured_home: &str) -> PathBuf {
@@ -102,45 +183,52 @@ fn expand_win_env(raw: &str) -> String {
         }
     }
     out.push_str(rest);
+    if let Some(tail) = out.strip_prefix("~/").or_else(|| out.strip_prefix("~\\"))
+        && let Ok(home) = app_core::paths::user_home_dir()
+    {
+        return home.join(tail).display().to_string();
+    }
+    if out == "~"
+        && let Ok(home) = app_core::paths::user_home_dir()
+    {
+        return home.display().to_string();
+    }
     out
 }
 
+#[cfg(windows)]
 fn cached_verge_registry_candidates() -> &'static [PathBuf] {
     static CACHE: OnceLock<Vec<PathBuf>> = OnceLock::new();
     CACHE.get_or_init(|| {
         let mut cands = Vec::new();
-        #[cfg(windows)]
-        {
-            use winreg::RegKey;
-            use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-            for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
-                for sub in [
-                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
-                    r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
-                ] {
-                    if let Ok(key) = RegKey::predef(hive).open_subkey(sub) {
-                        for name in key.enum_keys().flatten() {
-                            if let Ok(sk) = key.open_subkey(name) {
-                                let disp: String = sk.get_value("DisplayName").unwrap_or_default();
-                                if disp.to_ascii_lowercase().contains("clash verge") {
-                                    if let Ok(loc) = sk.get_value::<String, _>("InstallLocation") {
-                                        let clean = expand_win_env(loc.trim().trim_matches('"'));
-                                        if !clean.is_empty() {
-                                            cands
-                                                .push(PathBuf::from(clean).join("clash-verge.exe"));
-                                        }
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+        for hive in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+            for sub in [
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            ] {
+                if let Ok(key) = RegKey::predef(hive).open_subkey(sub) {
+                    for name in key.enum_keys().flatten() {
+                        if let Ok(sk) = key.open_subkey(name) {
+                            let disp: String = sk.get_value("DisplayName").unwrap_or_default();
+                            if disp.to_ascii_lowercase().contains("clash verge") {
+                                if let Ok(loc) = sk.get_value::<String, _>("InstallLocation") {
+                                    let clean = expand_win_env(loc.trim().trim_matches('"'));
+                                    if !clean.is_empty() {
+                                        cands.push(PathBuf::from(clean).join("clash-verge.exe"));
                                     }
-                                    if let Ok(ico) = sk.get_value::<String, _>("DisplayIcon") {
-                                        let part = expand_win_env(
-                                            ico.split(',')
-                                                .next()
-                                                .unwrap_or("")
-                                                .trim()
-                                                .trim_matches('"'),
-                                        );
-                                        if part.to_ascii_lowercase().ends_with("clash-verge.exe") {
-                                            cands.push(PathBuf::from(part));
-                                        }
+                                }
+                                if let Ok(ico) = sk.get_value::<String, _>("DisplayIcon") {
+                                    let part = expand_win_env(
+                                        ico.split(',')
+                                            .next()
+                                            .unwrap_or("")
+                                            .trim()
+                                            .trim_matches('"'),
+                                    );
+                                    if part.to_ascii_lowercase().ends_with("clash-verge.exe") {
+                                        cands.push(PathBuf::from(part));
                                     }
                                 }
                             }
@@ -158,20 +246,51 @@ pub fn find_flclash_exe(configured: &str) -> Option<PathBuf> {
     if !configured.trim().is_empty() {
         cands.push(PathBuf::from(expand_win_env(configured.trim())));
     }
-    // Check running FlClash.exe first (supports portable installs anywhere on disk).
-    for (_, path_opt) in find_running_processes(&["FlClash"]) {
+    // Check running FlClash first (supports portable installs anywhere on disk).
+    for (_, path_opt) in find_running_processes(&["FlClash", "flclash"]) {
         if let Some(p) = path_opt
             && p.is_file()
         {
             cands.push(p);
         }
     }
-    cands.push(PathBuf::from(r"D:\FlClash\FlClash.exe"));
-    cands.push(PathBuf::from(r"C:\Program Files\FlClash\FlClash.exe"));
-    cands.push(PathBuf::from(r"D:\Program Files\FlClash\FlClash.exe"));
-    if let Ok(la) = env::var("LOCALAPPDATA") {
-        cands.push(PathBuf::from(&la).join(r"Programs\FlClash\FlClash.exe"));
-        cands.push(PathBuf::from(&la).join(r"FlClash\FlClash.exe"));
+    #[cfg(windows)]
+    {
+        cands.push(PathBuf::from(r"D:\FlClash\FlClash.exe"));
+        cands.push(PathBuf::from(r"C:\Program Files\FlClash\FlClash.exe"));
+        cands.push(PathBuf::from(r"D:\Program Files\FlClash\FlClash.exe"));
+        if let Ok(la) = env::var("LOCALAPPDATA") {
+            cands.push(PathBuf::from(&la).join(r"Programs\FlClash\FlClash.exe"));
+            cands.push(PathBuf::from(&la).join(r"FlClash\FlClash.exe"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cands.push(PathBuf::from(
+            "/Applications/FlClash.app/Contents/MacOS/FlClash",
+        ));
+        if let Ok(home) = app_core::paths::user_home_dir() {
+            cands.push(home.join("Applications/FlClash.app/Contents/MacOS/FlClash"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in [
+            "/usr/bin/FlClash",
+            "/usr/bin/flclash",
+            "/usr/local/bin/flclash",
+            "/opt/FlClash/FlClash",
+            "/opt/flclash/flclash",
+        ] {
+            cands.push(PathBuf::from(p));
+        }
+        if let Some(path_var) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_var) {
+                for name in ["FlClash", "flclash"] {
+                    cands.push(dir.join(name));
+                }
+            }
+        }
     }
     cands.into_iter().find(|p| p.is_file())
 }
@@ -181,7 +300,7 @@ pub fn find_clash_verge_exe(configured: &str) -> Option<PathBuf> {
     if !configured.trim().is_empty() {
         cands.push(PathBuf::from(expand_win_env(configured.trim())));
     }
-    // Check running clash-verge.exe first (supports portable installs + .config/PORTABLE).
+    // Check running clash-verge first (supports portable installs + .config/PORTABLE).
     for (_, path_opt) in find_running_processes(&["clash-verge"]) {
         if let Some(p) = path_opt
             && p.is_file()
@@ -189,23 +308,54 @@ pub fn find_clash_verge_exe(configured: &str) -> Option<PathBuf> {
             cands.push(p);
         }
     }
-    if let Ok(pf) = env::var("ProgramFiles") {
-        cands.push(PathBuf::from(&pf).join(r"Clash Verge\clash-verge.exe"));
+    #[cfg(windows)]
+    {
+        if let Ok(pf) = env::var("ProgramFiles") {
+            cands.push(PathBuf::from(&pf).join(r"Clash Verge\clash-verge.exe"));
+        }
+        for p in [
+            r"C:\Program Files\Clash Verge\clash-verge.exe",
+            r"D:\Program Files\Clash Verge\clash-verge.exe",
+            r"D:\Clash Verge\clash-verge.exe",
+            r"C:\Clash Verge\clash-verge.exe",
+        ] {
+            cands.push(PathBuf::from(p));
+        }
+        if let Ok(la) = env::var("LOCALAPPDATA") {
+            cands.push(PathBuf::from(&la).join(r"Clash Verge\clash-verge.exe"));
+            cands.push(PathBuf::from(&la).join(r"Programs\Clash Verge\clash-verge.exe"));
+            cands.push(PathBuf::from(&la).join(r"Programs\clash-verge\clash-verge.exe"));
+        }
+        cands.extend(cached_verge_registry_candidates().iter().cloned());
     }
-    for p in [
-        r"C:\Program Files\Clash Verge\clash-verge.exe",
-        r"D:\Program Files\Clash Verge\clash-verge.exe",
-        r"D:\Clash Verge\clash-verge.exe",
-        r"C:\Clash Verge\clash-verge.exe",
-    ] {
-        cands.push(PathBuf::from(p));
+    #[cfg(target_os = "macos")]
+    {
+        for p in [
+            "/Applications/Clash Verge.app/Contents/MacOS/clash-verge",
+            "/Applications/Clash Verge Rev.app/Contents/MacOS/clash-verge",
+        ] {
+            cands.push(PathBuf::from(p));
+        }
+        if let Ok(home) = app_core::paths::user_home_dir() {
+            cands.push(home.join("Applications/Clash Verge.app/Contents/MacOS/clash-verge"));
+            cands.push(home.join("Applications/Clash Verge Rev.app/Contents/MacOS/clash-verge"));
+        }
     }
-    if let Ok(la) = env::var("LOCALAPPDATA") {
-        cands.push(PathBuf::from(&la).join(r"Clash Verge\clash-verge.exe"));
-        cands.push(PathBuf::from(&la).join(r"Programs\Clash Verge\clash-verge.exe"));
-        cands.push(PathBuf::from(&la).join(r"Programs\clash-verge\clash-verge.exe"));
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in [
+            "/usr/bin/clash-verge",
+            "/usr/local/bin/clash-verge",
+            "/opt/clash-verge/clash-verge",
+        ] {
+            cands.push(PathBuf::from(p));
+        }
+        if let Some(path_var) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_var) {
+                cands.push(dir.join("clash-verge"));
+            }
+        }
     }
-    cands.extend(cached_verge_registry_candidates().iter().cloned());
     cands.into_iter().find(|p| p.is_file())
 }
 

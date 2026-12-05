@@ -138,7 +138,25 @@ fn default_data_root() -> Result<PathBuf> {
             .join("Local")
             .join("AgDeck"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("agdeck"));
+        }
+        let home = user_home_dir()?;
+        let legacy = home.join(".local").join("share").join("agdeck");
+        let native = home
+            .join("Library")
+            .join("Application Support")
+            .join("AgDeck");
+        if legacy.exists() && !native.exists() {
+            return Ok(legacy);
+        }
+        Ok(native)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
             && !xdg.trim().is_empty()

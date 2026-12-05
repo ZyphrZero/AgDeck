@@ -287,11 +287,11 @@ pub fn build_launch_plan(
 ) -> Result<LaunchPlan> {
     let exe = match target {
         LaunchTarget::App => find_antigravity_app_exe(&config.targets.antigravity_app_exe)
-            .ok_or_else(|| RuntimeError::NotFound("Antigravity APP (Antigravity.exe)".into()))?,
+            .ok_or_else(|| RuntimeError::NotFound("Antigravity APP executable".into()))?,
         LaunchTarget::Ide => find_antigravity_ide_exe(&config.targets.antigravity_ide_exe)
             .ok_or_else(|| RuntimeError::NotFound("Antigravity IDE executable".into()))?,
         LaunchTarget::Cli => find_agy_cli_exe(&config.targets.agy_exe)
-            .ok_or_else(|| RuntimeError::NotFound("Antigravity CLI (agy.exe)".into()))?,
+            .ok_or_else(|| RuntimeError::NotFound("Antigravity CLI (agy) executable".into()))?,
     };
     let work_dir = exe
         .parent()
@@ -545,7 +545,24 @@ fn spawn_gui_process(
         }
         Ok(())
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let _ = monitor_window;
+        Command::new(&plan.exe)
+            .args(&plan.args)
+            .current_dir(&plan.work_dir)
+            .env_clear()
+            .envs(clean_env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         use std::process::{Command, Stdio};
         let _ = monitor_window;

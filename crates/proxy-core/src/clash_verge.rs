@@ -228,7 +228,42 @@ pub fn stop_clash_verge(data_dir: &Path) -> Result<bool> {
             "Clash Verge Rev did not exit within timeout (close it manually if running as Administrator)".into(),
         ))
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        let _ = data_dir;
+        for (pid, _) in crate::win_tcp::find_running_processes(&["clash-verge"]) {
+            let _ = crate::win_tcp::kill_pid_graceful(pid);
+        }
+        let graceful_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < graceful_deadline {
+            if !crate::client::is_process_image_running(&["clash-verge"]) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        for (pid, _) in crate::win_tcp::find_running_processes(&[
+            "clash-verge",
+            "verge-mihomo",
+            "verge-mihomo-alpha",
+        ]) {
+            let _ = crate::win_tcp::kill_pid(pid);
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if !crate::client::is_process_image_running(&["clash-verge"]) {
+                let core_still_alive = crate::client::is_process_image_running(&[
+                    "verge-mihomo",
+                    "verge-mihomo-alpha",
+                ]);
+                return Ok(core_still_alive);
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        Err(ProxyError::Client(
+            "Clash Verge Rev did not exit within timeout (close it manually)".into(),
+        ))
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         let _ = data_dir;
         Ok(false)
@@ -248,9 +283,19 @@ pub fn start_clash_verge(exe: &Path, data_dir: &Path, mixed_port: u16) -> Result
             .stderr(Stdio::null())
             .spawn()?;
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = exe;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new(exe);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
     }
     let runtime_yaml = data_dir.join("clash-verge.yaml");
     for _ in 0..125 {

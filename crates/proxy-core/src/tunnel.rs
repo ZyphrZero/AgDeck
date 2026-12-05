@@ -131,9 +131,12 @@ pub fn validate_exit_preconditions(exit: &ExitProfile, has_ssh_password: bool) -
     if exit.mode == ExitMode::Ssh {
         validate_ssh_user(&exit.user)?;
         if find_ssh_exe().is_none() {
-            return Err(ProxyError::Tunnel(
-                "ssh.exe not found (install Git for Windows or OpenSSH Client)".into(),
-            ));
+            let msg = if cfg!(windows) {
+                "ssh.exe not found (install Git for Windows or OpenSSH Client)"
+            } else {
+                "ssh not found in PATH (install OpenSSH client)"
+            };
+            return Err(ProxyError::Tunnel(msg.into()));
         }
         let key_path = AppPaths::ssh_key_path()?;
         if !key_path.is_file() && !has_ssh_password {
@@ -147,24 +150,40 @@ pub fn validate_exit_preconditions(exit: &ExitProfile, has_ssh_password: bool) -
 }
 
 pub fn find_ssh_exe() -> Option<PathBuf> {
-    let mut cands = vec![
-        PathBuf::from(r"C:\Program Files\Git\usr\bin\ssh.exe"),
-        PathBuf::from(r"D:\Program Files\Git\usr\bin\ssh.exe"),
-    ];
-    if let Ok(la) = env::var("LOCALAPPDATA") {
-        cands.push(PathBuf::from(la).join(r"Programs\Git\usr\bin\ssh.exe"));
-    }
-    if let Ok(sr) = env::var("SystemRoot") {
-        cands.push(PathBuf::from(sr).join(r"System32\OpenSSH\ssh.exe"));
-    }
-    if let Some(hit) = cands.into_iter().find(|p| p.is_file()) {
-        return Some(hit);
+    #[cfg(windows)]
+    {
+        let mut cands = vec![
+            PathBuf::from(r"C:\Program Files\Git\usr\bin\ssh.exe"),
+            PathBuf::from(r"D:\Program Files\Git\usr\bin\ssh.exe"),
+        ];
+        if let Ok(la) = env::var("LOCALAPPDATA") {
+            cands.push(PathBuf::from(la).join(r"Programs\Git\usr\bin\ssh.exe"));
+        }
+        if let Ok(sr) = env::var("SystemRoot") {
+            cands.push(PathBuf::from(sr).join(r"System32\OpenSSH\ssh.exe"));
+        }
+        if let Some(hit) = cands.into_iter().find(|p| p.is_file()) {
+            return Some(hit);
+        }
     }
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             let p = dir.join(if cfg!(windows) { "ssh.exe" } else { "ssh" });
             if p.is_file() {
                 return Some(p);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for p in [
+            "/usr/bin/ssh",
+            "/usr/local/bin/ssh",
+            "/opt/homebrew/bin/ssh",
+        ] {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
             }
         }
     }
@@ -962,6 +981,12 @@ fn spawn_and_wait_ssh_tunnel(
         // Use CREATE_NO_WINDOW alone (combining with DETACHED_PROCESS causes Windows to ignore CREATE_NO_WINDOW).
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the long-lived SSH tunnel in its own process group so closing/SIGINT in TUI never kills it.
+        cmd.process_group(0);
     }
 
     let mut child = cmd.spawn()?;

@@ -850,7 +850,49 @@ fn copy_clipboard_best_effort(text: &str) -> bool {
         }
         ok
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    let native_ok = {
+        use std::process::{Command, Stdio};
+        Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .is_some_and(|mut child| {
+                let wrote = child
+                    .stdin
+                    .take()
+                    .is_some_and(|mut s| s.write_all(text.as_bytes()).is_ok());
+                wrote && child.wait().is_ok_and(|st| st.success())
+            })
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let native_ok = {
+        use std::process::{Command, Stdio};
+        let try_pipe = |bin: &str, args: &[&str]| -> bool {
+            Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()
+                .is_some_and(|mut child| {
+                    let wrote = child
+                        .stdin
+                        .take()
+                        .is_some_and(|mut s| s.write_all(text.as_bytes()).is_ok());
+                    wrote && child.wait().is_ok_and(|st| st.success())
+                })
+        };
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        (wayland && try_pipe("wl-copy", &[]))
+            || try_pipe("xclip", &["-selection", "clipboard"])
+            || try_pipe("xsel", &["--clipboard", "--input"])
+            || (!wayland && try_pipe("wl-copy", &[]))
+    };
+    #[cfg(not(any(windows, unix)))]
     let native_ok = true;
 
     let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
@@ -5281,9 +5323,9 @@ mod tests {
         assert_eq!(st.section, Section::Settings);
         term.draw(|f| render::draw(f, &mut st)).unwrap();
         let settings_rendered = decode_buf(term.backend().buffer(), 120, 34);
-        assert!(settings_rendered.contains("Windows 系统托盘图标"));
+        assert!(settings_rendered.contains("系统托盘图标"));
         assert!(settings_rendered.contains("打开控制台时自动拉起托盘"));
-        assert!(settings_rendered.contains("Windows 开机自动启动托盘"));
+        assert!(settings_rendered.contains("开机自动启动系统托盘"));
         assert!(!settings_rendered.contains('·'));
 
         // Toggle auto_start_tray via keyboard 'a' and verify persistence.

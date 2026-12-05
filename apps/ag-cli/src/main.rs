@@ -182,7 +182,43 @@ fn read_masked_line() -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn read_masked_line() -> Result<String> {
+    use std::os::fd::AsRawFd;
+
+    struct TermiosRestoreGuard {
+        fd: libc::c_int,
+        orig: libc::termios,
+    }
+    impl Drop for TermiosRestoreGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+            }
+        }
+    }
+
+    let fd = std::io::stdin().as_raw_fd();
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    let _guard = if unsafe { libc::tcgetattr(fd, &mut orig) } == 0 {
+        let mut no_echo = orig;
+        no_echo.c_lflag &= !libc::ECHO;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+            bail!(
+                "Cannot disable terminal echo for secret input; use environment variable instead"
+            );
+        }
+        Some(TermiosRestoreGuard { fd, orig })
+    } else {
+        None
+    };
+
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+}
+
+#[cfg(not(any(windows, unix)))]
 fn read_masked_line() -> Result<String> {
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;

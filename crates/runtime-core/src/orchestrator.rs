@@ -51,7 +51,7 @@ pub struct SwitchOptions {
 impl Default for SwitchOptions {
     fn default() -> Self {
         Self {
-            write_keyring: cfg!(windows),
+            write_keyring: true,
             write_files: true,
             write_vscdb: true,
             write_device: true,
@@ -570,7 +570,14 @@ pub fn switch_account_fail_closed(
         logs.push(format!("[WARN] {w}"));
     }
     if cred_report.keyring_written {
-        logs.push("Updated Windows Credential Manager (gemini:antigravity)".into());
+        let keyring_name = if cfg!(windows) {
+            "Windows Credential Manager"
+        } else if cfg!(target_os = "macos") {
+            "macOS Keychain"
+        } else {
+            "Linux Secret Service"
+        };
+        logs.push(format!("Updated {keyring_name} (gemini:antigravity)"));
     }
     if !cred_report.files_written.is_empty() {
         logs.push(format!(

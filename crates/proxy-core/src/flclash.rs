@@ -354,6 +354,30 @@ pub fn stop_flclash() {
             std::thread::sleep(Duration::from_millis(150));
         }
     }
+    #[cfg(unix)]
+    {
+        let user_images = ["FlClash", "flclash", "FlClashCore"];
+        for (pid, _) in crate::win_tcp::find_running_processes(&user_images) {
+            let _ = crate::win_tcp::kill_pid_graceful(pid);
+        }
+        let graceful_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < graceful_deadline {
+            if !crate::client::is_process_image_running(&user_images) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        for (pid, _) in crate::win_tcp::find_running_processes(&user_images) {
+            let _ = crate::win_tcp::kill_pid(pid);
+        }
+        let force_deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < force_deadline {
+            if !crate::client::is_process_image_running(&["FlClash", "flclash"]) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+    }
 }
 
 pub fn start_flclash(exe: &Path, mixed_port: u16) -> Result<()> {
@@ -369,12 +393,22 @@ pub fn start_flclash(exe: &Path, mixed_port: u16) -> Result<()> {
             .stderr(Stdio::null())
             .spawn()?;
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        let _ = exe;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new(exe);
+        if let Some(dir) = exe.parent() {
+            cmd.current_dir(dir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()?;
     }
     for _ in 0..100 {
-        let gui_up = crate::client::is_process_image_running(&["FlClash"]);
+        let gui_up = crate::client::is_process_image_running(&["FlClash", "flclash"]);
         if gui_up && is_local_port_open(mixed_port, 200) {
             return Ok(());
         }

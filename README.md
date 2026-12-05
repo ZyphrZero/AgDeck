@@ -5,10 +5,10 @@
 **简体中文** | [English](./README_EN.md)
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20%7C%20Ratatui%200.30-f97316?style=flat-square)](./Cargo.toml)
-[![Platform](https://img.shields.io/badge/Windows%20Workbench%20%7C%20Cross--Platform%20Patcher-7dd3fc?style=flat-square)](#workspace-架构)
+[![Platform](https://img.shields.io/badge/Windows%20%7C%20macOS%20%7C%20Linux-7dd3fc?style=flat-square)](#workspace-架构)
 [![License](https://img.shields.io/badge/License-GPL--3.0-a78bfa?style=flat-square)](./LICENSE)
 
-面向 **Antigravity 全家桶（APP / IDE / CLI `agy` / VS Code 扩展）** 与多 AI 服务的统一 Rust 工作台：集成 **多出口严格防漏路由（FlClash / Clash Verge Rev）**、**免 TUN 代理启动**、**离线零网络多账号切换**、**全架构资格与 Orchestrator 模式隐藏模型解限**以及 **无黑窗高分屏系统托盘助手**。
+面向 **Antigravity 全家桶（APP / IDE / CLI `agy` / VS Code 扩展）** 与多 AI 服务的跨平台统一 Rust 工作台（**Windows / macOS / Linux**）：集成 **多出口严格防漏路由（FlClash / Clash Verge Rev）**、**免 TUN 代理启动**、**离线零网络多账号切换**、**全架构资格与 Orchestrator 模式隐藏模型解限**以及 **三端原生系统托盘助手**。
 
 </div>
 
@@ -16,25 +16,25 @@
 
 ## 核心特性
 
-- **零第三方运行时依赖的 Rust 核心**：无需安装 Python 或 Node.js。核心数据通路直连原生能力——FlClash SQLite 使用内置 `rusqlite`、Windows 凭据管理器 / DPAPI / TCP 监听表 / ToolHelp32 进程扫描 / 剪贴板 / 按需 UAC / 系统托盘全部调用原生 Win32 API；仅在系统边界按需调用系统自带工具（`ssh`/`curl` 用于隧道与探针、`icacls` 收紧私钥/数据目录 ACL、Windows 快捷方式创建及可选 Git Bash 运行 `ipforai.cc/sh` 体检）。
-- **权限严格隔离（普通权限常驻 + 按需 UAC）**：主 TUI 控制台、系统托盘、切号与免 TUN 启动始终以**普通用户权限**运行；仅在对受保护安装目录写入解限补丁或还原备份时，按需通过 `ShellExecuteExW("runas")` 拉起短命提权子进程 `_uac-worker`（并透传原用户主目录支持跨账户 UAC），绝不向 `Antigravity.exe` 传染管理员权限。
+- **零第三方运行时依赖的跨平台 Rust 核心**：无需安装 Python 或 Node.js，完整支持 **Windows / macOS / Linux**。核心数据通路直连原生能力——FlClash SQLite 使用内置 `rusqlite`；Windows 端直连 Win32 API（DPAPI / 凭据管理器 / TCP 表 / ToolHelp32 / 剪贴板 / 按需 UAC / GDI 托盘）；macOS 端直连 Keychain / `NSStatusItem` 原生菜单栏托盘 / `LaunchAgent` 开机自启 / `pbcopy` / `Terminal.app`；Linux 端直连 `/proc` + `ss` / 纯 Rust D-Bus StatusNotifierItem 托盘（`ksni`，零 GTK C 依赖）/ Freedesktop Secret Service + `0o600` AES-256-GCM 密钥回退 / XDG 自启与 `.desktop` 快捷方式 / `wl-copy`/`xclip`。
+- **权限严格隔离（普通权限常驻 + 按需提权）**：主 TUI 控制台、系统托盘、切号与免 TUN 启动始终以**普通用户权限**运行；Windows 仅在对受保护安装目录写入解限补丁或还原备份时按需通过 `ShellExecuteExW("runas")` 拉起短命提权子进程 `_uac-worker`，macOS/Linux 在遇到系统目录权限不足时直接给出精准的 `sudo` 命令，绝不向 Antigravity 传染高权限。
 - **双代理工作模式（免 TUN 本地直连 / 多出口严格防漏，按需一键切换）**：
   - **免 TUN 本地代理直连模式（`direct-local`，类似 `agy-powertools`）**：无需自建 SSH VPS、无需修改 Clash 脚本、无需开启系统 TUN，直接指向本机代理端口（默认自动探测 `7890` / `7897` / `10809` / `10808` / `2080` 或手动指定，兼容 FlClash / Clash Verge / v2rayN / Mihomo / sing-box），即刻使用免 TUN 启动、多账号切换、双窗额度监控、补丁解限与系统托盘；
   - **专属出口严格防漏模式（`fail-closed`）**：同时兼容 **FlClash**（`database.sqlite` 事务 + 原子快照与精准还原，支持便携版）与 **Clash Verge Rev**（全局扩展脚本 `profiles/Script.js` 链式保留原用户脚本 + 前置规则告警 + Service Mode 兼容），保护 **Google / Claude / ChatGPT / 共享遥测**，支持多组 SSH VPS / SOCKS5 出口预设与账号专属出口绑定，断连即阻断、绝不回落机场节点。
 - **全端免 TUN 启动、全端同步切号与双窗额度监控**：
-  - **Antigravity APP / IDE / CLI (`agy`)** 全量支持免 TUN 代理注入（洁净环境变量 + `--proxy-server` + 可选 `GODEBUG=http2client=0` + `agy-powertools` 离线对齐 + 桌面零黑窗 `.lnk` 快捷方式）；
-  - 切号支持先切绑定出口、切前刷新访问令牌（网络异常时支持显式 `--offline` 离线回退）、每账号隔离设备指纹绑定（首次自动备份 `device_original.json` 基线），并全端同步 Windows 凭据管理器 `gemini:antigravity`（2560 字节上限保护）、`~/.gemini/*`、以及所有已安装的 APP/IDE `state.vscdb` / `storage.json` / `app_storage.json`；
+  - **Antigravity APP / IDE / CLI (`agy`)** 全量支持免 TUN 代理注入（洁净环境变量 + `--proxy-server` + 可选 `GODEBUG=http2client=0` + `agy-powertools` 离线对齐 + 跨平台桌面快捷方式：Windows `.lnk` / macOS `.command` / Linux `.desktop`）；
+  - 切号支持先切绑定出口、切前刷新访问令牌（网络异常时支持显式 `--offline` 离线回退）、每账号隔离设备指纹绑定（首次自动备份 `device_original.json` 基线），并全端同步系统凭据库（Windows 凭据管理器 / macOS Keychain / Linux Secret Service `gemini:antigravity`）、`~/.gemini/*`、以及所有已安装的 APP/IDE `state.vscdb` / `storage.json` / `app_storage.json`；
   - 支持 `account capture` 捕获本机已登录账号、浏览器 OAuth 登录（自动回调与手动粘贴回调 URL/Code 并行；OAuth 凭据通过 `account oauth-set` 写入本地 DPAPI 加密库、`AGDECK_OAUTH_*` 运行期环境变量或可选编译期 `AGDECK_BUILTIN_*` 环境变量提供，源码不含硬编码密钥）及 `account import-token` 直接导入 `refresh_token`；
   - 严格按账号绑定出口隔离拉取控制面 5h / 7d 双窗额度与订阅等级（TUI 与托盘通过 `quota-cache.json` 共享并自动去重），提供独立的人工 TOS 封禁探测 `account probe-ban`。
 - **跨平台纯 Rust 解限内核（`patcher-core`）**：
   - 完整覆盖 Antigravity APP（认证 + `ineligible->inexigible` 双门控 + 受保护段完整性校验）、IDE（`main.js` + 2.9+ 捆绑后端与加载器）、CLI `agy`（x64/ARM64 全多门控 + 内嵌服务认证门控）、VS Code 扩展（1.12/1.13+ 压缩加载器与旧版兼容）及独立 **Orchestrator 模式隐藏模型解限**（内嵌 ZIP `main.js` 原地等长重压缩 + Go `AtomicGateGroup`）；
   - 基于 `(path, size, mtime_ns)` 的只读缓存巡检（覆盖主文件、备份、捆绑加载器与 `~/.gemini/bin/agy` 后端），文件未变零开销，自动更新导致补丁漂移时立刻提醒；还原备份前强制校验完整性与大小（`--force` 可覆盖）。
 - **现代桌面 TUI 与动态状态系统托盘**：
-  - `agdeck.exe`（CUI）：参考 [CqShell](https://github.com/ZyphrZero/CqShell) 的 Ratatui 0.30 分区双栏工作台（侧栏清晰划分为 **通用底座 / Antigravity 专属 / AgDeck 系统** 3 大分区共 6 页，内置同数据目录**控制台单实例唯一性检测**——重复打开或双击托盘时自动前置已有控制台窗口而非弹出重复窗口；全面支持鼠标点击/滚轮与纯键盘双栏 2D 方向键操控、双工作模式可视化单选对比、可视化 SSH/SOCKS5/OAuth 表单、外部 SSH 端口占用检测与确认接管、`/` & `Ctrl+K` 命令面板、8 配色 × 8 UI 样式实时预览抽屉 `T` + `Esc` 撤销、`Shift+S` 脱敏凭据卡、`?`/`F1` 帮助面板、三段式日志展开 `G`/`F2` 与交互式**全屏日志查看器** `V`、Win32 原生剪贴板 + OSC 52 复制、中英实时切换 `L`）+ 全子命令 `--json` 输出（凭据全脱敏）；
-  - `agdeck-tray.exe`（内部无黑窗后台组件，发布包收纳在 `bin\agdeck-tray.exe`，日常无需单独点击）：打开 `agdeck.exe` 时默认自动静默拉起（若检测到旧版本或旧路径的托盘正在运行，会自动无感停止并替换为当前版本，同时自动同步开机自启路径；可在 `[5] 托盘与设置` 中控制启停及 Windows 开机自启）、单实例保护、后台异步缓存分组右键菜单（含 **Antigravity 专属**分组与带进度条的 Gemini / Claude & ChatGPT 双窗额度显示、外部 SSH 接管、GitHub Release 新版本提醒与手动检查更新）、32x32 高分屏三色 GDI 徽章状态图标（**绿**：防漏已锁且出口/代理正常且无补丁告警；**黄**：防漏已锁但出口未连通或存在补丁告警；**灰**：防漏未锁）、`explorer.exe` 重启自动恢复、桌面快捷方式零黑窗直启；
+  - `agdeck` / `agdeck.exe`（CUI）：参考 [CqShell](https://github.com/ZyphrZero/CqShell) 的 Ratatui 0.30 分区双栏工作台（侧栏清晰划分为 **通用底座 / Antigravity 专属 / AgDeck 系统** 3 大分区共 6 页，内置三端同数据目录**控制台单实例唯一性检测**——重复打开或点击托盘时自动前置已有控制台窗口而非弹出重复窗口；全面支持鼠标点击/滚轮与纯键盘双栏 2D 方向键操控、双工作模式可视化单选对比、可视化 SSH/SOCKS5/OAuth 表单、外部 SSH 端口占用检测与确认接管、`/` & `Ctrl+K` 命令面板、8 配色 × 8 UI 样式实时预览抽屉 `T` + `Esc` 撤销、`Shift+S` 脱敏凭据卡、`?`/`F1` 帮助面板、三段式日志展开 `G`/`F2` 与交互式**全屏日志查看器** `V`、原生系统剪贴板 + OSC 52 复制、中英实时切换 `L`）+ 全子命令 `--json` 输出（凭据全脱敏）；
+  - `agdeck-tray` / `agdeck-tray.exe`（跨平台内部后台托盘组件，发布包统一收纳在 `bin/` 下，日常无需单独点击）：**Windows** 原生 Win32 + GDI 彩色进度条托盘、**macOS** 原生 `NSStatusItem` 菜单栏托盘（无 Dock 图标）、**Linux** 纯 Rust StatusNotifierItem (`ksni` over D-Bus，兼容 GNOME AppIndicator / KDE Plasma / Waybar / XFCE，零 GTK 依赖）。打开 `agdeck` 时默认自动静默拉起并在发现旧版本/旧路径托盘时无感热替换，支持三端开机自启（Windows `HKCU\Run` / macOS `LaunchAgents` / Linux XDG `autostart`）、单实例保护、后台异步缓存分组右键菜单（含 **Antigravity 专属**分组与双窗额度显示、外部 SSH 接管、GitHub Release 新版本提醒与手动检查更新）、32x32 三色徽章状态图标（**绿**：防漏已锁且出口/代理正常且无补丁告警；**黄**：防漏已锁但出口未连通或存在补丁告警；**灰**：防漏未锁）以及快捷方式零黑窗直启；
   - **GitHub Release 自动版本检测**：TUI 与系统托盘在启动及后台定时静默检查 `ZyphrZero/AgDeck` 最新正式 Release（通过 `update-cache.json` 共享 6 小时缓存与 30 分钟失败退避，避免触达 GitHub API 限流；优先走本地代理并自动回退直连，可选读取 `GITHUB_TOKEN` 环境变量），发现新版本时在 TUI 顶栏、设置页、托盘悬浮提示与托盘菜单中清晰提醒，并支持一键打开 Release 下载页；可在 `[5] 托盘与设置` 或 `agdeck config set --auto-check-updates false` 关闭自动检测；
   - `ag-patcher`：独立跨平台（Windows / Linux / macOS x64 & ARM64）纯解限 CLI。
-- **本机 DPAPI 加密存储（不依赖 OneDrive 同步）**：所有配置、账号库与跨进程互斥锁收敛于 `%LOCALAPPDATA%\AgDeck\`，敏感凭据（`refresh_token`、SOCKS5 密码、Keyring 备份）经 Windows DPAPI 加密且在原子替换前收紧 ACL；跨机迁移提供 **PBKDF2-HMAC-SHA256 + AES-256-GCM** 口令加密导入导出（`.agbundle`），口令与密码默认使用无回显交互输入或环境变量，避免残留命令行历史。
+- **跨平台本机加密存储（不依赖网盘同步）**：数据目录默认收敛于 Windows `%LOCALAPPDATA%\AgDeck\`、macOS `~/Library/Application Support/AgDeck/`、Linux `$XDG_DATA_HOME/agdeck`（`~/.local/share/agdeck`）；敏感凭据（`refresh_token`、SSH/SOCKS5 密码、Keyring 备份）在 Windows 经 DPAPI 加密，在 macOS/Linux 经 AES-256-GCM 加密（主密钥托管于 macOS Keychain / Linux Secret Service，无桌面密钥环时回退至 `0o600` 本地密钥文件），且 SSH 自动化认证全程通过本机 Named Pipe（Windows）或 `0o600` Unix Domain Socket（macOS/Linux）内存传递密码、永不落盘。跨机迁移提供 **PBKDF2-HMAC-SHA256 + AES-256-GCM** `.agbundle` 加密包。
 
 ---
 
@@ -43,14 +43,14 @@
 ```text
 AgDeck/
 ├── crates/
-│   ├── app-core/         # 配置 TOML、Windows DPAPI、PBKDF2+AES-GCM 迁移包、双语词典、进程锁与双窗额度缓存
+│   ├── app-core/         # 配置 TOML、Windows DPAPI / Unix AES-GCM 本地保险库、PBKDF2 迁移包、双语词典、进程锁与额度缓存
 │   ├── patcher-core/     # 跨平台纯 Rust 解限与 Orchestrator ZIP/Go 引擎 + (size, mtime) 缓存巡检
-│   ├── proxy-core/       # 多出口管理、Clash JS 渲染、FlClash rusqlite、Clash Verge 链式脚本、Win32 TCP/进程与探针
-│   ├── account-core/     # Win32 CredReadW/WriteW、~/.gemini 原子写入、state.vscdb 双写、设备指纹隔离、代理 OAuth 与额度抓取
-│   └── runtime-core/     # APP/IDE/CLI 免 TUN 启动、分流额度服务、防竞态切号编排、零黑窗快捷方式与按需 UAC 桥
+│   ├── proxy-core/       # 多出口管理、Clash JS 渲染、FlClash rusqlite、Clash Verge 链式脚本、三端 TCP/进程、Unix/Win Askpass 与探针
+│   ├── account-core/     # 三端系统凭据读写、~/.gemini 原子写入、state.vscdb 双写、设备指纹隔离、代理 OAuth 与额度抓取
+│   └── runtime-core/     # APP/IDE/CLI 免 TUN 启动、分流额度服务、防竞态切号编排、三端快捷方式/托盘自启与提权桥
 └── apps/
-    ├── ag-cli/           # agdeck.exe（Ratatui 0.30 TUI + --json CLI + 隐藏 _uac-worker）
-    ├── ag-tray/          # agdeck-tray.exe（GUI 无黑窗动态图标系统托盘 + 快捷方式静默直启）
+    ├── ag-cli/           # agdeck（跨平台 Ratatui 0.30 TUI + --json CLI + 隐藏 _uac-worker）
+    ├── ag-tray/          # agdeck-tray（Windows Win32/GDI + macOS Cocoa + Linux ksni 三端原生系统托盘）
     └── ag-patcher-cli/   # ag-patcher（跨平台独立解限 CLI）
 ```
 
@@ -60,7 +60,7 @@ AgDeck/
 
 ### 从源码构建
 
-需要 **Rust 1.88+**（Edition 2024）：
+需要 **Rust 1.92+**（Edition 2024），支持在 Windows、macOS、Linux 直接编译（Linux 托盘基于纯 Rust `ksni`，无需安装 GTK / libappindicator 开发包）：
 
 ```powershell
 # 编译 Release 二进制
@@ -88,7 +88,7 @@ dist\AgDeck\
 # 启动现代 TUI 工作台（默认自动静默拉起任务栏系统托盘图标）
 agdeck
 
-# 独立控制系统托盘与 Windows 开机自启
+# 独立控制系统托盘与开机自启（Windows Run / macOS LaunchAgent / Linux XDG autostart）
 agdeck tray status
 agdeck tray start
 agdeck tray stop

@@ -1,10 +1,16 @@
-use crate::error::{Result, RuntimeError};
+use crate::error::Result;
+#[cfg(windows)]
+use crate::error::RuntimeError;
+#[cfg(windows)]
+use patcher_core::atomic::reject_symlink;
 use patcher_core::{
     PatchError, PatchReport, TargetKind, apply_eligibility_patch, apply_orchestrator_unlock,
-    atomic::reject_symlink, discover_target, restore_target_with_force,
+    discover_target, restore_target_with_force,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(windows)]
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -142,13 +148,28 @@ pub fn run_patch_with_ondemand_uac(
 
     match execute_patch_op_direct(op, kind, &path, force) {
         Ok(report) => Ok(report),
-        Err(err) if err.is_permission_denied() && cfg!(windows) && !is_elevated() => {
+        #[cfg(windows)]
+        Err(err) if err.is_permission_denied() && !is_elevated() => {
             invoke_elevated_worker(op, kind, &path, force)
         }
-        Err(err) => Err(RuntimeError::Patcher(err)),
+        #[cfg(not(windows))]
+        Err(err) if err.is_permission_denied() && !is_elevated() => {
+            Err(crate::error::RuntimeError::Uac(format!(
+                "Permission denied modifying {}. Re-run with sudo: `sudo agdeck patch {} --target {}`",
+                path.display(),
+                match op {
+                    PatchOp::Patch => "apply",
+                    PatchOp::Orchestrator => "orchestrator",
+                    PatchOp::Restore => "restore",
+                },
+                kind.as_str()
+            )))
+        }
+        Err(err) => Err(crate::error::RuntimeError::Patcher(err)),
     }
 }
 
+#[cfg(windows)]
 fn resolve_cli_worker_exe() -> Result<PathBuf> {
     if let Ok(cur) = std::env::current_exe() {
         if let Some(found) = crate::tray::find_cli_exe_near(&cur) {
@@ -169,7 +190,9 @@ fn resolve_cli_worker_exe() -> Result<PathBuf> {
     ))
 }
 
+#[cfg(windows)]
 struct TempDirGuard(PathBuf);
+#[cfg(windows)]
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -325,16 +348,4 @@ fn invoke_elevated_worker(
     Err(RuntimeError::Uac(env.error.unwrap_or_else(|| {
         format!("Unknown error in elevated worker (exit code {exit_code})")
     })))
-}
-
-#[cfg(not(windows))]
-fn invoke_elevated_worker(
-    _op: PatchOp,
-    _kind: TargetKind,
-    _path: &Path,
-    _force: bool,
-) -> Result<PatchReport> {
-    Err(RuntimeError::Uac(
-        "On-demand UAC elevation is Windows-only; re-run with sudo on POSIX".into(),
-    ))
 }

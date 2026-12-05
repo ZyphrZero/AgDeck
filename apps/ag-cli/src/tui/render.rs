@@ -3299,9 +3299,9 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
             SettingsItem::TrayToggleRunning => {
                 rows.push(GroupedRow::Header(
                     if is_zh {
-                        "Windows 系统托盘图标"
+                        "系统托盘图标"
                     } else {
-                        "Windows System Tray Icon"
+                        "System Tray Icon"
                     }
                     .into(),
                 ));
@@ -3556,11 +3556,19 @@ fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Lin
         }
         (Some(target), _) => target.display().to_string(),
         (None, _) => {
-            if is_zh {
-                "未找到托盘后台组件（请保持 bin\\agdeck-tray.exe 或同目录 agdeck-tray.exe 与 agdeck.exe 一起存放）"
+            if cfg!(windows) {
+                if is_zh {
+                    "未找到托盘后台组件（请保持 bin\\agdeck-tray.exe 或同目录 agdeck-tray.exe 与 agdeck.exe 一起存放）"
+                        .into()
+                } else {
+                    "Tray helper not found (keep bin\\agdeck-tray.exe or sibling agdeck-tray.exe with agdeck.exe)"
+                        .into()
+                }
+            } else if is_zh {
+                "未找到托盘后台组件（请保持 bin/agdeck-tray 或同目录 agdeck-tray 与 agdeck 一起存放）"
                     .into()
             } else {
-                "Tray helper not found (keep bin\\agdeck-tray.exe or sibling agdeck-tray.exe with agdeck.exe)"
+                "Tray helper not found (keep bin/agdeck-tray or sibling agdeck-tray with agdeck)"
                     .into()
             }
         }
