@@ -312,11 +312,23 @@ pub fn open_browser_safe(url: &str) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(canonical).spawn().is_ok()
+        Command::new("open")
+            .arg(canonical)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        Command::new("xdg-open").arg(canonical).spawn().is_ok()
+        Command::new("xdg-open")
+            .arg(canonical)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
     }
 }
 

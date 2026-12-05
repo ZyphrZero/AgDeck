@@ -618,12 +618,22 @@ pub fn open_release_page(url: Option<&str>) -> Result<String> {
     }
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("open").arg(&target).spawn()?;
+        use std::process::{Command, Stdio};
+        Command::new("open")
+            .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        std::process::Command::new("xdg-open")
+        use std::process::{Command, Stdio};
+        Command::new("xdg-open")
             .arg(&target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()?;
     }
     Ok(target)
