@@ -38,12 +38,14 @@ pub use shortcut::{
     remove_desktop_shortcut, resolve_desktop_dir,
 };
 pub use tray::{
-    TRAY_WINDOW_CLASS, TrayStartOutcome, TrayStatus, clear_current_tray_instance_record,
-    ensure_console_stdio_attached, ensure_tray_started, find_cli_exe, find_cli_exe_near,
-    find_tray_exe, find_tray_exe_near, format_tray_autostart_command, inspect_tray_status,
+    TRAY_WINDOW_CLASS, TrayStartOutcome, TrayStatus, TuiSingleInstanceGuard,
+    acquire_tui_single_instance, clear_current_tray_instance_record, ensure_console_stdio_attached,
+    ensure_tray_started, find_cli_exe, find_cli_exe_near, find_tray_exe, find_tray_exe_near,
+    focus_existing_tui_window, format_tray_autostart_command, inspect_tray_status,
     is_running_tray_stale, is_same_exe_path, is_tray_autostart_enabled, is_tray_running,
-    set_tray_autostart, should_sync_autostart_command, spawn_console_process, stop_tray_helper,
-    tray_instance_hash, tray_mutex_name, tray_window_title, write_current_tray_instance_record,
+    is_tui_running, refresh_tui_instance_hwnd, set_tray_autostart, should_sync_autostart_command,
+    spawn_console_process, stop_tray_helper, tray_instance_hash, tray_mutex_name,
+    tray_window_title, tui_mutex_name, write_current_tray_instance_record,
 };
 pub use uac_bridge::{
     PatchOp, UacWorkerEnvelope, execute_patch_op_direct, is_elevated, quote_windows_arg,
@@ -315,5 +317,38 @@ mod tests {
             cmd,
             r#""C:\Program Files\AgDeck\agdeck.exe" --data-dir "C:\My Data\AgDeck""#
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tui_single_instance_mutex_blocks_second_console_and_isolates_data_dirs() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths_a = app_core::AppPaths::from_root(tmp.path().join("data-a"));
+        let paths_b = app_core::AppPaths::from_root(tmp.path().join("data-b"));
+
+        assert!(!is_tui_running(&paths_a));
+        let guard_a = acquire_tui_single_instance(&paths_a)
+            .unwrap()
+            .expect("first console instance must acquire mutex");
+        assert!(is_tui_running(&paths_a));
+        assert!(paths_a.root().join("tui-instance.json").is_file());
+
+        // Second console targeting the SAME data dir must be rejected!
+        assert!(acquire_tui_single_instance(&paths_a).unwrap().is_none());
+
+        // A distinct data dir must remain independent.
+        let guard_b = acquire_tui_single_instance(&paths_b)
+            .unwrap()
+            .expect("distinct data dir must acquire its own console mutex");
+        assert!(is_tui_running(&paths_b));
+
+        drop(guard_b);
+        drop(guard_a);
+        assert!(!is_tui_running(&paths_a));
+        assert!(!paths_a.root().join("tui-instance.json").exists());
+
+        // Re-acquiring after clean drop must succeed again.
+        let guard_a2 = acquire_tui_single_instance(&paths_a).unwrap();
+        assert!(guard_a2.is_some());
     }
 }

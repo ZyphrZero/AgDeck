@@ -302,6 +302,16 @@ fn run_direct_launch(
 fn open_console_tui(custom_data_dir: Option<&Path>) {
     #[cfg(windows)]
     {
+        if let Ok(paths) = AppPaths::resolve(custom_data_dir)
+            && runtime_core::is_tui_running(&paths)
+        {
+            if !runtime_core::focus_existing_tui_window(&paths) {
+                let cfg = AppConfig::load_or_default(&paths).ok();
+                let i18n = load_i18n_for(cfg.as_ref());
+                show_info("AgDeck", i18n.text("tray.tui_already_running"));
+            }
+            return;
+        }
         let cli_exe = runtime_core::find_cli_exe().unwrap_or_else(|| PathBuf::from("agdeck.exe"));
         let mut args = Vec::new();
         if let Some(dir) = custom_data_dir {

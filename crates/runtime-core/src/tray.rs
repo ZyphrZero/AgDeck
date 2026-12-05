@@ -820,3 +820,447 @@ pub fn stop_tray_helper(paths: &AppPaths) -> Result<bool> {
         Ok(false)
     }
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TuiInstanceRecord {
+    pid: u32,
+    created_ft: u64,
+    host_hwnd: usize,
+}
+
+pub fn tui_mutex_name(paths: &AppPaths) -> String {
+    format!(
+        "Local\\AgDeckConsoleSingleInstance_{:016x}",
+        tray_instance_hash(paths)
+    )
+}
+
+fn tui_instance_record_path(paths: &AppPaths) -> PathBuf {
+    paths.root().join("tui-instance.json")
+}
+
+/// RAII single-instance mutex guard for the interactive AgDeck TUI console.
+/// Guarantees at most one TUI console per data directory and cleans up `tui-instance.json` on exit.
+pub struct TuiSingleInstanceGuard {
+    paths: AppPaths,
+    #[cfg(windows)]
+    handle: usize,
+}
+
+impl Drop for TuiSingleInstanceGuard {
+    fn drop(&mut self) {
+        let path = tui_instance_record_path(&self.paths);
+        let my_pid = std::process::id();
+        let owned_by_me = std::fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<TuiInstanceRecord>(&raw).ok())
+            .is_none_or(|rec| rec.pid == my_pid);
+        if owned_by_me {
+            let _ = std::fs::remove_file(path);
+        }
+        #[cfg(windows)]
+        {
+            if self.handle != 0 {
+                unsafe {
+                    windows_sys::Win32::Foundation::CloseHandle(
+                        self.handle as windows_sys::Win32::Foundation::HANDLE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn collect_ancestor_pids(start_pid: u32) -> Vec<u32> {
+    use std::collections::HashMap;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let mut parent_of: HashMap<u32, u32> = HashMap::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return Vec::new();
+        }
+        let mut pe: PROCESSENTRY32W = std::mem::zeroed();
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        if Process32FirstW(snap, &mut pe) != 0 {
+            loop {
+                parent_of.insert(pe.th32ProcessID, pe.th32ParentProcessID);
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+
+    let mut ancestors = Vec::new();
+    let mut cur = start_pid;
+    for _ in 0..10 {
+        let Some(&ppid) = parent_of.get(&cur) else {
+            break;
+        };
+        if ppid == 0 || ppid == cur || ancestors.contains(&ppid) {
+            break;
+        }
+        ancestors.push(ppid);
+        cur = ppid;
+    }
+    ancestors
+}
+
+#[cfg(windows)]
+fn find_visible_window_for_pids(pids: &[u32]) -> usize {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    if pids.is_empty() {
+        return 0;
+    }
+
+    struct SearchCtx<'a> {
+        pids: &'a [u32],
+        best_wt: usize,
+        fallback: usize,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut SearchCtx<'_>) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if !ctx.pids.contains(&pid) {
+            return 1;
+        }
+        let mut cls_buf = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+        if len > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+            if cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS") {
+                ctx.best_wt = hwnd as usize;
+                return 0; // Found Windows Terminal host window!
+            }
+        }
+        if ctx.fallback == 0 {
+            ctx.fallback = hwnd as usize;
+        }
+        1
+    }
+
+    let mut ctx = SearchCtx {
+        pids,
+        best_wt: 0,
+        fallback: 0,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut SearchCtx<'_>) as LPARAM);
+    }
+    if ctx.best_wt != 0 {
+        ctx.best_wt
+    } else {
+        ctx.fallback
+    }
+}
+
+#[cfg(windows)]
+fn find_visible_terminal_window_by_title(title_needle: &str) -> usize {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+    };
+
+    struct TitleSearch<'a> {
+        needle_lower: String,
+        found: usize,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut TitleSearch<'_>) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut cls_buf = [0u16; 64];
+        let clen = unsafe { GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+        if clen <= 0 {
+            return 1;
+        }
+        let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+        if !cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+            && !cls.eq_ignore_ascii_case("ConsoleWindowClass")
+        {
+            return 1;
+        }
+        let mut title_buf = [0u16; 256];
+        let tlen = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        if tlen > 0 {
+            let title = String::from_utf16_lossy(&title_buf[..tlen as usize]).to_ascii_lowercase();
+            if title.contains(&ctx.needle_lower) {
+                ctx.found = hwnd as usize;
+                return 0;
+            }
+        }
+        1
+    }
+
+    let mut ctx = TitleSearch {
+        needle_lower: title_needle.to_ascii_lowercase(),
+        found: 0,
+        _marker: std::marker::PhantomData,
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut TitleSearch<'_>) as LPARAM);
+    }
+    ctx.found
+}
+
+#[cfg(windows)]
+fn detect_console_host_hwnd(pid: u32) -> usize {
+    use windows_sys::Win32::System::Console::GetConsoleWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, IsWindowVisible,
+    };
+
+    // 1. Classic conhost.exe: GetConsoleWindow() returns the visible console window directly.
+    if pid == std::process::id() {
+        let con_hwnd = unsafe { GetConsoleWindow() };
+        if !con_hwnd.is_null() && unsafe { IsWindowVisible(con_hwnd) } != 0 {
+            return con_hwnd as usize;
+        }
+    }
+
+    // 2. Windows Terminal / ConEmu / WezTerm / mintty: walk parent PID chain to locate the visible
+    //    host window (prioritizing Windows Terminal's `CASCADIA_HOSTING_WINDOW_CLASS`).
+    let mut pids = vec![pid];
+    pids.extend(collect_ancestor_pids(pid));
+    let found = find_visible_window_for_pids(&pids);
+    if found != 0 {
+        return found;
+    }
+
+    // 3. Fallback when launched directly in Windows Terminal as the foreground window.
+    if pid == std::process::id() {
+        let fg = unsafe { GetForegroundWindow() };
+        if !fg.is_null() && unsafe { IsWindowVisible(fg) } != 0 {
+            let mut cls_buf = [0u16; 64];
+            let len = unsafe { GetClassNameW(fg, cls_buf.as_mut_ptr(), cls_buf.len() as i32) };
+            if len > 0 {
+                let cls = String::from_utf16_lossy(&cls_buf[..len as usize]);
+                if cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+                    || cls.eq_ignore_ascii_case("ConsoleWindowClass")
+                {
+                    return fg as usize;
+                }
+            }
+        }
+    }
+
+    // 4. Windows 11 Default Terminal Delegation fallback: WindowsTerminal.exe is a sibling
+    //    delegation host rather than an ancestor PID, so locate the visible terminal window
+    //    carrying our `"AgDeck"` console title.
+    find_visible_terminal_window_by_title("AgDeck")
+}
+
+/// Refresh the persisted console host HWND after the TUI has entered alternate screen
+/// (captures Windows 11 delegated Windows Terminal windows that finish surfacing slightly after launch).
+pub fn refresh_tui_instance_hwnd(paths: &AppPaths) {
+    #[cfg(windows)]
+    {
+        let path = tui_instance_record_path(paths);
+        let Ok(raw) = std::fs::read(&path) else {
+            return;
+        };
+        let Ok(mut rec) = serde_json::from_slice::<TuiInstanceRecord>(&raw) else {
+            return;
+        };
+        if rec.pid != std::process::id() {
+            return;
+        }
+        let hwnd = detect_console_host_hwnd(rec.pid);
+        if hwnd != 0 && hwnd != rec.host_hwnd {
+            rec.host_hwnd = hwnd;
+            if let Ok(json) = serde_json::to_vec(&rec) {
+                let _ = std::fs::write(&path, json);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+    }
+}
+
+/// Check whether an interactive AgDeck TUI console is currently running for this `paths` root.
+pub fn is_tui_running(paths: &AppPaths) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
+        use windows_sys::Win32::System::Threading::OpenMutexW;
+        let wide = to_wide(&tui_mutex_name(paths));
+        unsafe {
+            let h = OpenMutexW(SYNCHRONIZE, 0, wide.as_ptr());
+            if !h.is_null() {
+                CloseHandle(h);
+                true
+            } else {
+                false
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        false
+    }
+}
+
+/// Acquire the per-data-dir single-instance mutex for the interactive AgDeck TUI console.
+/// Returns `Ok(Some(guard))` if this process is the sole TUI instance, or `Ok(None)` if another
+/// TUI console for the same data directory is already running.
+pub fn acquire_tui_single_instance(paths: &AppPaths) -> Result<Option<TuiSingleInstanceGuard>> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+        use windows_sys::Win32::System::Console::SetConsoleTitleW;
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+
+        // Ensure the data root exists BEFORE computing `tui_mutex_name` so `canonicalize`
+        // produces the exact same path hash on first launch and every subsequent check.
+        let _ = std::fs::create_dir_all(paths.root());
+        let wide = to_wide(&tui_mutex_name(paths));
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
+        if handle.is_null() {
+            return Err(RuntimeError::Tray(format!(
+                "Failed to create console single-instance mutex: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Ok(None);
+        }
+
+        let title_w = to_wide("AgDeck");
+        unsafe {
+            let _ = SetConsoleTitleW(title_w.as_ptr());
+        }
+
+        let pid = std::process::id();
+        let created_ft = proxy_core::win_tcp::process_identity(pid)
+            .map(|(_, ft)| ft)
+            .unwrap_or(0);
+        let host_hwnd = detect_console_host_hwnd(pid);
+        let rec = TuiInstanceRecord {
+            pid,
+            created_ft,
+            host_hwnd,
+        };
+        let _ = std::fs::create_dir_all(paths.root());
+        if let Ok(json) = serde_json::to_vec(&rec) {
+            let _ = std::fs::write(tui_instance_record_path(paths), json);
+        }
+
+        Ok(Some(TuiSingleInstanceGuard {
+            paths: paths.clone(),
+            handle: handle as usize,
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(Some(TuiSingleInstanceGuard {
+            paths: paths.clone(),
+        }))
+    }
+}
+
+/// Restore and bring the already-running AgDeck TUI console window (Windows Terminal or conhost)
+/// to the foreground. Returns `true` if a live console host window was found and activated.
+pub fn focus_existing_tui_window(paths: &AppPaths) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
+            IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        };
+
+        if !is_tui_running(paths) {
+            return false;
+        }
+        let Ok(raw) = std::fs::read(tui_instance_record_path(paths)) else {
+            return false;
+        };
+        let Ok(rec) = serde_json::from_slice::<TuiInstanceRecord>(&raw) else {
+            return false;
+        };
+        // Verify PID identity so a recycled PID from a stale file is never focused.
+        if rec.created_ft != 0 {
+            let Some((_, live_ft)) = proxy_core::win_tcp::process_identity(rec.pid) else {
+                return false;
+            };
+            if live_ft != rec.created_ft {
+                return false;
+            }
+        }
+
+        let mut target_raw = rec.host_hwnd;
+        let valid_saved = target_raw != 0
+            && unsafe { IsWindow(target_raw as HWND) } != 0
+            && unsafe { IsWindowVisible(target_raw as HWND) } != 0;
+        if !valid_saved {
+            target_raw = detect_console_host_hwnd(rec.pid);
+        }
+        if target_raw == 0 {
+            return false;
+        }
+        let hwnd = target_raw as HWND;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            BringWindowToTop(hwnd);
+            if SetForegroundWindow(hwnd) == 0 {
+                // Temporarily attach to the current foreground window's input queue so Windows
+                // allows transferring focus from a background helper or duplicate launcher.
+                let fg = GetForegroundWindow();
+                let fg_tid = if !fg.is_null() {
+                    GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                } else {
+                    0
+                };
+                let cur_tid = GetCurrentThreadId();
+                if fg_tid != 0 && fg_tid != cur_tid {
+                    let attached = AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+                    BringWindowToTop(hwnd);
+                    let _ = SetForegroundWindow(hwnd);
+                    if attached {
+                        AttachThreadInput(cur_tid, fg_tid, 0);
+                    }
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        false
+    }
+}

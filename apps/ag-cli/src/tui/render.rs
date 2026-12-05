@@ -849,9 +849,9 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         }
         (
             if is_zh {
-                "免 TUN 本地代理直连".to_string()
+                "模式 A｜免 TUN 本地代理直连".to_string()
             } else {
-                "Direct Local Proxy (TUN-Free)".to_string()
+                "Mode A | Direct Local Proxy (TUN-Free)".to_string()
             },
             lines,
         )
@@ -906,9 +906,24 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
             });
         }
         (
-            st.i18n.text("card.exit.title").to_string(),
+            if is_zh {
+                "模式 B｜专属出口与防漏".to_string()
+            } else {
+                "Mode B | Fail-Closed Exclusive Exit".to_string()
+            },
             vec![
                 Line::from(""),
+                kv_line(
+                    if is_zh { "工作模式" } else { "Mode" },
+                    if is_zh {
+                        "专属出口防漏（SSH / SOCKS5 · 断连阻断）"
+                    } else {
+                        "Fail-Closed Exclusive Exit (SSH/SOCKS5)"
+                    },
+                    p.text3,
+                    p.success,
+                    true,
+                ),
                 kv_line(
                     st.i18n.text("label.active_exit"),
                     &exit_name,
@@ -1213,11 +1228,12 @@ fn render_exits(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
 
     let items = st.exits_items();
     let is_direct = st.config.proxy.mode == ProxyMode::DirectLocal;
+    let mp = st.live_proxy.client.mixed_port;
     let mut rows = vec![GroupedRow::Header(
         if is_zh {
-            "代理工作模式（点击或回车一键切换）"
+            "代理工作模式（二选一 · 点击或回车切换）"
         } else {
-            "Proxy Working Mode (Click/Enter)"
+            "Proxy Working Mode (Pick One · Click/Enter)"
         }
         .into(),
     )];
@@ -1229,52 +1245,119 @@ fn render_exits(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         let sel = idx == st.sel_exit;
         let ptr = if sel { "▸" } else { " " };
         match item {
-            ExitsItem::ProxyModeToggle => {
-                let mp = st.live_proxy.client.mixed_port;
-                let (mode_pill, mode_col) = if is_direct {
+            ExitsItem::ModeDirectLocal => {
+                let radio = if is_direct { "●" } else { "○" };
+                let radio_col = if is_direct { p.info } else { p.text3 };
+                let (pill, pill_col) = if is_direct {
                     (
                         if is_zh {
-                            format!("[免 TUN 本地直连 :{mp}]")
+                            format!("[当前生效 :{mp}]")
                         } else {
-                            format!("[Direct Local :{mp}]")
+                            format!("[Active :{mp}]")
                         },
                         p.info,
                     )
                 } else {
                     (
                         if is_zh {
-                            "[专属出口防漏 (SSH/SOCKS5)]".into()
+                            format!("[:{mp} · 免SSH]")
                         } else {
-                            "[Fail-Closed (SSH/SOCKS5)]".into()
+                            format!("[:{mp} · No SSH]")
                         },
-                        p.success,
+                        p.text3,
                     )
+                };
+                let label = if is_zh {
+                    "模式 A · 免TUN本地直连"
+                } else {
+                    "Mode A · Direct Local"
                 };
                 rows.push(GroupedRow::Item {
                     select_idx: idx,
                     selected: sel,
                     spans: vec![
-                        Span::raw(format!(
-                            "{ptr} {}  ",
-                            pad_width(if is_zh { "工作模式" } else { "Proxy Mode" }, 18)
-                        )),
+                        Span::raw(format!("{ptr} ")),
                         Span::styled(
-                            mode_pill,
-                            Style::default().fg(mode_col).add_modifier(Modifier::BOLD),
+                            format!("{radio} "),
+                            Style::default().fg(radio_col).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{} ", pad_width(label, 24)),
+                            if is_direct {
+                                Style::default().fg(p.text1).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(p.text2)
+                            },
+                        ),
+                        Span::styled(
+                            pill,
+                            if is_direct {
+                                Style::default().fg(pill_col).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(pill_col)
+                            },
+                        ),
+                    ],
+                    row_style: Style::default().fg(p.text1),
+                });
+            }
+            ExitsItem::ModeFailClosed => {
+                let is_fc = !is_direct;
+                let radio = if is_fc { "●" } else { "○" };
+                let radio_col = if is_fc { p.success } else { p.text3 };
+                let (pill, pill_col) = if is_fc {
+                    (if is_zh { "[当前生效]" } else { "[Active]" }, p.success)
+                } else {
+                    ("[SSH / SOCKS5]", p.text3)
+                };
+                let label = if is_zh {
+                    "模式 B · 专属出口防漏"
+                } else {
+                    "Mode B · Fail-Closed"
+                };
+                rows.push(GroupedRow::Item {
+                    select_idx: idx,
+                    selected: sel,
+                    spans: vec![
+                        Span::raw(format!("{ptr} ")),
+                        Span::styled(
+                            format!("{radio} "),
+                            Style::default().fg(radio_col).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!("{} ", pad_width(label, 24)),
+                            if is_fc {
+                                Style::default().fg(p.text1).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(p.text2)
+                            },
+                        ),
+                        Span::styled(
+                            pill,
+                            if is_fc {
+                                Style::default().fg(pill_col).add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(pill_col)
+                            },
                         ),
                     ],
                     row_style: Style::default().fg(p.text1),
                 });
                 if is_direct {
+                    rows.push(GroupedRow::StaticNote(if is_zh {
+                        format!("  直走本机 127.0.0.1:{mp}，无需 VPS / 无需改 Clash 脚本")
+                    } else {
+                        format!("  Routes via 127.0.0.1:{mp} — no SSH VPS or Clash rules needed")
+                    }));
+                } else {
                     rows.push(GroupedRow::StaticNote(
                         if is_zh {
-                            "  无需 SSH VPS / 无需开启系统 TUN，直接通过下方本地端口代理 Antigravity"
+                            "  锁死 AI 流量到自建 SSH/SOCKS5，断连阻断不回落机场"
                         } else {
-                            "  No SSH VPS or TUN required — routes Antigravity directly via local proxy port"
+                            "  Pins AI traffic strictly to your SSH/SOCKS5 exit (fail-closed)"
                         }
                         .into(),
                     ));
-                } else {
                     rows.push(GroupedRow::Spacer);
                     rows.push(GroupedRow::Header(
                         if is_zh {
@@ -1288,9 +1371,9 @@ fn render_exits(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                     if st.config.exits.is_empty() {
                         rows.push(GroupedRow::StaticNote(
                             if is_zh {
-                                "  尚未添加任何出口 — 新增 SSH/SOCKS5 出口，或点上方切换为「免 TUN 本地直连」"
+                                "  尚未配置出口（按 N 新增 SSH / M 新增 SOCKS5）"
                             } else {
-                                "  No exit profiles yet — add SSH/SOCKS5 or switch to Direct Local above"
+                                "  No exits yet (press N to add SSH, M for SOCKS5)"
                             }
                             .into(),
                         ));
@@ -1498,24 +1581,269 @@ fn render_exits(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
     render_button_grid(frame, sections[1], st, &btns);
 }
 
+fn build_proxy_mode_detail_lines<'a>(st: &TuiState, focused: ProxyMode) -> Vec<Line<'a>> {
+    let p = st.theme.palette;
+    let is_zh = st.is_zh();
+    let active = st.config.proxy.mode;
+    let mp = st.live_proxy.client.mixed_port;
+    let port_ok = st.live_proxy.mixed_port_open;
+    let rules_locked = st.live_proxy.client.route_state == RouteState::On;
+
+    let status_span = |is_cur: bool| {
+        if is_cur {
+            Span::styled(
+                if is_zh {
+                    " [● 当前生效]"
+                } else {
+                    " [● Active]"
+                },
+                Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                if is_zh {
+                    " [○ 未启用 · 回车切换]"
+                } else {
+                    " [○ Inactive · Enter]"
+                },
+                Style::default().fg(p.warning),
+            )
+        }
+    };
+
+    let mut lines = Vec::new();
+    let focused_is_direct = focused == ProxyMode::DirectLocal;
+
+    // Highlight focused mode first with full structured breakdown
+    if focused_is_direct {
+        lines.push(Line::from(vec![
+            Span::styled(
+                if is_zh {
+                    "模式 A｜免 TUN 本地代理直连"
+                } else {
+                    "Mode A | Direct Local Proxy (TUN-Free)"
+                },
+                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
+            ),
+            status_span(active == ProxyMode::DirectLocal),
+        ]));
+        lines.push(Line::from(""));
+        if is_zh {
+            lines.push(kv_line(
+                "适用场景",
+                "已有 Clash / FlClash / Verge / v2rayN 等本地代理，无需自建 VPS",
+                p.text3,
+                p.text1,
+                false,
+            ));
+            lines.push(kv_line(
+                "工作方式",
+                &format!("直走 http://127.0.0.1:{mp} 启动 Antigravity、切号与查额度"),
+                p.text3,
+                p.text1,
+                false,
+            ));
+            lines.push(kv_line(
+                "主要优点",
+                "无需开系统 TUN、不改代理脚本，即开即用（类似 agy-powertools）",
+                p.text3,
+                p.accent2,
+                false,
+            ));
+        } else {
+            lines.push(kv_line(
+                "Best For",
+                "Users with Clash / FlClash / Verge / v2rayN and no SSH VPS",
+                p.text3,
+                p.text1,
+                false,
+            ));
+            lines.push(kv_line(
+                "How It Works",
+                &format!("Routes Antigravity, OAuth & quotas directly via http://127.0.0.1:{mp}"),
+                p.text3,
+                p.text1,
+                false,
+            ));
+            lines.push(kv_line(
+                "Benefits",
+                "No system TUN, no Clash script injection — ready immediately",
+                p.text3,
+                p.accent2,
+                false,
+            ));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                if is_zh {
+                    "对比｜模式 B（专属出口防漏）"
+                } else {
+                    "Compare | Mode B (Fail-Closed Exit)"
+                },
+                Style::default().fg(p.text2).add_modifier(Modifier::BOLD),
+            ),
+            if active == ProxyMode::FailClosed {
+                Span::styled(
+                    if is_zh {
+                        " [● 当前生效]"
+                    } else {
+                        " [● Active]"
+                    },
+                    Style::default().fg(p.success),
+                )
+            } else {
+                Span::styled("", Style::default())
+            },
+        ]));
+        lines.push(Line::from(Span::styled(
+            if is_zh {
+                "  将 Google / Claude / GPT 锁死到自建 SSH VPS 或独享 SOCKS5，断连即阻断。"
+            } else {
+                "  Pins Google / Claude / GPT strictly to your SSH VPS or SOCKS5; blocks on disconnect."
+            },
+            Style::default().fg(p.text3),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                if is_zh {
+                    "模式 B｜专属出口防漏隔离"
+                } else {
+                    "Mode B | Fail-Closed Exclusive Exit"
+                },
+                Style::default().fg(p.success).add_modifier(Modifier::BOLD),
+            ),
+            status_span(active == ProxyMode::FailClosed),
+        ]));
+        lines.push(Line::from(""));
+        if is_zh {
+            lines.push(kv_line(
+                "适用场景",
+                "拥有干净独立 SSH VPS 或住宅 SOCKS5，需要严格防风控隔离",
+                p.text3,
+                p.text1,
+                false,
+            ));
+            lines.push(kv_line(
+                "工作方式",
+                "在 FlClash / Clash Verge 注入防漏脚本，将指定 AI 域名锁死到专属出口",
+                p.text3,
+                p.text1,
+                false,
+            ));
+            lines.push(kv_line(
+                "主要优点",
+                "断连宁可阻断也不回落机场；支持按账号绑定独立出口与密码自动免密",
+                p.text3,
+                p.accent2,
+                false,
+            ));
+        } else {
+            lines.push(kv_line(
+                "Best For",
+                "Dedicated clean SSH VPS or SOCKS5 exits for strict anti-risk isolation",
+                p.text3,
+                p.text1,
+                false,
+            ));
+            lines.push(kv_line(
+                "How It Works",
+                "Injects Fail-Closed rules into FlClash / Clash Verge to pin AI domains",
+                p.text3,
+                p.text1,
+                false,
+            ));
+            lines.push(kv_line(
+                "Benefits",
+                "Blocks rather than leaking on disconnect; supports per-account bound exits",
+                p.text3,
+                p.accent2,
+                false,
+            ));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                if is_zh {
+                    "对比｜模式 A（免 TUN 本地代理直连）"
+                } else {
+                    "Compare | Mode A (Direct Local Proxy)"
+                },
+                Style::default().fg(p.text2).add_modifier(Modifier::BOLD),
+            ),
+            if active == ProxyMode::DirectLocal {
+                Span::styled(
+                    if is_zh {
+                        " [● 当前生效]"
+                    } else {
+                        " [● Active]"
+                    },
+                    Style::default().fg(p.info),
+                )
+            } else {
+                Span::styled("", Style::default())
+            },
+        ]));
+        lines.push(Line::from(Span::styled(
+            if is_zh {
+                format!(
+                    "  无需 SSH VPS、不改 Clash 脚本，直接通过 127.0.0.1:{mp} 免 TUN 启动与切号。"
+                )
+            } else {
+                format!(
+                    "  No SSH VPS or Clash script changes — routes directly via 127.0.0.1:{mp}."
+                )
+            },
+            Style::default().fg(p.text3),
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(
+            if is_zh {
+                "实时状态  "
+            } else {
+                "Live      "
+            },
+            Style::default().fg(p.text3),
+        ),
+        Span::styled(
+            format!(
+                "127.0.0.1:{mp} ({})",
+                if port_ok {
+                    st.i18n.text("common.running")
+                } else {
+                    st.i18n.text("common.stopped")
+                }
+            ),
+            Style::default().fg(if port_ok { p.success } else { p.danger }),
+        ),
+        Span::styled("  |  ", Style::default().fg(p.text3)),
+        Span::styled(
+            if is_zh {
+                format!("防漏脚本: {}", if rules_locked { "已锁" } else { "未锁" })
+            } else {
+                format!(
+                    "Fail-Closed Script: {}",
+                    if rules_locked { "Mounted" } else { "Off" }
+                )
+            },
+            Style::default().fg(if rules_locked { p.warning } else { p.text3 }),
+        ),
+    ]));
+    lines
+}
+
 fn build_exit_detail_lines<'a>(st: &TuiState, selected: Option<&ExitsItem>) -> Vec<Line<'a>> {
     let p = st.theme.palette;
     let is_zh = st.is_zh();
     match selected {
-        Some(ExitsItem::ProxyModeToggle) => plain_help_lines(
-            p,
-            st.i18n.text("action.exit.proxy_mode"),
-            if is_zh {
-                "支持两种模式按需一键切换：\n• 免 TUN 本地直连（类似 agy-powertools）：无需 SSH VPS、不改动 Clash 规则、无需开系统 TUN，直接通过 127.0.0.1:7890 等本地代理端口启动 Antigravity、切号与查额度，兼容 Clash / FlClash / Clash Verge / v2rayN / sing-box。\n• 专属出口防漏：将 Google / Claude / GPT 流量在代理软件内锁死到自建 SSH VPS 或独享 SOCKS5，断连即阻断。"
-            } else {
-                "Switch anytime between two workflows:\n• Direct Local Proxy (TUN-free, like agy-powertools): No SSH VPS, no Clash script injection, no TUN needed — routes Antigravity, OAuth, quotas & switching directly via 127.0.0.1:7890 (works with Clash / FlClash / Clash Verge / v2rayN / sing-box).\n• Fail-Closed Exclusive Exit: Pins Google/Claude/GPT strictly to your dedicated SSH VPS or SOCKS5."
-            },
-            &format!(
-                "Mode: {} | Endpoint: http://127.0.0.1:{}",
-                st.config.proxy.mode.as_str(),
-                st.live_proxy.client.mixed_port
-            ),
-        ),
+        Some(ExitsItem::ModeDirectLocal) => {
+            build_proxy_mode_detail_lines(st, ProxyMode::DirectLocal)
+        }
+        Some(ExitsItem::ModeFailClosed) => build_proxy_mode_detail_lines(st, ProxyMode::FailClosed),
         Some(ExitsItem::ExitProfile(i)) => {
             if let Some(e) = st.config.exits.get(*i) {
                 let mut lines = vec![

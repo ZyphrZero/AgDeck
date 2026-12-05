@@ -354,7 +354,8 @@ pub struct ClickRegion {
 /// Selectable rows inside `[1] 出口与防漏`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitsItem {
-    ProxyModeToggle,
+    ModeDirectLocal,
+    ModeFailClosed,
     ExitProfile(usize),
     PinGoogle,
     PinClaude,
@@ -1009,12 +1010,12 @@ impl TuiState {
                         ActionButtonSpec {
                             shortcut: Some("E"),
                             label: if is_zh {
-                                "切回专属出口防漏"
+                                "切到模式 B：专属防漏"
                             } else {
-                                "Switch to Fail-Closed"
+                                "Switch to Mode B (Fail-Closed)"
                             }
                             .into(),
-                            cmd_id: "exit.proxy_mode".into(),
+                            cmd_id: "exit.mode.fail_closed".into(),
                             accent: BtnTone::Normal,
                         },
                         ActionButtonSpec {
@@ -1107,12 +1108,14 @@ impl TuiState {
                         ActionButtonSpec {
                             shortcut: None,
                             label: if is_zh {
-                                "切换免TUN直连(7890)"
+                                format!(
+                                    "切到模式 A：免TUN直连(:{})",
+                                    self.live_proxy.client.mixed_port
+                                )
                             } else {
-                                "Direct Local (7890)"
-                            }
-                            .into(),
-                            cmd_id: "exit.proxy_mode".into(),
+                                format!("Mode A: Direct (:{})", self.live_proxy.client.mixed_port)
+                            },
+                            cmd_id: "exit.mode.direct".into(),
                             accent: BtnTone::Normal,
                         },
                         ActionButtonSpec {
@@ -1651,7 +1654,7 @@ impl TuiState {
     }
 
     pub fn exits_items(&self) -> Vec<ExitsItem> {
-        let mut items = vec![ExitsItem::ProxyModeToggle];
+        let mut items = vec![ExitsItem::ModeDirectLocal, ExitsItem::ModeFailClosed];
         if self.config.proxy.mode == ProxyMode::DirectLocal {
             items.push(ExitsItem::MixedPortConfig);
             items.push(ExitsItem::ClientTypeCycle);

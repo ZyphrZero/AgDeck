@@ -109,6 +109,24 @@ pub fn run_tui(
     theme_override: Option<&str>,
     style_override: Option<&str>,
 ) -> Result<()> {
+    // Enforce single TUI console per data directory BEFORE rebinding stdio or entering raw mode:
+    // if another console is already open, focus its terminal window and exit cleanly.
+    let Some(_tui_singleton) = runtime_core::acquire_tui_single_instance(&paths)? else {
+        let focused = runtime_core::focus_existing_tui_window(&paths);
+        if i18n.locale().starts_with("zh") {
+            if focused {
+                eprintln!("[AgDeck] 控制台已在运行中，已切换到现有窗口。");
+            } else {
+                eprintln!("[AgDeck] 控制台已在运行中（同一数据目录仅允许打开一个控制台）。");
+            }
+        } else if focused {
+            eprintln!("[AgDeck] AgDeck console is already running; focused the existing window.");
+        } else {
+            eprintln!("[AgDeck] AgDeck console is already running for this data directory.");
+        }
+        return Ok(());
+    };
+
     // Rebind CONIN$/CONOUT$ if a parent launcher accidentally passed NUL/invalid stdio handles
     // alongside CREATE_NEW_CONSOLE (prevents blank terminal windows).
     runtime_core::ensure_console_stdio_attached();
@@ -155,6 +173,7 @@ pub fn run_tui(
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     enable_raw_mode()?;
     let _guard = TerminalGuard;
+    runtime_core::refresh_tui_instance_hwnd(&state.paths);
 
     // Gate terminal teardown strictly to main-thread panics so a background worker panic
     // (caught by catch_unwind) never corrupts the live TUI session.
@@ -1336,8 +1355,11 @@ fn activate_current_list_item(
             }
         }
         Section::Exits => match st.exits_items().get(st.sel_exit).cloned() {
-            Some(ExitsItem::ProxyModeToggle) => {
-                dispatch_command(st, "exit.proxy_mode", tx, poll_inflight)
+            Some(ExitsItem::ModeDirectLocal) => {
+                dispatch_command(st, "exit.mode.direct", tx, poll_inflight)
+            }
+            Some(ExitsItem::ModeFailClosed) => {
+                dispatch_command(st, "exit.mode.fail_closed", tx, poll_inflight)
             }
             Some(ExitsItem::ExitProfile(i)) => {
                 if let Some(e) = st.config.exits.get(i).cloned() {
@@ -3546,41 +3568,65 @@ fn execute_confirmed_command(
 ) {
     let is_zh = st.is_zh();
     match cmd_id {
-        "exit.proxy_mode" => {
-            let next = st.config.proxy.mode.toggle();
+        "exit.proxy_mode" | "exit.mode.direct" | "exit.mode.fail_closed" => {
+            let next = match cmd_id {
+                "exit.mode.direct" => ProxyMode::DirectLocal,
+                "exit.mode.fail_closed" => ProxyMode::FailClosed,
+                _ => st.config.proxy.mode.toggle(),
+            };
+            if next == st.config.proxy.mode {
+                st.status_banner = match next {
+                    ProxyMode::DirectLocal => {
+                        if is_zh {
+                            "[OK] 当前已处于「模式 A：免 TUN 本地代理直连」".into()
+                        } else {
+                            "[OK] Already using Mode A: Direct Local Proxy".into()
+                        }
+                    }
+                    ProxyMode::FailClosed => {
+                        if is_zh {
+                            "[OK] 当前已处于「模式 B：专属出口防漏隔离」".into()
+                        } else {
+                            "[OK] Already using Mode B: Fail-Closed Exclusive Exit".into()
+                        }
+                    }
+                };
+                return;
+            }
             match update_config_locked(st, |cfg| {
                 cfg.proxy.mode = next;
                 Ok(())
             }) {
                 Ok(()) => {
+                    st.live_proxy.proxy_mode = next;
                     let mp = st.live_proxy.client.mixed_port;
                     let msg = match next {
                         ProxyMode::DirectLocal => {
                             if st.live_proxy.client.route_state == RouteState::On {
                                 if is_zh {
                                     format!(
-                                        "[OK] 已切换为免 TUN 本地代理直连 (127.0.0.1:{mp})；提示：代理软件内仍有旧防漏脚本，如需还原请点「卸载旧防漏脚本」"
+                                        "[OK] 已切到模式 A：免 TUN 本地代理直连 (127.0.0.1:{mp})；提示：代理软件内仍有旧防漏脚本，如需还原请点「卸载旧防漏脚本」"
                                     )
                                 } else {
                                     format!(
-                                        "[OK] Switched to Direct Local Proxy (127.0.0.1:{mp}); note: previous Fail-Closed script is still mounted in your proxy app"
+                                        "[OK] Switched to Mode A: Direct Local Proxy (127.0.0.1:{mp}); note: previous Fail-Closed script is still mounted in your proxy app"
                                     )
                                 }
                             } else if is_zh {
                                 format!(
-                                    "[OK] 已切换为免 TUN 本地代理直连模式（直走 127.0.0.1:{mp}，无需 SSH / TUN）"
+                                    "[OK] 已切到模式 A：免 TUN 本地代理直连（直走 127.0.0.1:{mp}，无需 SSH / TUN）"
                                 )
                             } else {
                                 format!(
-                                    "[OK] Switched to Direct Local Proxy mode (127.0.0.1:{mp}, no SSH/TUN required)"
+                                    "[OK] Switched to Mode A: Direct Local Proxy (127.0.0.1:{mp}, no SSH/TUN required)"
                                 )
                             }
                         }
                         ProxyMode::FailClosed => {
                             if is_zh {
-                                "[OK] 已切换为专属出口防漏模式（SSH / SOCKS5）".into()
+                                "[OK] 已切到模式 B：专属出口防漏隔离（SSH / SOCKS5）".into()
                             } else {
-                                "[OK] Switched to Fail-Closed Exclusive Exit mode (SSH / SOCKS5)"
+                                "[OK] Switched to Mode B: Fail-Closed Exclusive Exit (SSH / SOCKS5)"
                                     .into()
                             }
                         }
@@ -5535,5 +5581,64 @@ mod tests {
         let report = build_update_report_lines(st.update_info.as_ref().unwrap(), true);
         assert!(report.iter().any(|l| l.contains("v9.9.9")));
         assert!(report.iter().any(|l| l.contains("AgDeck-win64.zip")));
+    }
+
+    #[test]
+    fn proxy_mode_radio_items_and_structured_comparison_render_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let cfg = AppConfig::default();
+        let sec = SecretStore::default();
+        let i18n = I18n::load(Some("zh-CN")).unwrap();
+        let mut st = TuiState::load(paths, None, cfg, sec, i18n, Some("obsidian"), Some("bento"));
+        let (tx, _rx) = mpsc::channel();
+        let inflight = Arc::new(AtomicBool::new(false));
+
+        st.set_section(Section::Exits);
+        st.sel_exit = 0; // ExitsItem::ModeDirectLocal
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        let decode = |buf: &ratatui::buffer::Buffer, w: u16, h: u16| -> String {
+            use unicode_width::UnicodeWidthStr;
+            (0..h)
+                .map(|y| {
+                    let mut line = String::new();
+                    let mut x = 0u16;
+                    while x < w {
+                        let sym = buf[(x, y)].symbol();
+                        line.push_str(sym);
+                        x += (UnicodeWidthStr::width(sym) as u16).max(1);
+                    }
+                    line
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // FailClosed active initially -> both Mode A and Mode B must be visible without truncation.
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let screen_fc = decode(term.backend().buffer(), 120, 34);
+        assert!(screen_fc.contains("模式 A · 免TUN本地直连"));
+        assert!(screen_fc.contains("模式 B · 专属出口防漏"));
+        assert!(screen_fc.contains("[当前生效]"));
+        assert!(screen_fc.contains("适用场景"));
+        assert!(screen_fc.contains("主要优点"));
+
+        // Selecting Mode A explicitly switches to DirectLocal and updates radio & badge.
+        dispatch_command(&mut st, "exit.mode.direct", &tx, &inflight);
+        assert_eq!(st.config.proxy.mode, ProxyMode::DirectLocal);
+        assert_eq!(st.live_proxy.proxy_mode, ProxyMode::DirectLocal);
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let screen_dl = decode(term.backend().buffer(), 120, 34);
+        assert!(screen_dl.contains("模式 A · 免TUN本地直连"));
+        assert!(screen_dl.contains("模式 B · 专属出口防漏"));
+        assert!(screen_dl.contains("[当前生效 :"));
+
+        // Selecting Mode A again is idempotent (does not toggle back accidentally).
+        dispatch_command(&mut st, "exit.mode.direct", &tx, &inflight);
+        assert_eq!(st.config.proxy.mode, ProxyMode::DirectLocal);
+
+        // Selecting Mode B switches cleanly back to FailClosed.
+        dispatch_command(&mut st, "exit.mode.fail_closed", &tx, &inflight);
+        assert_eq!(st.config.proxy.mode, ProxyMode::FailClosed);
     }
 }
