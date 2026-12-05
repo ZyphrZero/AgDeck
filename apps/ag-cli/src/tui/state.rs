@@ -8,7 +8,7 @@ use app_core::{
 use patcher_core::{PatchCache, TargetInspection, TargetKind};
 use proxy_core::{ExitLinkState, ProxyLiveSnapshot, RouteState, sample_live_status};
 use ratatui::layout::Rect;
-use runtime_core::{PowertoolsStatus, ShortcutStatus, TrayStatus};
+use runtime_core::{PowertoolsStatus, ShortcutStatus, TrayStatus, UpdateCheckCache};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -410,6 +410,8 @@ pub enum SettingsItem {
     TrayToggleRunning,
     TrayAutoStartWithTui,
     TrayWindowsAutostart,
+    CheckUpdates,
+    ToggleAutoUpdate,
     OpenTheme,
     ToggleLang,
     OpenSecretCard,
@@ -417,10 +419,12 @@ pub enum SettingsItem {
 }
 
 impl SettingsItem {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::TrayToggleRunning,
         Self::TrayAutoStartWithTui,
         Self::TrayWindowsAutostart,
+        Self::CheckUpdates,
+        Self::ToggleAutoUpdate,
         Self::OpenTheme,
         Self::ToggleLang,
         Self::OpenSecretCard,
@@ -432,6 +436,8 @@ impl SettingsItem {
             Self::TrayToggleRunning => "tray.toggle_running",
             Self::TrayAutoStartWithTui => "tray.toggle_auto",
             Self::TrayWindowsAutostart => "tray.toggle_autostart",
+            Self::CheckUpdates => "update.check",
+            Self::ToggleAutoUpdate => "update.toggle_auto",
             Self::OpenTheme => "ui.theme",
             Self::ToggleLang => "ui.lang",
             Self::OpenSecretCard => "ui.secret_card",
@@ -746,6 +752,21 @@ pub fn builtin_commands() -> Vec<PaletteCommand> {
             section: Section::Settings,
         },
         PaletteCommand {
+            id: "update.check",
+            label_key: "action.update.check",
+            section: Section::Settings,
+        },
+        PaletteCommand {
+            id: "update.open",
+            label_key: "action.update.open",
+            section: Section::Settings,
+        },
+        PaletteCommand {
+            id: "update.toggle_auto",
+            label_key: "action.update.toggle_auto",
+            section: Section::Settings,
+        },
+        PaletteCommand {
             id: "ui.toggle_logs",
             label_key: "action.ui.toggle_logs",
             section: Section::Settings,
@@ -790,6 +811,7 @@ pub struct TuiState {
     pub ide_shortcut: Option<ShortcutStatus>,
     pub powertools: Option<PowertoolsStatus>,
     pub tray_status: TrayStatus,
+    pub update_info: Option<UpdateCheckCache>,
 
     pub sel_overview: usize,
     pub sel_exit: usize,
@@ -857,6 +879,7 @@ impl TuiState {
             config.targets.force_http1,
         ));
         let tray_status = runtime_core::inspect_tray_status(&paths);
+        let update_info = UpdateCheckCache::load_cached(&paths);
 
         let theme_idx = THEME_IDS
             .iter()
@@ -900,6 +923,7 @@ impl TuiState {
             ide_shortcut,
             powertools,
             tray_status,
+            update_info,
             sel_overview: 0,
             sel_exit: 0,
             sel_account: 0,
@@ -1450,6 +1474,36 @@ impl TuiState {
                     .into(),
                     cmd_id: "tray.toggle_autostart".into(),
                     accent: BtnTone::Normal,
+                },
+                ActionButtonSpec {
+                    shortcut: Some("U"),
+                    label: if is_zh {
+                        "检查 GitHub 更新"
+                    } else {
+                        "Check Updates"
+                    }
+                    .into(),
+                    cmd_id: "update.check".into(),
+                    accent: BtnTone::Primary,
+                },
+                ActionButtonSpec {
+                    shortcut: Some("O"),
+                    label: if is_zh {
+                        "打开 Release 页"
+                    } else {
+                        "Open Release"
+                    }
+                    .into(),
+                    cmd_id: "update.open".into(),
+                    accent: if self
+                        .update_info
+                        .as_ref()
+                        .is_some_and(UpdateCheckCache::has_available_update)
+                    {
+                        BtnTone::Warn
+                    } else {
+                        BtnTone::Normal
+                    },
                 },
                 ActionButtonSpec {
                     shortcut: Some("T"),

@@ -12,7 +12,7 @@ use app_core::{
 use clap::Parser;
 use cli::{
     AccountCmd, Cli, Commands, ConfigCmd, DeviceCmd, ExitCmd, PatchCmd, ShortcutCmd, TrayCmd,
-    VaultCmd,
+    UpdateCmd, VaultCmd,
 };
 use patcher_core::{PatchCache, TargetKind};
 use runtime_core::{
@@ -33,6 +33,7 @@ struct UnifiedStatus {
     active_keyring_email: Option<String>,
     accounts_count: usize,
     patch_targets: Vec<patcher_core::TargetInspection>,
+    update: Option<runtime_core::UpdateCheckCache>,
 }
 
 pub(crate) fn target_patch_overrides(config: &AppConfig) -> Vec<(TargetKind, Option<&str>)> {
@@ -206,6 +207,7 @@ fn write_uac_result_exclusive(result_file: &std::path::Path, bytes: &[u8]) -> Re
 }
 
 fn run_monitor_exec(target: &str, proxy: &str, work_dir: Option<&std::path::Path>, cmd: &[String]) {
+    runtime_core::ensure_console_stdio_attached();
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
@@ -352,11 +354,13 @@ fn main() -> Result<()> {
             let patch_targets = cache.inspect_all(&overrides, refresh_patch);
             cache.save(&paths.patch_cache_file());
 
+            let update = runtime_core::UpdateCheckCache::load_cached(&paths);
             let status = UnifiedStatus {
                 proxy,
                 active_keyring_email,
                 accounts_count,
                 patch_targets,
+                update,
             };
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
@@ -394,6 +398,16 @@ fn main() -> Result<()> {
                     status.active_keyring_email.as_deref().unwrap_or("(empty)"),
                     status.accounts_count
                 );
+                if let Some(ref upd) = status.update
+                    && upd.has_available_update()
+                {
+                    println!(
+                        "Update  : {} available (current v{}) -> {}",
+                        upd.display_latest_label().unwrap_or_default(),
+                        upd.current_version,
+                        upd.release_url
+                    );
+                }
                 for t in &status.patch_targets {
                     let mut flags = Vec::new();
                     if let Some(ls) = t.bundled_loader_state {
@@ -489,6 +503,58 @@ fn main() -> Result<()> {
                 })?;
             }
         },
+        Commands::Update { action } => match action {
+            UpdateCmd::Check { force } => {
+                let info = runtime_core::check_github_release_update(&paths, &config, force)?;
+                emit(&info, cli.json, |u| {
+                    println!("repo            = {}", runtime_core::GITHUB_REPO);
+                    println!("current_version = v{}", u.current_version);
+                    if u.no_release_yet {
+                        println!("status          = No GitHub Release published yet");
+                        println!("releases_url    = {}", u.release_url);
+                    } else if u.has_available_update() {
+                        println!(
+                            "latest_version  = {} [UPDATE AVAILABLE]",
+                            u.display_latest_label().unwrap_or_default()
+                        );
+                        if let Some(ref pub_at) = u.published_at {
+                            println!("published_at    = {pub_at}");
+                        }
+                        println!("release_url     = {}", u.release_url);
+                        if !u.assets.is_empty() {
+                            println!("assets          = {} file(s)", u.assets.len());
+                            for a in &u.assets {
+                                println!("  - {} ({:.1} MB)", a.name, a.size as f64 / 1_048_576.0);
+                            }
+                        }
+                    } else if let Some(ref err) = u.last_error {
+                        println!("status          = [CACHED ERROR] {err}");
+                        println!("hint            = Run `agdeck update check --force` to retry");
+                        println!("releases_url    = {}", u.release_url);
+                    } else {
+                        println!(
+                            "latest_version  = {} [UP TO DATE]",
+                            u.display_latest_label()
+                                .unwrap_or_else(|| format!("v{}", u.current_version))
+                        );
+                        println!("release_url     = {}", u.release_url);
+                    }
+                    if let Some(ref via) = u.via_proxy {
+                        println!("checked_via     = {via}");
+                    }
+                })?;
+            }
+            UpdateCmd::Open => {
+                let cached = runtime_core::UpdateCheckCache::load_cached(&paths);
+                let url = runtime_core::open_release_page(
+                    cached.as_ref().map(|u| u.release_url.as_str()),
+                )?;
+                let payload = serde_json::json!({ "opened_url": url });
+                emit(&payload, cli.json, |_| {
+                    println!("[OK] Opened release page: {url}");
+                })?;
+            }
+        },
         Commands::Config { action } => match action {
             ConfigCmd::Show => {
                 emit(&config, cli.json, |c| {
@@ -497,6 +563,7 @@ fn main() -> Result<()> {
                     println!("mixed_port           = {:?}", c.proxy.mixed_port);
                     println!("active_exit_id       = {:?}", c.proxy.active_exit_id);
                     println!("guard_badge          = [{}]", c.proxy.guard_badge());
+                    println!("auto_check_updates   = {}", c.ui.auto_check_updates);
                     println!("force_http1          = {}", c.targets.force_http1);
                     println!(
                         "hot_switch_kill_ls   = {}",
@@ -527,6 +594,7 @@ fn main() -> Result<()> {
                     mixed_port,
                     force_http1,
                     hot_switch,
+                    auto_check_updates,
                     quota_refresh_mins,
                     account_sort,
                     flclash_exe,
@@ -565,6 +633,9 @@ fn main() -> Result<()> {
                 }
                 if let Some(v) = hot_switch {
                     config.targets.hot_switch_kill_ls_only = v;
+                }
+                if let Some(v) = auto_check_updates {
+                    config.ui.auto_check_updates = v;
                 }
                 if let Some(mins) = quota_refresh_mins {
                     config.quota.auto_refresh_interval_mins = mins;

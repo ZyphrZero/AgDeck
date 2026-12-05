@@ -298,17 +298,14 @@ fn run_direct_launch(
 fn open_console_tui(custom_data_dir: Option<&Path>) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-
         let cli_exe = runtime_core::find_cli_exe().unwrap_or_else(|| PathBuf::from("agdeck.exe"));
-
-        let mut cmd = std::process::Command::new(&cli_exe);
+        let mut args = Vec::new();
         if let Some(dir) = custom_data_dir {
-            cmd.arg("--data-dir").arg(dir);
+            args.push("--data-dir".to_string());
+            args.push(dir.to_string_lossy().into_owned());
         }
-        cmd.creation_flags(CREATE_NEW_CONSOLE);
-        let _ = cmd.spawn();
+        let work_dir = cli_exe.parent();
+        let _ = runtime_core::spawn_console_process(&cli_exe, &args, work_dir);
     }
     #[cfg(not(windows))]
     {
@@ -396,8 +393,9 @@ mod win_tray {
     use patcher_core::{PatchCache, TargetKind};
     use proxy_core::{ExitLinkState, ProxyLiveSnapshot, RouteState};
     use runtime_core::{
-        SwitchOptions, TRAY_WINDOW_CLASS, refresh_all_accounts_quota, switch_account_fail_closed,
-        tray_mutex_name, tray_window_title,
+        CURRENT_VERSION, SwitchOptions, TRAY_WINDOW_CLASS, UpdateCheckCache,
+        check_github_release_update, open_release_page, refresh_all_accounts_quota,
+        switch_account_fail_closed, tray_mutex_name, tray_window_title,
     };
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -680,6 +678,8 @@ mod win_tray {
     const CMD_EXIT_TAKEOVER: usize = 1006;
     const CMD_REFRESH_QUOTAS: usize = 1007;
     const CMD_TOGGLE_PROXY_MODE: usize = 1008;
+    const CMD_UPDATE_OPEN: usize = 1009;
+    const CMD_UPDATE_CHECK: usize = 1010;
     const CMD_QUIT: usize = 1099;
     const CMD_EXIT_BASE: usize = 2000;
     const CMD_ACCOUNT_BASE: usize = 3000;
@@ -711,6 +711,7 @@ mod win_tray {
         active_email: String,
         patch_alerts: usize,
         health: TrayHealth,
+        update_info: Option<UpdateCheckCache>,
     }
 
     /// Pre-created immutable status icons kept alive for the entire tray lifetime (zero UAF risk).
@@ -759,6 +760,7 @@ mod win_tray {
         hwnd: AtomicUsize,
         refresh_in_flight: AtomicBool,
         quota_refresh_in_flight: AtomicBool,
+        update_check_in_flight: AtomicBool,
         action_busy: AtomicBool,
         active_workers: AtomicUsize,
         shutting_down: AtomicBool,
@@ -859,6 +861,7 @@ mod win_tray {
             0
         };
         let health = compute_health(&proxy, patch_alerts);
+        let update_info = UpdateCheckCache::load_cached(paths);
         TraySnapshot {
             cfg,
             accounts,
@@ -867,6 +870,7 @@ mod win_tray {
             active_email,
             patch_alerts,
             health,
+            update_info,
         }
     }
 
@@ -997,6 +1001,22 @@ mod win_tray {
         out
     }
 
+    fn append_tooltip_update_notice(mut text: String, snap: &TraySnapshot, is_zh: bool) -> String {
+        if let Some(tag) = snap
+            .update_info
+            .as_ref()
+            .filter(|u| u.has_available_update())
+            .and_then(|u| u.display_latest_label())
+        {
+            if is_zh {
+                text.push_str(&format!("\n★ 发现新版本 {tag}"));
+            } else {
+                text.push_str(&format!("\n★ Update {tag}"));
+            }
+        }
+        text
+    }
+
     fn build_tooltip_text(snap: &TraySnapshot) -> String {
         let i18n = load_i18n_for(Some(&snap.cfg));
         let is_zh = i18n.locale().starts_with("zh");
@@ -1020,20 +1040,22 @@ mod win_tray {
         };
 
         if snap.active_email == "-" || snap.active_email.trim().is_empty() {
-            if snap.cfg.proxy.mode == ProxyMode::DirectLocal {
-                return format!("AgDeck | {lock_label}");
-            }
-            let exit_name = snap
-                .proxy
-                .active_exit
-                .as_ref()
-                .map(|e| e.name.as_str())
-                .unwrap_or_else(|| i18n.text("common.none"));
-            return format!(
-                "AgDeck | {} | {}",
-                truncate_chars(exit_name, 16),
-                lock_label
-            );
+            let base = if snap.cfg.proxy.mode == ProxyMode::DirectLocal {
+                format!("AgDeck | {lock_label}")
+            } else {
+                let exit_name = snap
+                    .proxy
+                    .active_exit
+                    .as_ref()
+                    .map(|e| e.name.as_str())
+                    .unwrap_or_else(|| i18n.text("common.none"));
+                format!(
+                    "AgDeck | {} | {}",
+                    truncate_chars(exit_name, 16),
+                    lock_label
+                )
+            };
+            return append_tooltip_update_notice(base, snap, is_zh);
         }
 
         let now_ts = chrono::Utc::now().timestamp();
@@ -1046,10 +1068,14 @@ mod win_tray {
         let line1 = format!("AgDeck | {lock_label} | {email_short}{tier_str}");
 
         let Some(q) = q_opt else {
-            return line1;
+            return append_tooltip_update_notice(line1, snap, is_zh);
         };
         if q.is_abnormal() {
-            return format!("{line1}\n{}", q.compact_summary(is_zh, now_ts));
+            return append_tooltip_update_notice(
+                format!("{line1}\n{}", q.compact_summary(is_zh, now_ts)),
+                snap,
+                is_zh,
+            );
         }
 
         let mut lines = vec![line1];
@@ -1081,7 +1107,7 @@ mod win_tray {
             lines.push(format!("{} {win}", pool.pool_name));
         }
         // Fits comfortably within Windows NOTIFYICONDATAW.szTip 127 UTF-16 char limit.
-        lines.join("\n")
+        append_tooltip_update_notice(lines.join("\n"), snap, is_zh)
     }
 
     fn build_owner_draw_quota_rows(
@@ -1318,6 +1344,7 @@ mod win_tray {
         clear_action_busy: bool,
         clear_refresh: bool,
         clear_quota_refresh: bool,
+        clear_update_check: bool,
     }
 
     impl Drop for WorkerGuard {
@@ -1331,6 +1358,11 @@ mod win_tray {
             if self.clear_quota_refresh {
                 self.rt
                     .quota_refresh_in_flight
+                    .store(false, Ordering::Release);
+            }
+            if self.clear_update_check {
+                self.rt
+                    .update_check_in_flight
                     .store(false, Ordering::Release);
             }
             self.rt.active_workers.fetch_sub(1, Ordering::AcqRel);
@@ -1358,6 +1390,7 @@ mod win_tray {
                 clear_action_busy: false,
                 clear_refresh: true,
                 clear_quota_refresh: false,
+                clear_update_check: false,
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let fresh = sample_tray_snapshot(&rt.paths, true);
@@ -1424,6 +1457,7 @@ mod win_tray {
                 clear_action_busy: false,
                 clear_refresh: false,
                 clear_quota_refresh: true,
+                clear_update_check: false,
             };
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let cfg = AppConfig::load_or_default(&rt.paths).unwrap_or_default();
@@ -1442,6 +1476,88 @@ mod win_tray {
             }));
             if !rt.shutting_down.load(Ordering::Acquire) {
                 trigger_background_refresh();
+            }
+        });
+    }
+
+    fn maybe_trigger_background_update_check() {
+        let Some(rt) = TRAY_RT.get().cloned() else {
+            return;
+        };
+        if rt.shutting_down.load(Ordering::Acquire)
+            || rt.action_busy.load(Ordering::Acquire)
+            || rt.hwnd.load(Ordering::Acquire) == 0
+        {
+            return;
+        }
+        let snap = rt
+            .snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !snap.cfg.ui.auto_check_updates {
+            return;
+        }
+        let now_ts = chrono::Utc::now().timestamp();
+        if snap
+            .update_info
+            .as_ref()
+            .is_some_and(|u| u.is_fresh(now_ts))
+        {
+            return;
+        }
+        if rt
+            .update_check_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        rt.active_workers.fetch_add(1, Ordering::AcqRel);
+        std::thread::spawn(move || {
+            let _guard = WorkerGuard {
+                rt: Arc::clone(&rt),
+                clear_action_busy: false,
+                clear_refresh: false,
+                clear_quota_refresh: false,
+                clear_update_check: true,
+            };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let cfg = AppConfig::load_or_default(&rt.paths).unwrap_or_default();
+                match check_github_release_update(&rt.paths, &cfg, false) {
+                    Ok(info) => {
+                        if info.has_available_update() {
+                            app_core::append_runtime_log(
+                                &rt.paths,
+                                &format!(
+                                    "INFO tray detected new GitHub Release: {} (current v{})",
+                                    info.display_latest_label().unwrap_or_default(),
+                                    CURRENT_VERSION
+                                ),
+                            );
+                        }
+                        let mut guard = rt.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.update_info = Some(info);
+                    }
+                    Err(e) => {
+                        app_core::append_runtime_log(
+                            &rt.paths,
+                            &format!("WARN tray background update check failed: {e}"),
+                        );
+                        if let Some(cached) = UpdateCheckCache::load_cached(&rt.paths) {
+                            let mut guard = rt.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.update_info = Some(cached);
+                        }
+                    }
+                }
+            }));
+            if !rt.shutting_down.load(Ordering::Acquire) {
+                let hwnd_raw = rt.hwnd.load(Ordering::Acquire);
+                if hwnd_raw != 0 {
+                    unsafe {
+                        PostMessageW(hwnd_raw as HWND, WM_TRAY_REFRESH, 0, 0);
+                    }
+                }
             }
         });
     }
@@ -1492,6 +1608,7 @@ mod win_tray {
             hwnd: AtomicUsize::new(0),
             refresh_in_flight: AtomicBool::new(false),
             quota_refresh_in_flight: AtomicBool::new(false),
+            update_check_in_flight: AtomicBool::new(false),
             action_busy: AtomicBool::new(false),
             active_workers: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
@@ -1541,6 +1658,7 @@ mod win_tray {
             sync_tray_icon(hwnd, &rt, true);
             SetTimer(hwnd, TIMER_REFRESH_ID, REFRESH_INTERVAL_MS, None);
             trigger_background_refresh();
+            maybe_trigger_background_update_check();
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -1624,6 +1742,7 @@ mod win_tray {
                 if wparam == TIMER_REFRESH_ID {
                     trigger_background_refresh();
                     maybe_trigger_background_quota_refresh();
+                    maybe_trigger_background_update_check();
                 }
                 0
             }
@@ -1985,6 +2104,31 @@ mod win_tray {
                 to_wide(&escape_menu_label(i18n.text("tray.launch_ide"))).as_ptr(),
             );
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            if let Some(tag) = snap
+                .update_info
+                .as_ref()
+                .filter(|u| u.has_available_update())
+                .and_then(|u| u.display_latest_label())
+            {
+                let upd_lbl = if is_zh {
+                    format!("★ 发现新版本 {tag}（打开下载页）")
+                } else {
+                    format!("★ New Release {tag} (Open Download Page)")
+                };
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_UPDATE_OPEN,
+                    to_wide(&escape_menu_label(&upd_lbl)).as_ptr(),
+                );
+            }
+            let check_upd_lbl = format!("{} (v{CURRENT_VERSION})", i18n.text("tray.check_updates"));
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_UPDATE_CHECK,
+                to_wide(&escape_menu_label(&check_upd_lbl)).as_ptr(),
+            );
             AppendMenuW(
                 menu,
                 MF_STRING,
@@ -2025,6 +2169,7 @@ mod win_tray {
         None,
         Info(String, String),
         Error(String, String),
+        AskOpenUrl(String, String, String),
     }
 
     fn spawn_guarded_action<F>(rt: Arc<TrayRuntime>, task: F)
@@ -2053,6 +2198,7 @@ mod win_tray {
                     clear_action_busy: true,
                     clear_refresh: false,
                     clear_quota_refresh: false,
+                    clear_update_check: false,
                 };
                 let paths = rt.paths.clone();
                 let data_dir = rt.custom_data_dir.clone();
@@ -2080,6 +2226,13 @@ mod win_tray {
                 TrayOutcome::None => {}
                 TrayOutcome::Info(title, msg) => show_info(&title, &msg),
                 TrayOutcome::Error(title, msg) => show_error(&title, &msg),
+                TrayOutcome::AskOpenUrl(title, msg, url) => {
+                    if ask_yes_no(&title, &msg)
+                        && let Err(e) = open_release_page(Some(&url))
+                    {
+                        show_error("AgDeck", &e.to_string());
+                    }
+                }
             }
         });
     }
@@ -2090,6 +2243,92 @@ mod win_tray {
 
         match cmd {
             CMD_OPEN_TUI => open_console_tui(rt.custom_data_dir.as_deref()),
+            CMD_UPDATE_OPEN => {
+                let url = snap.update_info.as_ref().map(|u| u.release_url.as_str());
+                if let Err(e) = open_release_page(url) {
+                    show_error("AgDeck", &e.to_string());
+                }
+            }
+            CMD_UPDATE_CHECK => {
+                spawn_guarded_action(rt, move |paths, _| {
+                    let cfg = AppConfig::load_or_default(&paths).unwrap_or_default();
+                    match check_github_release_update(&paths, &cfg, true) {
+                        Ok(info) => {
+                            if info.has_available_update() {
+                                let ver = info
+                                    .display_latest_label()
+                                    .unwrap_or_else(|| "latest".into());
+                                let mut details = if is_zh {
+                                    format!(
+                                        "发现 GitHub 新版本：{ver}\n当前版本：v{}\n发布页：{}",
+                                        info.current_version, info.release_url
+                                    )
+                                } else {
+                                    format!(
+                                        "New GitHub Release available: {ver}\nCurrent: v{}\nURL: {}",
+                                        info.current_version, info.release_url
+                                    )
+                                };
+                                if let Some(excerpt) = info.body_excerpt.as_deref() {
+                                    let preview: String = excerpt.chars().take(260).collect();
+                                    details.push_str("\n\n");
+                                    details.push_str(&preview);
+                                }
+                                details.push_str(if is_zh {
+                                    "\n\n是否立即在浏览器打开 GitHub Release 下载页？"
+                                } else {
+                                    "\n\nOpen the GitHub Release download page in your browser now?"
+                                });
+                                let title = if is_zh {
+                                    format!("AgDeck — 发现新版本 {ver}")
+                                } else {
+                                    format!("AgDeck — New Release {ver}")
+                                };
+                                TrayOutcome::AskOpenUrl(title, details, info.release_url)
+                            } else if info.no_release_yet {
+                                let msg = if is_zh {
+                                    format!(
+                                        "当前版本：v{}\nGitHub 仓库（{}）尚未发布正式 Release。",
+                                        info.current_version,
+                                        runtime_core::GITHUB_REPO
+                                    )
+                                } else {
+                                    format!(
+                                        "Current: v{}\nRepository ({}) has no published stable Release yet.",
+                                        info.current_version,
+                                        runtime_core::GITHUB_REPO
+                                    )
+                                };
+                                TrayOutcome::Info("AgDeck".into(), msg)
+                            } else {
+                                let ver = info
+                                    .display_latest_label()
+                                    .unwrap_or_else(|| format!("v{}", info.current_version));
+                                let msg = if is_zh {
+                                    format!(
+                                        "当前已是最新版本：v{}（GitHub 最新 Release：{ver}）",
+                                        info.current_version
+                                    )
+                                } else {
+                                    format!(
+                                        "You are already on the latest version: v{} (GitHub latest: {ver})",
+                                        info.current_version
+                                    )
+                                };
+                                TrayOutcome::Info("AgDeck".into(), msg)
+                            }
+                        }
+                        Err(e) => TrayOutcome::Error(
+                            if is_zh {
+                                "AgDeck — 检查更新失败".into()
+                            } else {
+                                "AgDeck — Update Check Failed".into()
+                            },
+                            e.to_string(),
+                        ),
+                    }
+                });
+            }
             CMD_QUIT => {
                 rt.shutting_down.store(true, Ordering::Release);
                 rt.hwnd.store(0, Ordering::Release);

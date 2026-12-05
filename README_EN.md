@@ -31,7 +31,8 @@ A unified **Rust 2024 + Ratatui 0.30** workbench for the Antigravity suite (**AP
   - Cached read-only `(path, size, mtime_ns)` drift inspection tracking main files, backups, bundled loaders, and `~/.gemini/bin/agy`, plus integrity-checked backup restores (`--force` override supported).
 - **Modern Desktop TUI & Dynamic System Tray**:
   - `agdeck.exe` (CUI): [CqShell](https://github.com/ZyphrZero/CqShell)-inspired Ratatui 0.30 grouped two-column workbench (organized into **Core Routing / Antigravity Zone / AgDeck System**, full mouse click/wheel + dual-pane 2D keyboard navigation, visual SSH/SOCKS5/OAuth forms, external SSH port takeover, `/` & `Ctrl+K` command palette, live 8-palette × 8-style preview drawer `T` with `Esc` revert, `Shift+S` masked credential card, `?`/`F1` help overlay, 3-stage logs `G`/`F2` & interactive **full-screen log viewer** `V`, Win32 clipboard + OSC 52 copy, instant `zh-CN`/`en-US` toggle `L`) + full `--json` CLI with redacted secrets;
-  - `agdeck-tray.exe` (internal windowless background helper stored under `bin\agdeck-tray.exe` in packaged builds — users only ever open `agdeck.exe`): auto-started quietly with `agdeck.exe` by default and automatically replaces any running tray from an older build or path (while keeping HKCU autostart synced; controllable from `[5] Tray & Settings`), single-instance guard, background-cached grouped context menu (dedicated **Antigravity Zone** with colored dual-window quota bars & external SSH takeover), crisp 32x32 HiDPI 3-color status badge icon (**Green**: locked + healthy exit/proxy + 0 patch alerts; **Yellow**: locked + exit issue or patch drift; **Gray**: Fail-Closed unlocked), automatic `TaskbarCreated` recovery, and zero-flash desktop shortcut launcher;
+  - `agdeck-tray.exe` (internal windowless background helper stored under `bin\agdeck-tray.exe` in packaged builds — users only ever open `agdeck.exe`): auto-started quietly with `agdeck.exe` by default and automatically replaces any running tray from an older build or path (while keeping HKCU autostart synced; controllable from `[5] Tray & Settings`), single-instance guard, background-cached grouped context menu (dedicated **Antigravity Zone** with colored dual-window quota bars, external SSH takeover, and GitHub Release update notification / manual check), crisp 32x32 HiDPI 3-color status badge icon (**Green**: locked + healthy exit/proxy + 0 patch alerts; **Yellow**: locked + exit issue or patch drift; **Gray**: Fail-Closed unlocked), automatic `TaskbarCreated` recovery, and zero-flash desktop shortcut launcher;
+  - **Automatic GitHub Release Update Checker**: TUI and System Tray asynchronously check `ZyphrZero/AgDeck` latest stable Releases in the background (deduplicated via `update-cache.json` with a 6-hour cache TTL and 30-minute error backoff; prefers the local proxy port when open with automatic direct HTTPS fallback, and optionally honors `GITHUB_TOKEN`). When a newer version is available, badges appear in the TUI top bar, Settings view, tray tooltip, and tray context menu with one-click Release page opening; toggleable via `[5] Tray & Settings` or `agdeck config set --auto-check-updates false`;
   - `ag-patcher`: standalone cross-platform patcher CLI for Windows, Linux, and macOS (ARM64 & x64).
 - **Local DPAPI Vault (No OneDrive Sync)**: All configs, vaults, and cross-process locks live under `%LOCALAPPDATA%\AgDeck\` with Windows DPAPI encryption (`secrets.dpapi`, `accounts.vault`) and pre-move ACL tightening. Cross-machine migration uses **PBKDF2-HMAC-SHA256 + AES-256-GCM** `.agbundle` packages with hidden interactive prompts or environment variables so secrets stay out of shell history.
 
@@ -90,6 +91,12 @@ agdeck tray status
 agdeck tray start
 agdeck tray stop
 agdeck tray autostart on
+
+# Check GitHub Releases for updates & open the download page (--force / --json supported)
+agdeck update check
+agdeck update check --force --json
+agdeck update open
+agdeck config set --auto-check-updates true    # Enable/disable background auto-check in TUI & Tray
 
 # Status & configuration (structured --json supported across subcommands)
 agdeck status --remote

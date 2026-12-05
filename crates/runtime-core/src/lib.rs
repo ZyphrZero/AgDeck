@@ -8,6 +8,7 @@ pub mod quota_service;
 pub mod shortcut;
 pub mod tray;
 pub mod uac_bridge;
+pub mod updater;
 
 pub use discovery::{find_agy_cli_exe, find_antigravity_app_exe, find_antigravity_ide_exe};
 pub use error::{Result, RuntimeError};
@@ -38,15 +39,20 @@ pub use shortcut::{
 };
 pub use tray::{
     TRAY_WINDOW_CLASS, TrayStartOutcome, TrayStatus, clear_current_tray_instance_record,
-    ensure_tray_started, find_cli_exe, find_cli_exe_near, find_tray_exe, find_tray_exe_near,
-    format_tray_autostart_command, inspect_tray_status, is_running_tray_stale, is_same_exe_path,
-    is_tray_autostart_enabled, is_tray_running, set_tray_autostart, should_sync_autostart_command,
-    stop_tray_helper, tray_instance_hash, tray_mutex_name, tray_window_title,
-    write_current_tray_instance_record,
+    ensure_console_stdio_attached, ensure_tray_started, find_cli_exe, find_cli_exe_near,
+    find_tray_exe, find_tray_exe_near, format_tray_autostart_command, inspect_tray_status,
+    is_running_tray_stale, is_same_exe_path, is_tray_autostart_enabled, is_tray_running,
+    set_tray_autostart, should_sync_autostart_command, spawn_console_process, stop_tray_helper,
+    tray_instance_hash, tray_mutex_name, tray_window_title, write_current_tray_instance_record,
 };
 pub use uac_bridge::{
     PatchOp, UacWorkerEnvelope, execute_patch_op_direct, is_elevated, quote_windows_arg,
     run_patch_with_ondemand_uac,
+};
+pub use updater::{
+    AUTO_CHECK_TTL_SECS, CURRENT_VERSION, ERROR_RETRY_TTL_SECS, GITHUB_REPO, RELEASES_PAGE_URL,
+    ReleaseAssetInfo, UpdateCheckCache, check_github_release_update, is_newer_version,
+    open_release_page, parse_github_release_json, parse_release_version,
 };
 
 #[cfg(test)]
@@ -296,5 +302,18 @@ mod tests {
             resolve_account_proxy_route(&paths, &cfg, &secrets, &acc),
             AccountProxyRoute::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn windows_command_line_builder_quotes_spaces_in_exe_and_data_dir() {
+        use std::path::Path;
+        let cmd = tray::build_windows_command_line(
+            Path::new(r"C:\Program Files\AgDeck\agdeck.exe"),
+            &["--data-dir".into(), r"C:\My Data\AgDeck".into()],
+        );
+        assert_eq!(
+            cmd,
+            r#""C:\Program Files\AgDeck\agdeck.exe" --data-dir "C:\My Data\AgDeck""#
+        );
     }
 }

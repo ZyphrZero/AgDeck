@@ -225,6 +225,20 @@ fn render_topbar(frame: &mut Frame<'_>, area: Rect, st: &TuiState) {
             Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
         ),
     ];
+    if let Some(ref upd) = st.update_info
+        && upd.has_available_update()
+        && let Some(tag) = upd.display_latest_label()
+    {
+        let pill = if is_zh {
+            format!(" [新版本 {tag}]")
+        } else {
+            format!(" [Update {tag}]")
+        };
+        top_spans.push(Span::styled(
+            pill,
+            Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if is_direct {
         let mp = st.live_proxy.client.mixed_port;
@@ -2949,6 +2963,17 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                     .into(),
                 ));
             }
+            SettingsItem::CheckUpdates => {
+                rows.push(GroupedRow::Spacer);
+                rows.push(GroupedRow::Header(
+                    if is_zh {
+                        "版本更新 (GitHub Releases)"
+                    } else {
+                        "Updates (GitHub Releases)"
+                    }
+                    .into(),
+                ));
+            }
             SettingsItem::OpenTheme => {
                 rows.push(GroupedRow::Spacer);
                 rows.push(GroupedRow::Header(
@@ -2995,6 +3020,66 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                 },
                 st.tray_status.autostart_enabled,
             ),
+            SettingsItem::CheckUpdates => {
+                let (badge, ok) = match st.update_info.as_ref() {
+                    Some(u) if u.has_available_update() => (
+                        format!(
+                            "[{} {}]",
+                            if is_zh { "新版本" } else { "New" },
+                            u.display_latest_label().unwrap_or_default()
+                        ),
+                        false,
+                    ),
+                    Some(u) if u.no_release_yet => (
+                        format!(
+                            "[{}]",
+                            if is_zh {
+                                "暂无 Release"
+                            } else {
+                                "No Release Yet"
+                            }
+                        ),
+                        false,
+                    ),
+                    Some(u) if u.last_error.is_some() => (
+                        format!(
+                            "[{}]",
+                            if is_zh {
+                                "检测失败"
+                            } else {
+                                "Check Failed"
+                            }
+                        ),
+                        false,
+                    ),
+                    Some(u) if u.last_error.is_none() && u.latest_version.is_some() => (
+                        format!(
+                            "[{} v{}]",
+                            if is_zh { "最新" } else { "Up to date" },
+                            u.current_version
+                        ),
+                        true,
+                    ),
+                    _ => (
+                        format!(
+                            "[{} v{}]",
+                            if is_zh { "当前" } else { "Current" },
+                            runtime_core::CURRENT_VERSION
+                        ),
+                        true,
+                    ),
+                };
+                (st.i18n.text("action.update.check").to_string(), badge, ok)
+            }
+            SettingsItem::ToggleAutoUpdate => (
+                st.i18n.text("action.update.toggle_auto").to_string(),
+                if st.config.ui.auto_check_updates {
+                    format!("[{}]", st.i18n.text("common.enabled"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.disabled"))
+                },
+                st.config.ui.auto_check_updates,
+            ),
             SettingsItem::OpenTheme => (
                 if is_zh {
                     "外观配色与界面风格"
@@ -3035,7 +3120,18 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                 st.logs_expanded,
             ),
         };
-        let badge_col = if active_ok { p.success } else { p.text3 };
+        let badge_col = if matches!(item, SettingsItem::CheckUpdates)
+            && st
+                .update_info
+                .as_ref()
+                .is_some_and(runtime_core::UpdateCheckCache::has_available_update)
+        {
+            p.warning
+        } else if active_ok {
+            p.success
+        } else {
+            p.text3
+        };
         rows.push(GroupedRow::Item {
             select_idx: idx,
             selected: sel,
@@ -3156,6 +3252,84 @@ fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Lin
                 "Auto-starts AgDeck tray icon on Windows sign-in via HKCU Run registry key (no admin required)."
             },
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AgDeckTray",
+        ),
+        SettingsItem::CheckUpdates => {
+            let mut body = if is_zh {
+                format!(
+                    "当前版本：v{}（仓库 {}）。\n按 Enter 或右侧 [U] 立即联网检查 GitHub Releases 最新稳定版；发现新版本后可按 [O] 直接在浏览器打开下载页。",
+                    runtime_core::CURRENT_VERSION,
+                    runtime_core::GITHUB_REPO
+                )
+            } else {
+                format!(
+                    "Current version: v{} ({}).\nPress Enter or [U] to check GitHub Releases now; press [O] to open the release download page in your browser.",
+                    runtime_core::CURRENT_VERSION,
+                    runtime_core::GITHUB_REPO
+                )
+            };
+            let tech = match st.update_info.as_ref() {
+                Some(u) if u.has_available_update() => {
+                    let tag = u.display_latest_label().unwrap_or_default();
+                    let pub_at = u.published_at.as_deref().unwrap_or("-");
+                    body.push_str(&if is_zh {
+                        format!("\n\n★ 发现新版本：{tag}（发布时间：{pub_at}）")
+                    } else {
+                        format!("\n\n★ New release available: {tag} (published: {pub_at})")
+                    });
+                    if let Some(ref notes) = u.body_excerpt {
+                        body.push_str(&format!("\n{notes}"));
+                    }
+                    u.release_url.clone()
+                }
+                Some(u) if u.no_release_yet => {
+                    body.push_str(if is_zh {
+                        "\n\n状态：仓库当前尚未发布任何正式 GitHub Release。"
+                    } else {
+                        "\n\nStatus: No stable GitHub Release published yet."
+                    });
+                    u.release_url.clone()
+                }
+                Some(u) if u.last_error.is_some() => {
+                    let err = u.last_error.as_deref().unwrap_or("");
+                    body.push_str(&if is_zh {
+                        format!("\n\n上次检查失败：{err}")
+                    } else {
+                        format!("\n\nLast check error: {err}")
+                    });
+                    runtime_core::RELEASES_PAGE_URL.to_string()
+                }
+                Some(u) if u.latest_version.is_some() => {
+                    let age = format_relative_age(
+                        u.checked_at_ts * 1000,
+                        chrono::Utc::now().timestamp_millis(),
+                        is_zh,
+                    );
+                    body.push_str(&if is_zh {
+                        format!(
+                            "\n\n状态：当前已是最新版本（{}，上次检查：{age}）。",
+                            u.display_latest_label().unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "\n\nStatus: Already on the latest release ({}, checked {age}).",
+                            u.display_latest_label().unwrap_or_default()
+                        )
+                    });
+                    u.release_url.clone()
+                }
+                _ => runtime_core::RELEASES_PAGE_URL.to_string(),
+            };
+            plain_help_lines(p, st.i18n.text("action.update.check"), &body, &tech)
+        }
+        SettingsItem::ToggleAutoUpdate => plain_help_lines(
+            p,
+            st.i18n.text("action.update.toggle_auto"),
+            if is_zh {
+                "默认开启：打开控制台或托盘后台每 6 小时自动静默检查一次 GitHub Releases（通过 update-cache.json 去重，优先走本地代理并自动回退直连，不阻塞启动）。"
+            } else {
+                "Enabled by default: silently checks GitHub Releases every 6 hours in the background (deduplicated via update-cache.json, proxy-first with direct fallback)."
+            },
+            "config.ui.auto_check_updates",
         ),
         SettingsItem::OpenTheme => plain_help_lines(
             p,

@@ -28,6 +28,8 @@ pub enum RuntimeError {
     Uac(String),
     #[error("Tray error: {0}")]
     Tray(String),
+    #[error("Update check error: {0}")]
+    Update(String),
 }
 
 pub type Result<T> = std::result::Result<T, RuntimeError>;

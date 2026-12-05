@@ -74,6 +74,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: TrayCmd,
     },
+    /// Check GitHub Releases for AgDeck updates or open the latest release page
+    Update {
+        #[command(subcommand)]
+        action: UpdateCmd,
+    },
     /// Run `agy` CLI under the Fail-Closed proxy environment
     Run {
         /// Target CLI tool (currently: agy)
@@ -158,6 +163,9 @@ pub struct ConfigSetArgs {
     /// Hot-switch mode: kill language_server.exe only when exit is unchanged
     #[arg(long)]
     pub hot_switch: Option<bool>,
+    /// Automatically check GitHub Releases for updates in the background
+    #[arg(long)]
+    pub auto_check_updates: Option<bool>,
     /// Periodic quota auto-refresh interval in minutes (0 disables background refresh)
     #[arg(long)]
     pub quota_refresh_mins: Option<u32>,
@@ -185,6 +193,18 @@ pub struct ConfigSetArgs {
     /// Custom VS Code Antigravity extension.js path (empty string clears override)
     #[arg(long)]
     pub vscode_js: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum UpdateCmd {
+    /// Check GitHub Releases (uses 6h local cache unless --force is passed)
+    Check {
+        /// Bypass local 6h cache and query GitHub Releases API immediately
+        #[arg(long)]
+        force: bool,
+    },
+    /// Open the latest GitHub Release page in the default browser
+    Open,
 }
 
 #[derive(Subcommand, Debug)]

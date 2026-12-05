@@ -72,6 +72,10 @@ impl AppPaths {
         self.root.join("quota-cache.json")
     }
 
+    pub fn update_cache_file(&self) -> PathBuf {
+        self.root.join("update-cache.json")
+    }
+
     pub fn device_baseline_file(&self) -> PathBuf {
         self.root.join("device_original.json")
     }

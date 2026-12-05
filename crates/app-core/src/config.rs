@@ -172,6 +172,8 @@ pub struct UiConfig {
     pub sidebar_collapsed: bool,
     #[serde(default = "default_true")]
     pub auto_start_tray: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
 }
 
 impl Default for UiConfig {
@@ -184,6 +186,7 @@ impl Default for UiConfig {
             reduced_motion: false,
             sidebar_collapsed: false,
             auto_start_tray: true,
+            auto_check_updates: true,
         }
     }
 }
@@ -482,5 +485,24 @@ impl AppConfig {
             self.proxy.active_exit_id = self.exits.first().map(|e| e.id.clone());
         }
         self.exits.len() < before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_defaults_auto_check_updates_to_true() {
+        let legacy_toml = r#"
+version = 1
+
+[ui]
+theme = "obsidian"
+style = "bento"
+"#;
+        let cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(cfg.ui.auto_check_updates);
+        assert!(cfg.ui.auto_start_tray);
     }
 }

@@ -31,7 +31,8 @@
   - 基于 `(path, size, mtime_ns)` 的只读缓存巡检（覆盖主文件、备份、捆绑加载器与 `~/.gemini/bin/agy` 后端），文件未变零开销，自动更新导致补丁漂移时立刻提醒；还原备份前强制校验完整性与大小（`--force` 可覆盖）。
 - **现代桌面 TUI 与动态状态系统托盘**：
   - `agdeck.exe`（CUI）：参考 [CqShell](https://github.com/ZyphrZero/CqShell) 的 Ratatui 0.30 分区双栏工作台（侧栏清晰划分为 **通用底座 / Antigravity 专属 / AgDeck 系统** 3 大分区共 6 页，全面支持鼠标点击/滚轮与纯键盘双栏 2D 方向键操控、可视化 SSH/SOCKS5/OAuth 表单、外部 SSH 端口占用检测与确认接管、`/` & `Ctrl+K` 命令面板、8 配色 × 8 UI 样式实时预览抽屉 `T` + `Esc` 撤销、`Shift+S` 脱敏凭据卡、`?`/`F1` 帮助面板、三段式日志展开 `G`/`F2` 与交互式**全屏日志查看器** `V`、Win32 原生剪贴板 + OSC 52 复制、中英实时切换 `L`）+ 全子命令 `--json` 输出（凭据全脱敏）；
-  - `agdeck-tray.exe`（内部无黑窗后台组件，发布包收纳在 `bin\agdeck-tray.exe`，日常无需单独点击）：打开 `agdeck.exe` 时默认自动静默拉起（若检测到旧版本或旧路径的托盘正在运行，会自动无感停止并替换为当前版本，同时自动同步开机自启路径；可在 `[5] 托盘与设置` 中控制启停及 Windows 开机自启）、单实例保护、后台异步缓存分组右键菜单（含 **Antigravity 专属**分组与带进度条的 Gemini / Claude & ChatGPT 双窗额度显示、外部 SSH 接管）、32x32 高分屏三色 GDI 徽章状态图标（**绿**：防漏已锁且出口/代理正常且无补丁告警；**黄**：防漏已锁但出口未连通或存在补丁告警；**灰**：防漏未锁）、`explorer.exe` 重启自动恢复、桌面快捷方式零黑窗直启；
+  - `agdeck-tray.exe`（内部无黑窗后台组件，发布包收纳在 `bin\agdeck-tray.exe`，日常无需单独点击）：打开 `agdeck.exe` 时默认自动静默拉起（若检测到旧版本或旧路径的托盘正在运行，会自动无感停止并替换为当前版本，同时自动同步开机自启路径；可在 `[5] 托盘与设置` 中控制启停及 Windows 开机自启）、单实例保护、后台异步缓存分组右键菜单（含 **Antigravity 专属**分组与带进度条的 Gemini / Claude & ChatGPT 双窗额度显示、外部 SSH 接管、GitHub Release 新版本提醒与手动检查更新）、32x32 高分屏三色 GDI 徽章状态图标（**绿**：防漏已锁且出口/代理正常且无补丁告警；**黄**：防漏已锁但出口未连通或存在补丁告警；**灰**：防漏未锁）、`explorer.exe` 重启自动恢复、桌面快捷方式零黑窗直启；
+  - **GitHub Release 自动版本检测**：TUI 与系统托盘在启动及后台定时静默检查 `ZyphrZero/AgDeck` 最新正式 Release（通过 `update-cache.json` 共享 6 小时缓存与 30 分钟失败退避，避免触达 GitHub API 限流；优先走本地代理并自动回退直连，可选读取 `GITHUB_TOKEN` 环境变量），发现新版本时在 TUI 顶栏、设置页、托盘悬浮提示与托盘菜单中清晰提醒，并支持一键打开 Release 下载页；可在 `[5] 托盘与设置` 或 `agdeck config set --auto-check-updates false` 关闭自动检测；
   - `ag-patcher`：独立跨平台（Windows / Linux / macOS x64 & ARM64）纯解限 CLI。
 - **本机 DPAPI 加密存储（不依赖 OneDrive 同步）**：所有配置、账号库与跨进程互斥锁收敛于 `%LOCALAPPDATA%\AgDeck\`，敏感凭据（`refresh_token`、SOCKS5 密码、Keyring 备份）经 Windows DPAPI 加密且在原子替换前收紧 ACL；跨机迁移提供 **PBKDF2-HMAC-SHA256 + AES-256-GCM** 口令加密导入导出（`.agbundle`），口令与密码默认使用无回显交互输入或环境变量，避免残留命令行历史。
 
@@ -92,6 +93,12 @@ agdeck tray status
 agdeck tray start
 agdeck tray stop
 agdeck tray autostart on
+
+# 检测 GitHub Release 新版本与打开下载页（支持 --force / --json）
+agdeck update check
+agdeck update check --force --json
+agdeck update open
+agdeck config set --auto-check-updates true    # 开启或关闭启动/托盘自动检测更新
 
 # 统一状态快照与配置读写（均支持 --json 自动化）
 agdeck status --remote

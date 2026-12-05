@@ -515,30 +515,201 @@ pub fn inspect_tray_status(paths: &AppPaths) -> TrayStatus {
     }
 }
 
+/// Build a properly escaped Windows command line string for `CreateProcessW`.
+pub(crate) fn build_windows_command_line(exe: &Path, args: &[String]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(quote_windows_arg(&exe.to_string_lossy()));
+    for a in args {
+        parts.push(quote_windows_arg(a));
+    }
+    parts.join(" ")
+}
+
+/// Spawn a Windows process via `CreateProcessW` with `bInheritHandles = FALSE` and
+/// `STARTUPINFOW.dwFlags = 0` (NO `STARTF_USESTDHANDLES`).
+///
+/// This prevents two classic Windows stdio handle bugs:
+/// - A CUI parent launching a GUI helper (`DETACHED_PROCESS`) will not leak console or `NUL`
+///   handles into the background helper.
+/// - A GUI helper launching a CUI TUI (`CREATE_NEW_CONSOLE`) will never pass inherited `NUL`/pipe
+///   handles that would override the new console's `CONIN$`/`CONOUT$` and produce a blank terminal.
+#[cfg(windows)]
+fn spawn_windows_clean_stdio(
+    exe: &Path,
+    args: &[String],
+    work_dir: Option<&Path>,
+    creation_flags: u32,
+) -> Result<()> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let cmd_line = build_windows_command_line(exe, args);
+    let mut cmd_wide = to_wide(&cmd_line);
+    // Only pass lpApplicationName when `exe` is a real/qualified path; for a bare executable name
+    // like `"agdeck.exe"`, passing NULL lets Windows resolve it via `PATH`.
+    let app_wide =
+        (exe.is_file() || exe.components().count() > 1).then(|| to_wide(&exe.to_string_lossy()));
+    let cwd_wide = work_dir
+        .filter(|d| d.is_dir())
+        .map(|d| to_wide(&d.to_string_lossy()));
+
+    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
+    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let ok = unsafe {
+        CreateProcessW(
+            app_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            cmd_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0, // bInheritHandles = FALSE
+            creation_flags,
+            std::ptr::null(),
+            cwd_wide.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err(RuntimeError::Tray(format!(
+            "Failed to start {}: {}",
+            exe.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    unsafe {
+        if !pi.hThread.is_null() {
+            CloseHandle(pi.hThread);
+        }
+        if !pi.hProcess.is_null() {
+            CloseHandle(pi.hProcess);
+        }
+    }
+    Ok(())
+}
+
+/// Spawn a console executable (such as `agdeck.exe` TUI) in a brand-new interactive console window
+/// with fresh `CONIN$`/`CONOUT$` handles guaranteed (never inheriting `NUL` or pipe handles).
+pub fn spawn_console_process(exe: &Path, args: &[String], work_dir: Option<&Path>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP};
+        spawn_windows_clean_stdio(
+            exe,
+            args,
+            work_dir,
+            CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, args, work_dir);
+        Ok(())
+    }
+}
+
+/// Defense-in-depth for interactive Windows console sessions (TUI / monitor window): if an external
+/// launcher passed `NUL` or invalid standard handles alongside a real console, rebind `STD_INPUT_HANDLE`,
+/// `STD_OUTPUT_HANDLE`, and `STD_ERROR_HANDLE` to `CONIN$` / `CONOUT$` so TUI frames render visibly.
+pub fn ensure_console_stdio_attached() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            OPEN_EXISTING,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+            SetStdHandle,
+        };
+
+        unsafe {
+            let mut mode: u32 = 0;
+            let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            if h_out.is_null()
+                || h_out == INVALID_HANDLE_VALUE
+                || GetConsoleMode(h_out, &mut mode) == 0
+            {
+                let conout_w = to_wide("CONOUT$");
+                let conout = CreateFileW(
+                    conout_w.as_ptr(),
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                if !conout.is_null() && conout != INVALID_HANDLE_VALUE {
+                    if GetConsoleMode(conout, &mut mode) != 0 {
+                        let _ = SetStdHandle(STD_OUTPUT_HANDLE, conout);
+                        let h_err = GetStdHandle(STD_ERROR_HANDLE);
+                        if h_err.is_null()
+                            || h_err == INVALID_HANDLE_VALUE
+                            || GetConsoleMode(h_err, &mut mode) == 0
+                        {
+                            let _ = SetStdHandle(STD_ERROR_HANDLE, conout);
+                        }
+                    } else {
+                        CloseHandle(conout);
+                    }
+                }
+            }
+
+            let h_in = GetStdHandle(STD_INPUT_HANDLE);
+            if h_in.is_null()
+                || h_in == INVALID_HANDLE_VALUE
+                || GetConsoleMode(h_in, &mut mode) == 0
+            {
+                let conin_w = to_wide("CONIN$");
+                let conin = CreateFileW(
+                    conin_w.as_ptr(),
+                    FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                );
+                if !conin.is_null() && conin != INVALID_HANDLE_VALUE {
+                    if GetConsoleMode(conin, &mut mode) != 0 {
+                        let _ = SetStdHandle(STD_INPUT_HANDLE, conin);
+                    } else {
+                        CloseHandle(conin);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn spawn_tray_process(
     exe: &Path,
     custom_data_dir: Option<&Path>,
     quiet_if_running: bool,
 ) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
-    let mut cmd = std::process::Command::new(exe);
+    let mut args = Vec::new();
     if let Some(dir) = custom_data_dir {
-        cmd.arg("--data-dir").arg(dir);
+        args.push("--data-dir".to_string());
+        args.push(dir.to_string_lossy().into_owned());
     }
-    cmd.arg("tray");
+    args.push("tray".to_string());
     if quiet_if_running {
-        cmd.arg("--quiet-if-running");
+        args.push("--quiet-if-running".to_string());
     }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .creation_flags(CREATE_NEW_PROCESS_GROUP);
-    cmd.spawn()
-        .map_err(|e| RuntimeError::Tray(format!("Failed to start {}: {e}", exe.display())))?;
-    Ok(())
+    spawn_windows_clean_stdio(
+        exe,
+        &args,
+        exe.parent(),
+        DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+    )
 }
 
 /// Ensure the resident system tray icon (`agdeck-tray.exe`) is running and matches the current

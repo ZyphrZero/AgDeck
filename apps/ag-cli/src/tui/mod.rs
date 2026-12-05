@@ -51,10 +51,15 @@ enum BgMessage {
         powertools: PowertoolsStatus,
         tray_status: TrayStatus,
         quotas: QuotaCacheFile,
+        update_info: Option<Box<runtime_core::UpdateCheckCache>>,
     },
     QuotaUpdated {
         cache: QuotaCacheFile,
         log_line: Option<String>,
+    },
+    UpdateChecked {
+        result: std::result::Result<Box<runtime_core::UpdateCheckCache>, String>,
+        manual: bool,
     },
     PatchRefresh {
         targets: Vec<TargetInspection>,
@@ -104,6 +109,10 @@ pub fn run_tui(
     theme_override: Option<&str>,
     style_override: Option<&str>,
 ) -> Result<()> {
+    // Rebind CONIN$/CONOUT$ if a parent launcher accidentally passed NUL/invalid stdio handles
+    // alongside CREATE_NEW_CONSOLE (prevents blank terminal windows).
+    runtime_core::ensure_console_stdio_attached();
+
     // Prime OSC 11 terminal light/dark detection BEFORE entering raw mode so terminal query
     // responses never race with crossterm's raw-mode input parser.
     crate::theme::prime_terminal_theme_detection();
@@ -183,10 +192,12 @@ fn event_loop(
     let mut last_local_poll = Instant::now();
     let mut last_remote_poll = Instant::now() - Duration::from_secs(12);
     let mut last_quota_check = Instant::now() - Duration::from_secs(10);
+    let mut last_update_check = Instant::now() - Duration::from_secs(600);
     let mut last_spinner_tick = Instant::now();
     let mut needs_redraw = true;
     let poll_inflight = Arc::new(AtomicBool::new(false));
     let quota_poll_inflight = Arc::new(AtomicBool::new(false));
+    let update_poll_inflight = Arc::new(AtomicBool::new(false));
 
     while !st.should_quit {
         while let Ok(msg) = rx.try_recv() {
@@ -200,6 +211,7 @@ fn event_loop(
                     powertools,
                     tray_status,
                     quotas,
+                    update_info,
                 } => {
                     if poll_gen >= st.poll_gen {
                         let mut next_snap = *snap;
@@ -224,6 +236,9 @@ fn event_loop(
                         st.powertools = Some(powertools);
                         st.tray_status = tray_status;
                         st.quotas = quotas;
+                        if let Some(info) = update_info {
+                            st.update_info = Some(*info);
+                        }
                         if st.status_banner == "Refreshing status..."
                             || st.status_banner == "正在刷新状态..."
                         {
@@ -240,6 +255,121 @@ fn event_loop(
                     st.quotas = cache;
                     if let Some(line) = log_line {
                         st.push_log(line);
+                    }
+                }
+                BgMessage::UpdateChecked { result, manual } => {
+                    if manual {
+                        st.busy = false;
+                        st.busy_label.clear();
+                    }
+                    let is_zh = st.is_zh();
+                    match result {
+                        Ok(info) => {
+                            let info = *info;
+                            let has_update = info.has_available_update();
+                            let latest_lbl = info.display_latest_label();
+                            st.update_info = Some(info.clone());
+                            if manual {
+                                let (title, banner) = if has_update {
+                                    let ver = latest_lbl.as_deref().unwrap_or("-");
+                                    if is_zh {
+                                        (
+                                            format!("发现 GitHub 新版本：{ver}"),
+                                            format!(
+                                                "[OK] 发现新版本 {ver}（当前 v{}），按 O 打开 Release 页",
+                                                runtime_core::CURRENT_VERSION
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            format!("New GitHub Release: {ver}"),
+                                            format!(
+                                                "[OK] New release {ver} available (current v{}); press O to open",
+                                                runtime_core::CURRENT_VERSION
+                                            ),
+                                        )
+                                    }
+                                } else if info.no_release_yet {
+                                    if is_zh {
+                                        (
+                                            "GitHub Release 版本检测".into(),
+                                            format!(
+                                                "[OK] 仓库 {} 尚未发布正式 Release（当前 v{}）",
+                                                runtime_core::GITHUB_REPO,
+                                                runtime_core::CURRENT_VERSION
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            "GitHub Release Check".into(),
+                                            format!(
+                                                "[OK] {} has no published stable Release yet (current v{})",
+                                                runtime_core::GITHUB_REPO,
+                                                runtime_core::CURRENT_VERSION
+                                            ),
+                                        )
+                                    }
+                                } else {
+                                    let ver = latest_lbl
+                                        .as_deref()
+                                        .unwrap_or(runtime_core::CURRENT_VERSION);
+                                    if is_zh {
+                                        (
+                                            "GitHub Release 版本检测".into(),
+                                            format!(
+                                                "[OK] 当前已是最新版本 v{}（远端最新 {ver}）",
+                                                runtime_core::CURRENT_VERSION
+                                            ),
+                                        )
+                                    } else {
+                                        (
+                                            "GitHub Release Check".into(),
+                                            format!(
+                                                "[OK] Up to date: v{} (latest {ver})",
+                                                runtime_core::CURRENT_VERSION
+                                            ),
+                                        )
+                                    }
+                                };
+                                st.status_banner = banner.clone();
+                                st.push_log(banner);
+                                st.overlay = Overlay::ReportView {
+                                    title,
+                                    lines: build_update_report_lines(&info, is_zh),
+                                    scroll: 0,
+                                };
+                            } else if has_update {
+                                let ver = latest_lbl.as_deref().unwrap_or("-");
+                                let msg = if is_zh {
+                                    format!(
+                                        "[INFO] 检测到 GitHub 新版本 {ver}（当前 v{}），前往 [5] 托盘与设置 按 O 打开下载页",
+                                        runtime_core::CURRENT_VERSION
+                                    )
+                                } else {
+                                    format!(
+                                        "[INFO] New GitHub Release {ver} detected (current v{}); open [5] Settings -> O",
+                                        runtime_core::CURRENT_VERSION
+                                    )
+                                };
+                                st.push_log(msg);
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(c) = runtime_core::UpdateCheckCache::load_cached(&st.paths)
+                            {
+                                st.update_info = Some(c);
+                            }
+                            if manual {
+                                let msg = if is_zh {
+                                    format!("[ERR] 检测 GitHub 更新失败：{e}")
+                                } else {
+                                    format!("[ERR] GitHub update check failed: {e}")
+                                };
+                                st.push_log(msg.clone());
+                                st.status_banner = msg;
+                                st.logs_expanded = true;
+                            }
+                        }
                     }
                 }
                 BgMessage::PatchRefresh { targets, banner } => {
@@ -398,6 +528,44 @@ fn event_loop(
             }
         }
 
+        // Non-blocking GitHub Release auto-check on startup and periodically (deduped via update-cache.json:
+        // 6h normal TTL, 30m error backoff).
+        if st.config.ui.auto_check_updates
+            && !update_poll_inflight.load(Ordering::Acquire)
+            && last_update_check.elapsed() >= Duration::from_secs(600)
+        {
+            last_update_check = Instant::now();
+            let now_ts = chrono::Utc::now().timestamp();
+            let cache_fresh = st.update_info.as_ref().is_some_and(|u| u.is_fresh(now_ts));
+            if !cache_fresh
+                && update_poll_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let paths = st.paths.clone();
+                let cfg = st.config.clone();
+                let tx_u = tx.clone();
+                let flag = Arc::clone(&update_poll_inflight);
+                std::thread::spawn(move || {
+                    let _reset = InflightResetGuard(flag);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        runtime_core::check_github_release_update(&paths, &cfg, false)
+                            .map(Box::new)
+                            .map_err(|e| e.to_string())
+                    }));
+                    drop(_reset);
+                    let result = match res {
+                        Ok(r) => r,
+                        Err(_) => Err("Background GitHub update check panicked".into()),
+                    };
+                    let _ = tx_u.send(BgMessage::UpdateChecked {
+                        result,
+                        manual: false,
+                    });
+                });
+            }
+        }
+
         if needs_redraw {
             terminal.draw(|f| render::draw(f, st))?;
             needs_redraw = false;
@@ -482,10 +650,11 @@ fn request_status_refresh(
             );
             let tray_status = inspect_tray_status(&paths);
             let quotas = QuotaCacheFile::load_or_default(&paths);
-            (snap, email, powertools, tray_status, quotas)
+            let update_info = runtime_core::UpdateCheckCache::load_cached(&paths).map(Box::new);
+            (snap, email, powertools, tray_status, quotas, update_info)
         }));
         drop(_reset);
-        if let Ok((snap, email, powertools, tray_status, quotas)) = res {
+        if let Ok((snap, email, powertools, tray_status, quotas, update_info)) = res {
             let _ = tx.send(BgMessage::StatusRefresh {
                 poll_gen,
                 probe_remote,
@@ -494,6 +663,7 @@ fn request_status_refresh(
                 powertools,
                 tray_status,
                 quotas,
+                update_info,
             });
         } else {
             let _ = tx.send(BgMessage::LogLine(
@@ -501,6 +671,120 @@ fn request_status_refresh(
             ));
         }
     });
+}
+
+fn format_asset_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn build_update_report_lines(info: &runtime_core::UpdateCheckCache, is_zh: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let route = match info.via_proxy.as_deref() {
+        None | Some("direct") => {
+            if is_zh {
+                "直连 GitHub".into()
+            } else {
+                "direct HTTPS".into()
+            }
+        }
+        Some(p) => {
+            if is_zh {
+                format!("经本地代理 {p}")
+            } else {
+                format!("via local proxy {p}")
+            }
+        }
+    };
+
+    if is_zh {
+        lines.push(format!("GitHub 仓库:   {}", runtime_core::GITHUB_REPO));
+        lines.push(format!("当前本地版本:  v{}", info.current_version));
+        if info.no_release_yet {
+            lines.push("远端最新版本:  尚无已发布的正式 Release".into());
+            lines.push(
+                "检测结论:      仓库目前没有公开的稳定版 Release（忽略 draft / prerelease）。"
+                    .into(),
+            );
+        } else if let Some(lbl) = info.display_latest_label() {
+            lines.push(format!("远端最新版本:  {lbl}"));
+            if info.has_available_update() {
+                lines.push(
+                    "检测结论:      发现新版本！关闭弹窗后按 O 或点击「打开 Release 页」前往下载。"
+                        .into(),
+                );
+            } else {
+                lines.push("检测结论:      当前已是最新版本，无需升级。".into());
+            }
+        }
+        if let Some(name) = info.release_name.as_deref() {
+            lines.push(format!("发布标题:      {name}"));
+        }
+        if let Some(pub_at) = info.published_at.as_deref() {
+            lines.push(format!("发布时间:      {pub_at}"));
+        }
+        lines.push(format!("请求路径:      {route}"));
+        lines.push(format!("Release 地址:  {}", info.release_url));
+    } else {
+        lines.push(format!("Repository:    {}", runtime_core::GITHUB_REPO));
+        lines.push(format!("Current:       v{}", info.current_version));
+        if info.no_release_yet {
+            lines.push("Latest:        No published stable Release yet".into());
+            lines.push("Status:        Repository has no public stable Release yet (drafts/prereleases ignored).".into());
+        } else if let Some(lbl) = info.display_latest_label() {
+            lines.push(format!("Latest:        {lbl}"));
+            if info.has_available_update() {
+                lines.push("Status:        New version available! Close this modal and press O to open Releases.".into());
+            } else {
+                lines.push("Status:        You are already on the latest version.".into());
+            }
+        }
+        if let Some(name) = info.release_name.as_deref() {
+            lines.push(format!("Release Name:  {name}"));
+        }
+        if let Some(pub_at) = info.published_at.as_deref() {
+            lines.push(format!("Published At:  {pub_at}"));
+        }
+        lines.push(format!("Network Path:  {route}"));
+        lines.push(format!("Release URL:   {}", info.release_url));
+    }
+
+    if !info.assets.is_empty() {
+        lines.push(String::new());
+        lines.push(if is_zh {
+            format!("附件资产 ({} 个):", info.assets.len())
+        } else {
+            format!("Release Assets ({}):", info.assets.len())
+        });
+        for a in info.assets.iter().take(8) {
+            lines.push(format!("  - {} ({})", a.name, format_asset_size(a.size)));
+        }
+    }
+
+    if let Some(body) = info.body_excerpt.as_deref() {
+        lines.push(String::new());
+        lines.push(if is_zh {
+            "更新说明摘要:".into()
+        } else {
+            "Release Notes Excerpt:".into()
+        });
+        for l in body.lines() {
+            lines.push(format!("  {l}"));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push(if is_zh {
+        "提示：按 C 可复制报告全文，按 Esc 关闭弹窗；也可在命令行运行 `agdeck update open` 直接打开下载页。".into()
+    } else {
+        "Tip: Press C to copy report, Esc to close; or run `agdeck update open` to open in browser.".into()
+    });
+    lines
 }
 
 fn copy_clipboard_best_effort(text: &str) -> bool {
@@ -1673,6 +1957,12 @@ fn handle_key(
             KeyCode::Char('b') | KeyCode::Char('B') => {
                 dispatch_command(st, "tray.toggle_autostart", tx, poll_inflight)
             }
+            KeyCode::Char('u') | KeyCode::Char('U') => {
+                dispatch_command(st, "update.check", tx, poll_inflight)
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                dispatch_command(st, "update.open", tx, poll_inflight)
+            }
             _ => {}
         },
     }
@@ -2722,6 +3012,76 @@ fn dispatch_command(
                     st.status_banner = format!("[ERR] {e}");
                 }
             }
+            return;
+        }
+        "update.toggle_auto" => {
+            match update_config_locked(st, |cfg| {
+                cfg.ui.auto_check_updates = !cfg.ui.auto_check_updates;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let s = if st.config.ui.auto_check_updates {
+                        st.i18n.text("common.enabled")
+                    } else {
+                        st.i18n.text("common.disabled")
+                    };
+                    let msg = format!("[OK] {} -> {s}", st.i18n.text("action.update.toggle_auto"));
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
+        "update.open" => {
+            let url = st.update_info.as_ref().map(|u| u.release_url.as_str());
+            match runtime_core::open_release_page(url) {
+                Ok(opened) => {
+                    let msg = if is_zh {
+                        format!("[OK] 已在浏览器打开 GitHub Release 页：{opened}")
+                    } else {
+                        format!("[OK] Opened GitHub Releases page: {opened}")
+                    };
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => {
+                    let msg = format!("[ERR] {e}");
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+            }
+            return;
+        }
+        "update.check" => {
+            st.busy = true;
+            st.busy_label = if is_zh {
+                "正在检测 GitHub 最新 Release...".into()
+            } else {
+                "Checking latest GitHub Release...".into()
+            };
+            st.status_banner = st.busy_label.clone();
+            let paths = st.paths.clone();
+            let cfg = st.config.clone();
+            let tx_u = tx.clone();
+            std::thread::spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime_core::check_github_release_update(&paths, &cfg, true)
+                        .map(Box::new)
+                        .map_err(|e| e.to_string())
+                }));
+                let result = match res {
+                    Ok(r) => r,
+                    Err(_) => Err("GitHub update check task panicked unexpectedly".into()),
+                };
+                let _ = tx_u.send(BgMessage::UpdateChecked {
+                    result,
+                    manual: true,
+                });
+            });
             return;
         }
         "ui.theme" => {
@@ -4952,5 +5312,83 @@ mod tests {
             "refresh_token must be masked in ImportRefreshToken modal!"
         );
         assert!(masked_screen.contains("••••"));
+    }
+
+    #[test]
+    fn github_update_badge_settings_and_toggle_render_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let cfg = AppConfig::default();
+        let sec = SecretStore::default();
+        let i18n = I18n::load(Some("zh-CN")).unwrap();
+        let mut st = TuiState::load(paths, None, cfg, sec, i18n, Some("obsidian"), Some("bento"));
+        let (tx, _rx) = mpsc::channel();
+        let inflight = Arc::new(AtomicBool::new(false));
+
+        st.update_info = Some(runtime_core::UpdateCheckCache {
+            current_version: runtime_core::CURRENT_VERSION.into(),
+            latest_version: Some("9.9.9".into()),
+            latest_tag: Some("v9.9.9".into()),
+            release_name: Some("AgDeck v9.9.9".into()),
+            release_url: "https://github.com/ZyphrZero/AgDeck/releases/tag/v9.9.9".into(),
+            published_at: Some("2026-12-05T10:00:00Z".into()),
+            body_excerpt: Some("- Auto update checker".into()),
+            assets: vec![runtime_core::ReleaseAssetInfo {
+                name: "AgDeck-win64.zip".into(),
+                download_url:
+                    "https://github.com/ZyphrZero/AgDeck/releases/download/v9.9.9/AgDeck-win64.zip"
+                        .into(),
+                size: 5 * 1024 * 1024,
+            }],
+            has_update: true,
+            no_release_yet: false,
+            checked_at_ts: chrono::Utc::now().timestamp(),
+            last_error: None,
+            via_proxy: Some("http://127.0.0.1:7890".into()),
+        });
+        st.set_section(Section::Settings);
+        st.sel_settings = 3; // SettingsItem::CheckUpdates
+
+        let mut term = Terminal::new(TestBackend::new(140, 34)).unwrap();
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let decode = |buf: &ratatui::buffer::Buffer, w: u16, h: u16| -> String {
+            use unicode_width::UnicodeWidthStr;
+            (0..h)
+                .map(|y| {
+                    let mut line = String::new();
+                    let mut x = 0u16;
+                    while x < w {
+                        let sym = buf[(x, y)].symbol();
+                        line.push_str(sym);
+                        x += (UnicodeWidthStr::width(sym) as u16).max(1);
+                    }
+                    line
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let rendered = decode(term.backend().buffer(), 140, 34);
+        assert!(
+            rendered.contains("[新版本 v9.9.9]"),
+            "Top bar should show update badge; got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("版本更新 (GitHub Releases)"),
+            "Settings should render GitHub Releases update section; got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("检查 GitHub 更新"),
+            "Settings action bar should render update check button; got:\n{rendered}"
+        );
+
+        assert!(st.config.ui.auto_check_updates);
+        dispatch_command(&mut st, "update.toggle_auto", &tx, &inflight);
+        assert!(!st.config.ui.auto_check_updates);
+        let reloaded = AppConfig::load_or_default(&st.paths).unwrap();
+        assert!(!reloaded.ui.auto_check_updates);
+
+        let report = build_update_report_lines(st.update_info.as_ref().unwrap(), true);
+        assert!(report.iter().any(|l| l.contains("v9.9.9")));
+        assert!(report.iter().any(|l| l.contains("AgDeck-win64.zip")));
     }
 }
