@@ -80,9 +80,22 @@ pub fn try_run_ssh_askpass_helper() -> Option<i32> {
 fn read_password_from_pipe(token: &str) -> std::io::Result<Zeroizing<String>> {
     use std::io::Read;
     const ERROR_BROKEN_PIPE: i32 = 109;
+    const ERROR_PIPE_BUSY: i32 = 231;
     const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
     let pipe = pipe_path_for_token(token);
-    let mut f = std::fs::File::open(&pipe)?;
+    let mut f = {
+        let mut attempts = 0usize;
+        loop {
+            match std::fs::File::open(&pipe) {
+                Ok(file) => break file,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 20 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
     let mut raw = Zeroizing::new(Vec::new());
     let mut chunk = [0u8; 512];
     loop {

@@ -315,7 +315,7 @@ fn load_or_create_unix_master_key() -> Result<Zeroizing<[u8; 32]>> {
     if let Some(parent) = keyfile.parent() {
         fs::create_dir_all(parent)?;
     }
-    let hex = encode_hex_bytes(&fresh);
+    let hex = encode_hex_bytes(fresh.as_slice());
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
