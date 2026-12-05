@@ -21,3 +21,17 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo build --workspace --bins
+      - name: Smoke-test agdeck-tray binary (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          test -x target/debug/agdeck-tray
+          ./target/debug/agdeck-tray --version
+          file target/debug/agdeck-tray
+      - name: Smoke-test agdeck-tray binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path target/debug/agdeck-tray.exe)) {
+            throw "Missing target/debug/agdeck-tray.exe"
+          }

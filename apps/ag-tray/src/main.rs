@@ -69,10 +69,16 @@ fn main() {
             use clap::error::ErrorKind;
             match e.kind() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                    #[cfg(windows)]
                     common::show_info("AgDeck Tray", &e.to_string());
+                    #[cfg(not(windows))]
+                    print!("{e}");
                 }
                 _ => {
+                    #[cfg(windows)]
                     common::show_error("AgDeck Tray", &e.to_string());
+                    #[cfg(not(windows))]
+                    eprint!("{e}");
                     std::process::exit(2);
                 }
             }
