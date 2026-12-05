@@ -5,7 +5,7 @@ use crate::process::{
     is_antigravity_app_running_at, is_antigravity_ide_running_at, stop_antigravity_graceful_at,
     stop_antigravity_ide_graceful_at,
 };
-use app_core::{AppConfig, AppPaths, ClientType};
+use app_core::{AppConfig, AppPaths, ClientType, ProxyMode};
 use patcher_core::{PatchCache, TargetKind};
 use proxy_core::{
     ExitLinkState, RouteState, live_config_matches_exit_and_pins, probe::probe_google_gen204,
@@ -93,13 +93,22 @@ pub struct LaunchReport {
     pub probe_warning: Option<String>,
 }
 
-/// Strictly verify Fail-Closed proxy invariants before allowing any Antigravity client to start:
-/// 1. Target proxy client is actually running and its mixed port is listening.
-/// 2. Dual-client hazard under `client_type=auto` is blocked.
-/// 3. When `pin_google` is enabled, live YAML matches active exit + pins (`LA-EXIT` + single-member
-///    `LA-VPS-ONLY` + Google rule) and the active exit link is alive.
+/// Verify proxy readiness before allowing Antigravity launch / OAuth / CLI sessions:
+/// - In `ProxyMode::DirectLocal`: verifies `127.0.0.1:<mixed_port>` is actively listening (works
+///   with Clash, FlClash, Clash Verge, v2rayN, Mihomo, sing-box, etc. without SSH or TUN).
+/// - In `ProxyMode::FailClosed`: strictly enforces FlClash/Clash Verge running, no dual-client
+///   ambiguity, live Fail-Closed routing rules (`LA-EXIT` + `LA-VPS-ONLY`), and active exclusive exit.
 pub fn verify_fail_closed_gate(paths: &AppPaths, config: &AppConfig) -> Result<u16> {
     let ctx = resolve_client_context(&config.proxy);
+    if config.proxy.mode == ProxyMode::DirectLocal {
+        if !win_tcp::is_local_port_open(ctx.mixed_port, 500) {
+            return Err(RuntimeError::FailClosedBlocked(format!(
+                "Local proxy port 127.0.0.1:{} is not listening (Direct Local Proxy mode); start your proxy software (e.g. Clash/FlClash/v2rayN) or update `mixed_port`.",
+                ctx.mixed_port
+            )));
+        }
+        return Ok(ctx.mixed_port);
+    }
     if ctx.both_running && config.proxy.client_type == ClientType::Auto {
         return Err(RuntimeError::FailClosedBlocked(
             "Both FlClash and Clash Verge Rev are running under client_type=auto; close one or run `agdeck config set --client-type flclash|clash-verge`.".into(),

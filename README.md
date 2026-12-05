@@ -18,9 +18,9 @@
 
 - **零第三方运行时依赖的 Rust 核心**：无需安装 Python 或 Node.js。核心数据通路直连原生能力——FlClash SQLite 使用内置 `rusqlite`、Windows 凭据管理器 / DPAPI / TCP 监听表 / ToolHelp32 进程扫描 / 剪贴板 / 按需 UAC / 系统托盘全部调用原生 Win32 API；仅在系统边界按需调用系统自带工具（`ssh`/`curl` 用于隧道与探针、`icacls` 收紧私钥/数据目录 ACL、Windows 快捷方式创建及可选 Git Bash 运行 `ipforai.cc/sh` 体检）。
 - **权限严格隔离（普通权限常驻 + 按需 UAC）**：主 TUI 控制台、系统托盘、切号与免 TUN 启动始终以**普通用户权限**运行；仅在对受保护安装目录写入解限补丁或还原备份时，按需通过 `ShellExecuteExW("runas")` 拉起短命提权子进程 `_uac-worker`（并透传原用户主目录支持跨账户 UAC），绝不向 `Antigravity.exe` 传染管理员权限。
-- **多出口配置槽 + 可选账号绑定（严格 Fail-Closed）**：
-  - 同时兼容 **FlClash**（`database.sqlite` 事务 + 原子快照与精准还原，支持便携版）与 **Clash Verge Rev**（全局扩展脚本 `profiles/Script.js` 链式保留原用户脚本 + 前置规则告警 + Service Mode 兼容），保护 **Google / Claude / ChatGPT / 共享遥测**，断连即阻断、绝不回落机场节点；
-  - 支持多组 SSH VPS / SOCKS5 出口预设与账号专属出口绑定，切换前全量校验前置条件，按「温和关闭客户端 → 切换并校验绑定出口 → DPAPI 无损备份并离线写凭据 → 经免 TUN 启动器拉起」闭环执行。
+- **双代理工作模式（免 TUN 本地直连 / 多出口严格防漏，按需一键切换）**：
+  - **免 TUN 本地代理直连模式（`direct-local`，类似 `agy-powertools`）**：无需自建 SSH VPS、无需修改 Clash 脚本、无需开启系统 TUN，直接指向本机代理端口（默认自动探测 `7890` / `7897` / `10809` / `10808` / `2080` 或手动指定，兼容 FlClash / Clash Verge / v2rayN / Mihomo / sing-box），即刻使用免 TUN 启动、多账号切换、双窗额度监控、补丁解限与系统托盘；
+  - **专属出口严格防漏模式（`fail-closed`）**：同时兼容 **FlClash**（`database.sqlite` 事务 + 原子快照与精准还原，支持便携版）与 **Clash Verge Rev**（全局扩展脚本 `profiles/Script.js` 链式保留原用户脚本 + 前置规则告警 + Service Mode 兼容），保护 **Google / Claude / ChatGPT / 共享遥测**，支持多组 SSH VPS / SOCKS5 出口预设与账号专属出口绑定，断连即阻断、绝不回落机场节点。
 - **全端免 TUN 启动、全端同步切号与双窗额度监控**：
   - **Antigravity APP / IDE / CLI (`agy`)** 全量支持免 TUN 代理注入（洁净环境变量 + `--proxy-server` + 可选 `GODEBUG=http2client=0` + `agy-powertools` 离线对齐 + 桌面零黑窗 `.lnk` 快捷方式）；
   - 切号支持先切绑定出口、切前刷新访问令牌（网络异常时支持显式 `--offline` 离线回退）、每账号隔离设备指纹绑定（首次自动备份 `device_original.json` 基线），并全端同步 Windows 凭据管理器 `gemini:antigravity`（2560 字节上限保护）、`~/.gemini/*`、以及所有已安装的 APP/IDE `state.vscdb` / `storage.json` / `app_storage.json`；
@@ -97,7 +97,8 @@ agdeck tray autostart on
 agdeck status --remote
 agdeck status --json
 agdeck config show --json
-agdeck config set --client-type flclash --force-http1 true
+agdeck config set --proxy-mode direct-local --mixed-port 7890   # 免 TUN 本地代理直连（无需 SSH，直接走 7890 端口）
+agdeck config set --proxy-mode fail-closed --client-type flclash --force-http1 true
 
 # 多出口防漏操作
 agdeck exit add-ssh --id vps-la --name "LA VPS" --host 203.0.113.10 --port 22 --user root

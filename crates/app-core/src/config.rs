@@ -188,8 +188,56 @@ impl Default for UiConfig {
     }
 }
 
+/// Overall proxy/routing architecture for AgDeck:
+/// - `FailClosed`: exclusive SSH VPS / SOCKS5 exit + FlClash / Clash Verge Rev Fail-Closed routing script.
+/// - `DirectLocal`: TUN-free direct local proxy mode (like `agy-powertools`), routing Antigravity,
+///   OAuth, quota checks, and switching directly through a local proxy port (e.g. `127.0.0.1:7890`)
+///   without requiring SSH VPS or Clash script injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProxyMode {
+    #[default]
+    FailClosed,
+    DirectLocal,
+}
+
+impl ProxyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FailClosed => "fail-closed",
+            Self::DirectLocal => "direct-local",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fail-closed" | "fail_closed" | "failclosed" | "exclusive" | "ssh" | "lock" => {
+                Ok(Self::FailClosed)
+            }
+            "direct-local" | "direct_local" | "direct" | "local" | "tun-free" | "tunfree"
+            | "simple" => Ok(Self::DirectLocal),
+            other => Err(AppError::Validation(format!(
+                "Invalid proxy_mode '{other}' (expected fail-closed | direct-local)"
+            ))),
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::FailClosed => Self::DirectLocal,
+            Self::DirectLocal => Self::FailClosed,
+        }
+    }
+
+    pub fn is_direct_local(self) -> bool {
+        matches!(self, Self::DirectLocal)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
+    #[serde(default)]
+    pub mode: ProxyMode,
     #[serde(default)]
     pub client_type: ClientType,
     #[serde(default)]
@@ -215,6 +263,7 @@ pub struct ProxyConfig {
 impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
+            mode: ProxyMode::FailClosed,
             client_type: ClientType::Auto,
             active_exit_id: None,
             mixed_port: None,

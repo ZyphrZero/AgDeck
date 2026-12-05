@@ -143,6 +143,9 @@ pub enum ConfigCmd {
 
 #[derive(clap::Args, Debug)]
 pub struct ConfigSetArgs {
+    /// Proxy working mode: fail-closed (SSH/SOCKS5 exclusive exit) | direct-local (TUN-free local port like 7890)
+    #[arg(long)]
+    pub proxy_mode: Option<String>,
     /// Proxy client selection: auto | flclash | clash-verge
     #[arg(long)]
     pub client_type: Option<String>,

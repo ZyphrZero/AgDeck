@@ -8,8 +8,8 @@ pub mod tunnel;
 pub mod win_tcp;
 
 use app_core::{
-    AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, SecretStore, acquire_process_lock,
-    crypto::exit_socks_pass_key,
+    AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, ProxyMode, SecretStore,
+    acquire_process_lock, crypto::exit_socks_pass_key,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -17,7 +17,8 @@ use std::fs;
 pub use client::{ActiveClientKind, ClientContext, resolve_client_context};
 pub use error::{ProxyError, Result};
 pub use probe::{
-    ProbeSummary, ServiceProbeItem, run_concurrent_probes, run_ipforai_check, strip_ansi_escapes,
+    ProbeSummary, ServiceProbeItem, run_concurrent_probes, run_ipforai_check,
+    run_local_proxy_probes, strip_ansi_escapes,
 };
 pub use routing::{
     RouteState, live_config_matches_exit_and_pins, live_config_matches_target,
@@ -31,6 +32,8 @@ pub use tunnel::{
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProxyLiveSnapshot {
+    #[serde(default)]
+    pub proxy_mode: ProxyMode,
     pub client: ClientContext,
     pub active_exit: Option<ExitProfile>,
     pub exit_state: ExitLinkState,
@@ -89,23 +92,28 @@ pub fn sample_live_status(
         Vec::new()
     };
     let mut direct_ip = None;
-    if probe_remote
-        && matches!(
+    if probe_remote {
+        if config.proxy.mode == ProxyMode::DirectLocal {
+            if mixed_port_open {
+                direct_ip = probe::probe_routed_exit_ip(client.mixed_port, 5);
+            }
+        } else if matches!(
             exit_state,
             ExitLinkState::Listening | ExitLinkState::Connected
-        )
-        && let Some(ref exit) = active_exit
-    {
-        let pass = secrets.get(&exit_socks_pass_key(&exit.id));
-        if let Some(ip) = probe::probe_direct_exit_ip(exit, pass, 5) {
-            direct_ip = Some(ip);
-            exit_state = ExitLinkState::Connected;
-        } else {
-            exit_state = ExitLinkState::ProbeFailed;
+        ) && let Some(ref exit) = active_exit
+        {
+            let pass = secrets.get(&exit_socks_pass_key(&exit.id));
+            if let Some(ip) = probe::probe_direct_exit_ip(exit, pass, 5) {
+                direct_ip = Some(ip);
+                exit_state = ExitLinkState::Connected;
+            } else {
+                exit_state = ExitLinkState::ProbeFailed;
+            }
         }
     }
 
     ProxyLiveSnapshot {
+        proxy_mode: config.proxy.mode,
         client,
         active_exit,
         exit_state,

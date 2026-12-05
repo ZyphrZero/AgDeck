@@ -18,9 +18,9 @@ A unified **Rust 2024 + Ratatui 0.30** workbench for the Antigravity suite (**AP
 
 - **Native Rust Core Without Python/Node.js Runtimes**: Core workflows run directly on bundled `rusqlite` (FlClash SQLite) and native Win32 APIs (`CredReadW/WriteW`, DPAPI `CryptProtectData`, `GetExtendedTcpTable`, ToolHelp32 process inspection, native clipboard, `ShellExecuteExW`, `Shell_NotifyIconW`), plus SIMD `memchr` binary scanning. Minimal OS helpers are invoked only at system boundaries (`ssh`/`curl` for tunnels & probes, `icacls` for ACL tightening, Windows `.lnk` creation, and optional Git Bash for `ipforai.cc/sh`).
 - **Strict Privilege Separation (Standard User + On-Demand UAC)**: The TUI, tray, account switcher, and TUN-free launcher always run as a standard user. Only write-protected patch/restore operations escalate on-demand via a short-lived `ShellExecuteExW("runas")` `_uac-worker` subprocess (forwarding the invoking user home for Over-the-Shoulder UAC)—never elevating `Antigravity.exe`.
-- **Multi-Exit Fail-Closed Routing + Optional Account Binding**:
-  - Supports both **FlClash** (transactional `database.sqlite` + atomic snapshots and portable builds) and **Clash Verge Rev** (chained global `profiles/Script.js`, pre-rule warnings, and Service Mode), protecting **Google / Claude / ChatGPT / shared telemetry** without falling back to airport nodes on disconnect;
-  - Save multiple SSH VPS / SOCKS5 exit profiles, optionally bind accounts to dedicated exits, and switch accounts atomically (`precondition check -> graceful stop -> switch & verify bound exit -> lossless DPAPI backup & offline credential write -> TUN-free proxied relaunch`).
+- **Dual Proxy Modes (TUN-Free Direct Local Proxy OR Strict Fail-Closed Exclusive Exits)**:
+  - **Direct Local Proxy Mode (`direct-local`, like `agy-powertools`)**: No SSH VPS, no Clash script injection, and no system TUN required—routes Antigravity launching, account switching, dual-window quota fetching, and OAuth directly through your local proxy port (auto-detects `7890` / `7897` / `10809` / `10808` / `2080` or custom `--mixed-port`; works with Clash, FlClash, Clash Verge, v2rayN, Mihomo, sing-box, etc.);
+  - **Fail-Closed Exclusive Exit Mode (`fail-closed`)**: Supports both **FlClash** (transactional `database.sqlite` + atomic snapshots and portable builds) and **Clash Verge Rev** (chained global `profiles/Script.js`, pre-rule warnings, and Service Mode), pinning **Google / Claude / ChatGPT / shared telemetry** to dedicated SSH VPS or SOCKS5 exits without falling back to airport nodes on disconnect.
 - **TUN-Free Launching, Full-Client Sync Switching & Dual-Window Quota Monitor**:
   - Full TUN-free proxy injection for **Antigravity APP / IDE / CLI (`agy`)** (scrubbed environment + `--proxy-server` + optional `GODEBUG=http2client=0` + offline `agy-powertools` sync + zero-flash desktop `.lnk` shortcuts);
   - Account switching activates bound exits first, refreshes tokens online (with explicit `--offline` fallback), binds per-account isolated device profiles (permanently snapshotting `device_original.json` first), and synchronizes Windows Credential Manager (`gemini:antigravity`, 2560-byte guard), `~/.gemini/*`, plus all installed APP/IDE `state.vscdb`, `storage.json`, and `app_storage.json`;
@@ -95,7 +95,8 @@ agdeck tray autostart on
 agdeck status --remote
 agdeck status --json
 agdeck config show --json
-agdeck config set --client-type flclash --force-http1 true
+agdeck config set --proxy-mode direct-local --mixed-port 7890   # Direct TUN-free local proxy (no SSH required)
+agdeck config set --proxy-mode fail-closed --client-type flclash --force-http1 true
 
 # Multi-exit Fail-Closed operations
 agdeck exit add-ssh --id vps-la --name "LA VPS" --host 203.0.113.10 --port 22 --user root

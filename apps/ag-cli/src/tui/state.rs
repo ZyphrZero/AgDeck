@@ -3,7 +3,7 @@ use crate::theme::{ResolvedTheme, THEME_IDS, UiStyle};
 use anyhow::Result;
 use app_core::{
     AccountQuotaSnapshot, AccountSortMode, AccountStore, AppConfig, AppPaths, ExitMode,
-    ExitProfile, I18n, OAuthClientKind, QuotaCacheFile, SecretStore,
+    ExitProfile, I18n, OAuthClientKind, ProxyMode, QuotaCacheFile, SecretStore,
 };
 use patcher_core::{PatchCache, TargetInspection, TargetKind};
 use proxy_core::{ExitLinkState, ProxyLiveSnapshot, RouteState, sample_live_status};
@@ -339,6 +339,7 @@ pub struct ClickRegion {
 /// Selectable rows inside `[1] 出口与防漏`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitsItem {
+    ProxyModeToggle,
     ExitProfile(usize),
     PinGoogle,
     PinClaude,
@@ -517,6 +518,11 @@ pub fn builtin_commands() -> Vec<PaletteCommand> {
         PaletteCommand {
             id: "exit.init_ssh_key",
             label_key: "action.exit.init_ssh_key",
+            section: Section::Exits,
+        },
+        PaletteCommand {
+            id: "exit.proxy_mode",
+            label_key: "action.exit.proxy_mode",
             section: Section::Exits,
         },
         PaletteCommand {
@@ -959,134 +965,208 @@ impl TuiState {
                 }
             }
             Section::Exits => {
-                let ext_ssh = self.live_proxy.is_external_ssh_only_occupier();
-                vec![
-                    if ext_ssh {
+                if self.config.proxy.mode == ProxyMode::DirectLocal {
+                    let mut btns = vec![
                         ActionButtonSpec {
                             shortcut: Some("E"),
                             label: if is_zh {
-                                "接管外部SSH并开启"
+                                "切回专属出口防漏"
                             } else {
-                                "Take Over SSH"
+                                "Switch to Fail-Closed"
                             }
                             .into(),
-                            cmd_id: "exit.takeover".into(),
-                            accent: BtnTone::Warn,
-                        }
-                    } else {
+                            cmd_id: "exit.proxy_mode".into(),
+                            accent: BtnTone::Normal,
+                        },
                         ActionButtonSpec {
-                            shortcut: Some("E"),
+                            shortcut: Some("O"),
                             label: if is_zh {
-                                "开启专属出口"
+                                "修改代理端口"
                             } else {
-                                "Enable Exit"
+                                "Set Local Port"
                             }
                             .into(),
-                            cmd_id: "exit.enable".into(),
+                            cmd_id: "exit.mixed_port".into(),
                             accent: BtnTone::Primary,
-                        }
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("D"),
-                        label: if is_zh {
-                            "断开(保防漏)"
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("P"),
+                            label: if is_zh {
+                                "本地代理连通探测"
+                            } else {
+                                "Probe Local Proxy"
+                            }
+                            .into(),
+                            cmd_id: "exit.probe".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("I"),
+                            label: if is_zh {
+                                "AI 纯净度体检"
+                            } else {
+                                "AI Purity Audit"
+                            }
+                            .into(),
+                            cmd_id: "exit.aicheck".into(),
+                            accent: BtnTone::Primary,
+                        },
+                    ];
+                    if self.live_proxy.client.route_state == RouteState::On {
+                        btns.push(ActionButtonSpec {
+                            shortcut: Some("X"),
+                            label: if is_zh {
+                                "卸载旧防漏脚本"
+                            } else {
+                                "Remove Old Rules"
+                            }
+                            .into(),
+                            cmd_id: "exit.restore".into(),
+                            accent: BtnTone::Warn,
+                        });
+                    }
+                    btns
+                } else {
+                    let ext_ssh = self.live_proxy.is_external_ssh_only_occupier();
+                    vec![
+                        if ext_ssh {
+                            ActionButtonSpec {
+                                shortcut: Some("E"),
+                                label: if is_zh {
+                                    "接管外部SSH并开启"
+                                } else {
+                                    "Take Over SSH"
+                                }
+                                .into(),
+                                cmd_id: "exit.takeover".into(),
+                                accent: BtnTone::Warn,
+                            }
                         } else {
-                            "Disconnect"
-                        }
-                        .into(),
-                        cmd_id: "exit.disable".into(),
-                        accent: BtnTone::Normal,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("N"),
-                        label: if is_zh {
-                            "新增 SSH 出口"
-                        } else {
-                            "Add SSH"
-                        }
-                        .into(),
-                        cmd_id: "exit.add_ssh".into(),
-                        accent: BtnTone::Normal,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("M"),
-                        label: if is_zh {
-                            "新增 SOCKS5 出口"
-                        } else {
-                            "Add SOCKS5"
-                        }
-                        .into(),
-                        cmd_id: "exit.add_socks5".into(),
-                        accent: BtnTone::Normal,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("W"),
-                        label: if is_zh {
-                            "编辑选中出口"
-                        } else {
-                            "Edit Exit"
-                        }
-                        .into(),
-                        cmd_id: "exit.edit".into(),
-                        accent: BtnTone::Normal,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("Del"),
-                        label: if is_zh { "删除出口" } else { "Delete" }.into(),
-                        cmd_id: "exit.delete".into(),
-                        accent: BtnTone::Danger,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("P"),
-                        label: if is_zh {
-                            "双端 IP 探测"
-                        } else {
-                            "IP Probe"
-                        }
-                        .into(),
-                        cmd_id: "exit.probe".into(),
-                        accent: BtnTone::Normal,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("I"),
-                        label: if is_zh {
-                            "AI 纯净度体检"
-                        } else {
-                            "AI Purity Audit"
-                        }
-                        .into(),
-                        cmd_id: "exit.aicheck".into(),
-                        accent: BtnTone::Primary,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("Shift+K"),
-                        label: if is_zh { "SSH 公钥" } else { "SSH PubKey" }.into(),
-                        cmd_id: "exit.init_ssh_key".into(),
-                        accent: BtnTone::Normal,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("F"),
-                        label: if is_zh {
-                            "仅锁防漏规则"
-                        } else {
-                            "Rules Only"
-                        }
-                        .into(),
-                        cmd_id: "exit.rules".into(),
-                        accent: BtnTone::Normal,
-                    },
-                    ActionButtonSpec {
-                        shortcut: Some("X"),
-                        label: if is_zh {
-                            "全部恢复(卸脚本)"
-                        } else {
-                            "Restore All"
-                        }
-                        .into(),
-                        cmd_id: "exit.restore".into(),
-                        accent: BtnTone::Danger,
-                    },
-                ]
+                            ActionButtonSpec {
+                                shortcut: Some("E"),
+                                label: if is_zh {
+                                    "开启专属出口"
+                                } else {
+                                    "Enable Exit"
+                                }
+                                .into(),
+                                cmd_id: "exit.enable".into(),
+                                accent: BtnTone::Primary,
+                            }
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("D"),
+                            label: if is_zh {
+                                "断开(保防漏)"
+                            } else {
+                                "Disconnect"
+                            }
+                            .into(),
+                            cmd_id: "exit.disable".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: None,
+                            label: if is_zh {
+                                "切换免TUN直连(7890)"
+                            } else {
+                                "Direct Local (7890)"
+                            }
+                            .into(),
+                            cmd_id: "exit.proxy_mode".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("N"),
+                            label: if is_zh {
+                                "新增 SSH 出口"
+                            } else {
+                                "Add SSH"
+                            }
+                            .into(),
+                            cmd_id: "exit.add_ssh".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("M"),
+                            label: if is_zh {
+                                "新增 SOCKS5 出口"
+                            } else {
+                                "Add SOCKS5"
+                            }
+                            .into(),
+                            cmd_id: "exit.add_socks5".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("W"),
+                            label: if is_zh {
+                                "编辑选中出口"
+                            } else {
+                                "Edit Exit"
+                            }
+                            .into(),
+                            cmd_id: "exit.edit".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("Del"),
+                            label: if is_zh { "删除出口" } else { "Delete" }.into(),
+                            cmd_id: "exit.delete".into(),
+                            accent: BtnTone::Danger,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("P"),
+                            label: if is_zh {
+                                "双端 IP 探测"
+                            } else {
+                                "IP Probe"
+                            }
+                            .into(),
+                            cmd_id: "exit.probe".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("I"),
+                            label: if is_zh {
+                                "AI 纯净度体检"
+                            } else {
+                                "AI Purity Audit"
+                            }
+                            .into(),
+                            cmd_id: "exit.aicheck".into(),
+                            accent: BtnTone::Primary,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("Shift+K"),
+                            label: if is_zh { "SSH 公钥" } else { "SSH PubKey" }.into(),
+                            cmd_id: "exit.init_ssh_key".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("F"),
+                            label: if is_zh {
+                                "仅锁防漏规则"
+                            } else {
+                                "Rules Only"
+                            }
+                            .into(),
+                            cmd_id: "exit.rules".into(),
+                            accent: BtnTone::Normal,
+                        },
+                        ActionButtonSpec {
+                            shortcut: Some("X"),
+                            label: if is_zh {
+                                "全部恢复(卸脚本)"
+                            } else {
+                                "Restore All"
+                            }
+                            .into(),
+                            cmd_id: "exit.restore".into(),
+                            accent: BtnTone::Danger,
+                        },
+                    ]
+                }
             }
             Section::Accounts => {
                 let mut btns = vec![
@@ -1502,7 +1582,12 @@ impl TuiState {
     }
 
     pub fn exits_items(&self) -> Vec<ExitsItem> {
-        let mut items = Vec::new();
+        let mut items = vec![ExitsItem::ProxyModeToggle];
+        if self.config.proxy.mode == ProxyMode::DirectLocal {
+            items.push(ExitsItem::MixedPortConfig);
+            items.push(ExitsItem::ClientTypeCycle);
+            return items;
+        }
         for i in 0..self.config.exits.len() {
             items.push(ExitsItem::ExitProfile(i));
         }
@@ -1649,7 +1734,52 @@ impl TuiState {
 
     pub fn overview_quick_actions(&self) -> Vec<(&'static str, String)> {
         let is_zh = self.is_zh();
+        let mp = self.live_proxy.client.mixed_port;
         let mut out = Vec::with_capacity(OVERVIEW_QUICK_COUNT);
+        if self.config.proxy.mode == ProxyMode::DirectLocal {
+            out.push((
+                "launch.app",
+                if is_zh {
+                    format!("免 TUN 后台启动 Antigravity APP (直连端口 {mp})")
+                } else {
+                    format!("Launch Antigravity APP (Direct Local :{mp})")
+                },
+            ));
+            if self.active_account_is_uncaptured() {
+                out.push((
+                    "account.capture",
+                    self.i18n.text("action.account.capture").to_string(),
+                ));
+            } else {
+                out.push((
+                    "account.refresh_all_quota",
+                    self.i18n
+                        .text("action.account.refresh_all_quota")
+                        .to_string(),
+                ));
+            }
+            out.push((
+                "exit.probe",
+                if is_zh {
+                    format!("本地代理 (:{mp}) 与 AI 服务连通探测")
+                } else {
+                    format!("Probe Local Proxy (:{mp}) & AI Services")
+                },
+            ));
+            out.push((
+                "exit.aicheck",
+                self.i18n.text("action.exit.ai_check").to_string(),
+            ));
+            out.push((
+                "exit.proxy_mode",
+                if is_zh {
+                    "切换为专属出口防漏模式（SSH / SOCKS5）".into()
+                } else {
+                    "Switch to Fail-Closed Exclusive Exit (SSH/SOCKS5)".into()
+                },
+            ));
+            return out;
+        }
         if self.live_proxy.is_external_ssh_only_occupier() {
             out.push((
                 "exit.takeover",
@@ -1661,22 +1791,27 @@ impl TuiState {
                 self.i18n.text("action.exit.enable").to_string(),
             ));
         }
-        out.push((
-            "exit.disable",
-            self.i18n.text("action.exit.disable").to_string(),
-        ));
+        if self.config.exits.is_empty() {
+            out.push((
+                "exit.proxy_mode",
+                if is_zh {
+                    format!("切换免 TUN 本地代理直连（无需 SSH，直走端口 {mp}）")
+                } else {
+                    format!("Switch to Direct Local Proxy (No SSH, port {mp})")
+                },
+            ));
+        } else {
+            out.push((
+                "exit.disable",
+                self.i18n.text("action.exit.disable").to_string(),
+            ));
+        }
         out.push((
             "launch.app",
             if is_zh {
-                format!(
-                    "免 TUN 后台启动 Antigravity APP (端口 {})",
-                    self.live_proxy.client.mixed_port
-                )
+                format!("免 TUN 后台启动 Antigravity APP (端口 {mp})")
             } else {
-                format!(
-                    "Launch Antigravity APP (TUN-Free, port {})",
-                    self.live_proxy.client.mixed_port
-                )
+                format!("Launch Antigravity APP (TUN-Free, port {mp})")
             },
         ));
         if self.active_account_is_uncaptured() {
@@ -1704,36 +1839,19 @@ impl TuiState {
 
     pub fn guard_pins_human(&self) -> String {
         let mut names = Vec::new();
-        if self.is_zh() {
-            if self.config.proxy.pin_google {
-                names.push("谷歌");
-            }
-            if self.config.proxy.pin_claude {
-                names.push("Claude");
-            }
-            if self.config.proxy.pin_chatgpt {
-                names.push("GPT");
-            }
-            if names.is_empty() {
-                "无".into()
-            } else {
-                names.join("/")
-            }
+        if self.config.proxy.pin_google {
+            names.push("Google");
+        }
+        if self.config.proxy.pin_claude {
+            names.push("Claude");
+        }
+        if self.config.proxy.pin_chatgpt {
+            names.push("GPT");
+        }
+        if names.is_empty() {
+            if self.is_zh() { "无" } else { "None" }.into()
         } else {
-            if self.config.proxy.pin_google {
-                names.push("Google");
-            }
-            if self.config.proxy.pin_claude {
-                names.push("Claude");
-            }
-            if self.config.proxy.pin_chatgpt {
-                names.push("GPT");
-            }
-            if names.is_empty() {
-                "None".into()
-            } else {
-                names.join("/")
-            }
+            names.join("/")
         }
     }
 
@@ -1756,6 +1874,84 @@ impl TuiState {
     /// Top Overview diagnostic banner prioritizing the most urgent issue with a 1-click guided action.
     pub fn diagnostic_banner(&self) -> DiagnosticBanner {
         let is_zh = self.is_zh();
+        let mp = self.live_proxy.client.mixed_port;
+
+        if self.config.proxy.mode == ProxyMode::DirectLocal {
+            if !self.live_proxy.mixed_port_open {
+                return DiagnosticBanner {
+                    severity: BannerSeverity::Warning,
+                    message: if is_zh {
+                        format!(
+                            "免 TUN 本地代理端口 127.0.0.1:{mp} 未监听，请先启动代理软件（如 Clash / FlClash / v2rayN）或修改端口"
+                        )
+                    } else {
+                        format!(
+                            "Direct local proxy 127.0.0.1:{mp} is not listening; start your proxy app or change port"
+                        )
+                    },
+                    action_label: Some(if is_zh {
+                        "修改代理端口".into()
+                    } else {
+                        "Set Proxy Port".into()
+                    }),
+                    action_cmd: Some("exit.mixed_port".into()),
+                };
+            }
+            let alerts = self.patch_alert_count();
+            if alerts > 0 {
+                return DiagnosticBanner {
+                    severity: BannerSeverity::Warning,
+                    message: if is_zh {
+                        format!("有 {alerts} 个已安装的 Antigravity 客户端尚未解锁登录资格")
+                    } else {
+                        format!("{alerts} installed Antigravity target(s) need eligibility patch")
+                    },
+                    action_label: Some(if is_zh {
+                        "一键解锁全部".into()
+                    } else {
+                        "Patch All Installed".into()
+                    }),
+                    action_cmd: Some("patch.apply_all".into()),
+                };
+            }
+            if self.active_account_is_uncaptured()
+                && let Some(ref em) = self.active_keyring_email
+            {
+                return DiagnosticBanner {
+                    severity: BannerSeverity::Info,
+                    message: if is_zh {
+                        format!("本机当前已登录 {em}，但尚未保存到本地账号库（无法一键切回）")
+                    } else {
+                        format!("Signed in as {em}, not yet saved in your local account vault")
+                    },
+                    action_label: Some(if is_zh {
+                        "一键捕获入库".into()
+                    } else {
+                        "Capture to Vault".into()
+                    }),
+                    action_cmd: Some("account.capture".into()),
+                };
+            }
+            return DiagnosticBanner {
+                severity: BannerSeverity::Ok,
+                message: if is_zh {
+                    format!(
+                        "一切就绪：免 TUN 本地代理 127.0.0.1:{mp} 已在线（无需 SSH/TUN），已安装客户端补丁正常，可直接启动"
+                    )
+                } else {
+                    format!(
+                        "All clear: Direct Local Proxy 127.0.0.1:{mp} is online (no SSH/TUN needed) and targets are ready"
+                    )
+                },
+                action_label: Some(if is_zh {
+                    "免 TUN 启动 APP".into()
+                } else {
+                    "Launch APP".into()
+                }),
+                action_cmd: Some("launch.app".into()),
+            };
+        }
+
         let active_port = self
             .live_proxy
             .active_exit
@@ -1843,6 +2039,26 @@ impl TuiState {
         }
 
         if self.live_proxy.client.route_state != RouteState::On {
+            if self.config.exits.is_empty() {
+                return DiagnosticBanner {
+                    severity: BannerSeverity::Info,
+                    message: if is_zh {
+                        format!(
+                            "未配置专属 SSH/SOCKS5 出口；如无需专属 VPS，可一键切换为「免 TUN 本地代理直连 (127.0.0.1:{mp})」"
+                        )
+                    } else {
+                        format!(
+                            "No SSH/SOCKS5 exit configured; switch to Direct Local Proxy (127.0.0.1:{mp}) if you don't need an exclusive VPS"
+                        )
+                    },
+                    action_label: Some(if is_zh {
+                        "切换免TUN直连".into()
+                    } else {
+                        "Use Direct Local".into()
+                    }),
+                    action_cmd: Some("exit.proxy_mode".into()),
+                };
+            }
             return DiagnosticBanner {
                 severity: BannerSeverity::Warning,
                 message: if is_zh {

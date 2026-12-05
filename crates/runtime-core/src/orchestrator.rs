@@ -18,8 +18,8 @@ use account_core::{
     write_windows_credential_raw,
 };
 use app_core::{
-    AccountQuotaSnapshot, AppConfig, AppPaths, ExitProfile, KeyModelQuotas, QuotaAccountStatus,
-    QuotaCacheFile, SecretStore, acquire_process_lock,
+    AccountQuotaSnapshot, AppConfig, AppPaths, ExitProfile, KeyModelQuotas, ProxyMode,
+    QuotaAccountStatus, QuotaCacheFile, SecretStore, acquire_process_lock,
 };
 use proxy_core::{
     ExitLinkState, RouteState, live_config_matches_exit_and_pins, quick_exit_state,
@@ -274,7 +274,10 @@ pub fn switch_account_fail_closed(
         .into());
     }
 
-    let bound_exit_profile = if let Some(ref bound_id) = target_acc.bound_exit_id {
+    let is_direct_local = config.proxy.mode == ProxyMode::DirectLocal;
+    let bound_exit_profile = if is_direct_local {
+        None
+    } else if let Some(ref bound_id) = target_acc.bound_exit_id {
         let p = config.find_exit(bound_id).cloned().ok_or_else(|| {
             RuntimeError::Proxy(proxy_core::ProxyError::ExitConfig(format!(
                 "Bound exit '{}' for {} no longer exists",
@@ -302,6 +305,11 @@ pub fn switch_account_fail_closed(
     }
 
     let mut logs = Vec::new();
+    if is_direct_local && let Some(ref bound_id) = target_acc.bound_exit_id {
+        logs.push(format!(
+            "Direct local proxy mode active: using local mixed port (ignoring bound Fail-Closed exit '{bound_id}')"
+        ));
+    }
     let mut exit_switched_to = None;
     let mut direct_exit_ip = None;
     let mut clients_already_stopped = false;
@@ -336,11 +344,22 @@ pub fn switch_account_fail_closed(
         }
     }
 
-    // 2. Online pre-switch token refresh & project_id sync strictly via active Fail-Closed proxy.
+    // 2. Online pre-switch token refresh & project_id sync via verified local proxy.
     let mut token_refreshed = false;
     let active_proxy_url = if !opts.offline {
         let ctx = resolve_client_context(&config.proxy);
-        if ctx.route_state == RouteState::On
+        if is_direct_local {
+            if win_tcp::is_local_port_open(ctx.mixed_port, 400) {
+                Some(format!("http://127.0.0.1:{}", ctx.mixed_port))
+            } else {
+                return Err(RuntimeError::Proxy(proxy_core::ProxyError::ExitConfig(
+                    format!(
+                        "Local proxy 127.0.0.1:{} is not listening for pre-switch token refresh. Start your proxy client or retry with --offline.",
+                        ctx.mixed_port
+                    ),
+                )));
+            }
+        } else if ctx.route_state == RouteState::On
             && ctx.is_running
             && win_tcp::is_local_port_open(ctx.mixed_port, 400)
         {

@@ -246,4 +246,55 @@ mod tests {
             None
         ));
     }
+
+    #[test]
+    fn direct_local_mode_gate_and_quota_route_work_without_ssh_or_clash_rules() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let paths = app_core::AppPaths::from_root(tmp.path());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let mut cfg = app_core::AppConfig::default();
+        cfg.proxy.mode = app_core::ProxyMode::DirectLocal;
+        cfg.proxy.mixed_port = Some(port);
+        assert!(cfg.exits.is_empty());
+
+        // Open local proxy port passes launch gate & quota routing with zero SSH exits or Clash scripts.
+        assert_eq!(verify_fail_closed_gate(&paths, &cfg).unwrap(), port);
+
+        let acc = app_core::AccountRecord {
+            index: 1,
+            email: "local@example.com".into(),
+            alias: None,
+            bound_exit_id: None,
+            refresh_token: Some("1//ref".into()),
+            access_token: "ya29.tok".into(),
+            expires_at_ms: 1_900_000_000_000,
+            id_token: None,
+            client_kind: app_core::OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
+            project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
+            created_at: "2026-12-05T00:00:00Z".into(),
+            last_used_at: None,
+        };
+        let secrets = app_core::SecretStore::default();
+        assert_eq!(
+            resolve_account_proxy_route(&paths, &cfg, &secrets, &acc),
+            AccountProxyRoute::Proxy {
+                url: format!("http://127.0.0.1:{port}"),
+                via_label: format!("local:{port}"),
+            }
+        );
+
+        // Once the local proxy stops listening, DirectLocal still refuses unproxied launch/quota!
+        drop(listener);
+        assert!(verify_fail_closed_gate(&paths, &cfg).is_err());
+        assert!(matches!(
+            resolve_account_proxy_route(&paths, &cfg, &secrets, &acc),
+            AccountProxyRoute::Unavailable(_)
+        ));
+    }
 }

@@ -6,8 +6,8 @@ use anyhow::{Context, Result, bail};
 use app_core::crypto::exit_socks_pass_key;
 use app_core::{
     AccountPublicView, AccountQuotaSnapshot, AccountSortMode, AppConfig, AppPaths, ClientType,
-    ExitMode, ExitProfile, I18n, OAuthClientKind, QuotaAccountStatus, QuotaCacheFile, SecretStore,
-    append_runtime_log, bundle, format_relative_age,
+    ExitMode, ExitProfile, I18n, OAuthClientKind, ProxyMode, QuotaAccountStatus, QuotaCacheFile,
+    SecretStore, append_runtime_log, bundle, format_relative_age,
 };
 use clap::Parser;
 use cli::{
@@ -361,25 +361,34 @@ fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
-                println!(
-                    "Proxy   : {} (127.0.0.1:{}, port_open={}) | route={} | guard=[{}]",
-                    status.proxy.client.kind.display_name(),
-                    status.proxy.client.mixed_port,
-                    status.proxy.mixed_port_open,
-                    status.proxy.client.route_state.as_str(),
-                    status.proxy.guard_badge
-                );
-                if status.proxy.client.both_running {
-                    eprintln!(
-                        "[WARN] Both FlClash and Clash Verge Rev are running simultaneously; stop one or pin client_type."
+                if status.proxy.proxy_mode == ProxyMode::DirectLocal {
+                    println!(
+                        "Proxy   : Direct Local TUN-Free (http://127.0.0.1:{}, port_open={}) | routed_ip={:?}",
+                        status.proxy.client.mixed_port,
+                        status.proxy.mixed_port_open,
+                        status.proxy.direct_ip
+                    );
+                } else {
+                    println!(
+                        "Proxy   : {} (127.0.0.1:{}, port_open={}) | route={} | guard=[{}]",
+                        status.proxy.client.kind.display_name(),
+                        status.proxy.client.mixed_port,
+                        status.proxy.mixed_port_open,
+                        status.proxy.client.route_state.as_str(),
+                        status.proxy.guard_badge
+                    );
+                    if status.proxy.client.both_running {
+                        eprintln!(
+                            "[WARN] Both FlClash and Clash Verge Rev are running simultaneously; stop one or pin client_type."
+                        );
+                    }
+                    println!(
+                        "Exit    : {:?} | state={:?} | direct_ip={:?}",
+                        status.proxy.active_exit.as_ref().map(|e| &e.name),
+                        status.proxy.exit_state,
+                        status.proxy.direct_ip
                     );
                 }
-                println!(
-                    "Exit    : {:?} | state={:?} | direct_ip={:?}",
-                    status.proxy.active_exit.as_ref().map(|e| &e.name),
-                    status.proxy.exit_state,
-                    status.proxy.direct_ip
-                );
                 println!(
                     "Account : {} (vault={} accounts)",
                     status.active_keyring_email.as_deref().unwrap_or("(empty)"),
@@ -483,6 +492,7 @@ fn main() -> Result<()> {
         Commands::Config { action } => match action {
             ConfigCmd::Show => {
                 emit(&config, cli.json, |c| {
+                    println!("proxy_mode           = {}", c.proxy.mode.as_str());
                     println!("client_type          = {:?}", c.proxy.client_type);
                     println!("mixed_port           = {:?}", c.proxy.mixed_port);
                     println!("active_exit_id       = {:?}", c.proxy.active_exit_id);
@@ -512,6 +522,7 @@ fn main() -> Result<()> {
             }
             ConfigCmd::Set(args) => {
                 let cli::ConfigSetArgs {
+                    proxy_mode,
                     client_type,
                     mixed_port,
                     force_http1,
@@ -526,6 +537,10 @@ fn main() -> Result<()> {
                     agy_exe,
                     vscode_js,
                 } = *args;
+                let parsed_pm = match proxy_mode {
+                    Some(pm) => Some(ProxyMode::parse_strict(&pm)?),
+                    None => None,
+                };
                 let parsed_ct = match client_type {
                     Some(ct) => Some(ClientType::parse_strict(&ct)?),
                     None => None,
@@ -536,6 +551,9 @@ fn main() -> Result<()> {
                 };
                 let _lock = app_core::acquire_process_lock(&paths)?;
                 config = AppConfig::load_or_default(&paths)?;
+                if let Some(pm) = parsed_pm {
+                    config.proxy.mode = pm;
+                }
                 if let Some(ct) = parsed_ct {
                     config.proxy.client_type = ct;
                 }
@@ -871,11 +889,14 @@ fn main() -> Result<()> {
                 })?;
             }
             ExitCmd::Probe => {
-                let exit = config.active_exit().context("No active exit configured")?;
-                let pass = secrets.get(&exit_socks_pass_key(&exit.id));
                 let ctx = proxy_core::resolve_client_context(&config.proxy);
-                let sum =
-                    proxy_core::run_concurrent_probes(exit, pass, &config.proxy, ctx.mixed_port);
+                let sum = if config.proxy.mode == ProxyMode::DirectLocal {
+                    proxy_core::run_local_proxy_probes(ctx.mixed_port)
+                } else {
+                    let exit = config.active_exit().context("No active exit configured")?;
+                    let pass = secrets.get(&exit_socks_pass_key(&exit.id));
+                    proxy_core::run_concurrent_probes(exit, pass, &config.proxy, ctx.mixed_port)
+                };
                 emit(&sum, cli.json, |s| {
                     for svc in &s.services {
                         println!(
@@ -883,10 +904,17 @@ fn main() -> Result<()> {
                             svc.service, svc.status_code, svc.detail
                         );
                     }
-                    println!(
-                        "  Direct IP={:?} | Routed IP={:?} | Consistent={}",
-                        s.direct_exit_ip, s.routed_exit_ip, s.consistent
-                    );
+                    if config.proxy.mode == ProxyMode::DirectLocal {
+                        println!(
+                            "  Local Proxy=127.0.0.1:{} | Routed IP={:?} | Reachable={}",
+                            ctx.mixed_port, s.routed_exit_ip, s.consistent
+                        );
+                    } else {
+                        println!(
+                            "  Direct IP={:?} | Routed IP={:?} | Consistent={}",
+                            s.direct_exit_ip, s.routed_exit_ip, s.consistent
+                        );
+                    }
                     for w in &s.warnings {
                         eprintln!("  [WARN] {w}");
                     }

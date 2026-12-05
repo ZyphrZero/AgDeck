@@ -1,6 +1,6 @@
 use crate::routing::{RouteState, detect_route_state_from_yaml};
 use crate::win_tcp::{find_running_processes, is_local_port_open};
-use app_core::{ClientType, ProxyConfig};
+use app_core::{ClientType, ProxyConfig, ProxyMode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -350,6 +350,17 @@ pub fn resolve_client_context(cfg: &ProxyConfig) -> ClientContext {
 
     let (mixed_port, mixed_port_auto) = match cfg.mixed_port {
         Some(p) if p > 0 => (p, false),
+        _ if cfg.mode == ProxyMode::DirectLocal && !fl_run && !cv_run => {
+            // In Direct Local Proxy mode without FlClash/Clash Verge running, probe common local
+            // proxy mixed ports (Clash/FlClash 7890, Clash Verge 7897, v2rayN 10809/10808, sing-box 2080).
+            const COMMON_PORTS: &[u16] = &[7890, 7897, 10809, 10808, 2080];
+            let detected = COMMON_PORTS
+                .iter()
+                .copied()
+                .find(|&p| is_local_port_open(p, 60))
+                .unwrap_or(7890);
+            (detected, true)
+        }
         _ => (detect_client_mixed_port(kind, &data_dir), true),
     };
 

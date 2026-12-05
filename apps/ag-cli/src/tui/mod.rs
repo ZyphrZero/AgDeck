@@ -10,8 +10,8 @@ use crate::{target_override_for, target_patch_overrides};
 use anyhow::{Result, bail};
 use app_core::crypto::exit_socks_pass_key;
 use app_core::{
-    AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, I18n, OAuthClientKind, QuotaCacheFile,
-    SecretStore,
+    AppConfig, AppPaths, ClientType, ExitMode, ExitProfile, I18n, OAuthClientKind, ProxyMode,
+    QuotaCacheFile, SecretStore,
 };
 use base64::Engine;
 use crossterm::event::{
@@ -352,12 +352,16 @@ fn event_loop(
         {
             last_quota_check = Instant::now();
             let interval = st.config.quota.auto_refresh_interval_mins;
-            let gate_healthy = st.live_proxy.client.route_state == RouteState::On
-                && st.live_proxy.mixed_port_open
-                && matches!(
-                    st.live_proxy.exit_state,
-                    ExitLinkState::Listening | ExitLinkState::Connected
-                );
+            let gate_healthy = if st.config.proxy.mode == ProxyMode::DirectLocal {
+                st.live_proxy.mixed_port_open
+            } else {
+                st.live_proxy.client.route_state == RouteState::On
+                    && st.live_proxy.mixed_port_open
+                    && matches!(
+                        st.live_proxy.exit_state,
+                        ExitLinkState::Listening | ExitLinkState::Connected
+                    )
+            };
             let now_ms = chrono::Utc::now().timestamp_millis();
             if interval > 0
                 && gate_healthy
@@ -1047,6 +1051,9 @@ fn activate_current_list_item(
             }
         }
         Section::Exits => match st.exits_items().get(st.sel_exit).cloned() {
+            Some(ExitsItem::ProxyModeToggle) => {
+                dispatch_command(st, "exit.proxy_mode", tx, poll_inflight)
+            }
             Some(ExitsItem::ExitProfile(i)) => {
                 if let Some(e) = st.config.exits.get(i).cloned() {
                     let exit_id = e.id.clone();
@@ -1553,8 +1560,13 @@ fn handle_key(
         }
         Section::Exits => match key.code {
             KeyCode::Enter => activate_current_list_item(st, tx, poll_inflight),
+            KeyCode::Char('o') | KeyCode::Char('O') => {
+                dispatch_command(st, "exit.mixed_port", tx, poll_inflight)
+            }
             KeyCode::Char('e') | KeyCode::Char('E') => {
-                if st.live_proxy.is_external_ssh_only_occupier() {
+                if st.config.proxy.mode == ProxyMode::DirectLocal {
+                    dispatch_command(st, "exit.proxy_mode", tx, poll_inflight);
+                } else if st.live_proxy.is_external_ssh_only_occupier() {
                     dispatch_command(st, "exit.takeover", tx, poll_inflight);
                 } else {
                     dispatch_command(st, "exit.enable", tx, poll_inflight);
@@ -3137,6 +3149,58 @@ fn execute_confirmed_command(
 ) {
     let is_zh = st.is_zh();
     match cmd_id {
+        "exit.proxy_mode" => {
+            let next = st.config.proxy.mode.toggle();
+            match update_config_locked(st, |cfg| {
+                cfg.proxy.mode = next;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let mp = st.live_proxy.client.mixed_port;
+                    let msg = match next {
+                        ProxyMode::DirectLocal => {
+                            if st.live_proxy.client.route_state == RouteState::On {
+                                if is_zh {
+                                    format!(
+                                        "[OK] 已切换为免 TUN 本地代理直连 (127.0.0.1:{mp})；提示：代理软件内仍有旧防漏脚本，如需还原请点「卸载旧防漏脚本」"
+                                    )
+                                } else {
+                                    format!(
+                                        "[OK] Switched to Direct Local Proxy (127.0.0.1:{mp}); note: previous Fail-Closed script is still mounted in your proxy app"
+                                    )
+                                }
+                            } else if is_zh {
+                                format!(
+                                    "[OK] 已切换为免 TUN 本地代理直连模式（直走 127.0.0.1:{mp}，无需 SSH / TUN）"
+                                )
+                            } else {
+                                format!(
+                                    "[OK] Switched to Direct Local Proxy mode (127.0.0.1:{mp}, no SSH/TUN required)"
+                                )
+                            }
+                        }
+                        ProxyMode::FailClosed => {
+                            if is_zh {
+                                "[OK] 已切换为专属出口防漏模式（SSH / SOCKS5）".into()
+                            } else {
+                                "[OK] Switched to Fail-Closed Exclusive Exit mode (SSH / SOCKS5)"
+                                    .into()
+                            }
+                        }
+                    };
+                    st.clamp_selections();
+                    st.status_banner = msg.clone();
+                    st.push_log(msg);
+                    st.poll_gen = st.poll_gen.wrapping_add(1);
+                    request_status_refresh(st, tx, false, poll_inflight);
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
         "exit.client_type" => {
             let next = match st.config.proxy.client_type {
                 ClientType::Auto => ClientType::Flclash,
@@ -3283,7 +3347,7 @@ fn execute_confirmed_command(
                     && !cfg.proxy.pin_claude
                     && !cfg.proxy.pin_chatgpt
                 {
-                    bail!("防漏已开启时至少需保留一项 AI 服务锁定（谷歌 / Claude / ChatGPT）");
+                    bail!("防漏已开启时至少需保留一项 AI 服务锁定（Google / Claude / ChatGPT）");
                 }
                 Ok(())
             }) {
@@ -3477,7 +3541,53 @@ fn execute_confirmed_command(
                 }
                 "exit.probe" => {
                     reload = false;
-                    if let Some(exit) = cfg_snapshot.active_exit() {
+                    if cfg_snapshot.proxy.mode == ProxyMode::DirectLocal {
+                        let sum = proxy_core::run_local_proxy_probes(mixed_port);
+                        let mut rlines = vec![
+                            if is_zh {
+                                "检测模式: 免 TUN 本地代理直连（无需 SSH）".into()
+                            } else {
+                                "Mode: Direct Local Proxy (TUN-Free, No SSH)".into()
+                            },
+                            format!("本地代理: http://127.0.0.1:{mixed_port}"),
+                            String::new(),
+                            format!(
+                                "经本地代理出口 IP : {}",
+                                sum.routed_exit_ip.as_deref().unwrap_or("(未获取到)")
+                            ),
+                            String::new(),
+                            "── 各 AI 服务连通性明细 ──".into(),
+                        ];
+                        for s in &sum.services {
+                            let line = format!(
+                                "  {:<12} -> HTTP {} ({})",
+                                s.service, s.status_code, s.detail
+                            );
+                            logs.push(line.clone());
+                            rlines.push(line);
+                        }
+                        if !sum.warnings.is_empty() {
+                            rlines.push(String::new());
+                            rlines.push("── 警告提示 ──".into());
+                            for w in &sum.warnings {
+                                logs.push(format!("[WARN] {w}"));
+                                rlines.push(format!("  [!] {w}"));
+                            }
+                        }
+                        report = Some((
+                            if is_zh {
+                                "本地代理与 AI 服务连通探测报告".into()
+                            } else {
+                                "Local Proxy & AI Service Probe Report".into()
+                            },
+                            rlines,
+                        ));
+                        if sum.consistent {
+                            format!("[OK] 本地代理 127.0.0.1:{mixed_port} 连通正常")
+                        } else {
+                            "[WARN] 本地代理探测完成，存在不可达项".into()
+                        }
+                    } else if let Some(exit) = cfg_snapshot.active_exit() {
                         let pass = sec_snapshot.get(&exit_socks_pass_key(&exit.id));
                         let sum = proxy_core::run_concurrent_probes(
                             exit,
@@ -4465,7 +4575,7 @@ mod tests {
 
         let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
         term.draw(|f| render::draw(f, &mut st)).unwrap();
-        assert_eq!(st.action_btn_positions.len(), 11);
+        assert_eq!(st.action_btn_positions.len(), 12);
 
         // Press Right -> enters right-pane actions at button 0 ([E] 开启/接管).
         handle_key(
@@ -4477,20 +4587,16 @@ mod tests {
         assert_eq!(st.pane_focus, PaneFocus::Actions);
         assert_eq!(st.sel_action_btn, 0);
 
-        // Press Right twice -> button 2 ([N] 新增 SSH 出口), then Enter opens SSH ExitForm!
-        handle_key(
-            &mut st,
-            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            &tx,
-            &inflight,
-        );
-        handle_key(
-            &mut st,
-            KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
-            &tx,
-            &inflight,
-        );
-        assert_eq!(st.sel_action_btn, 2);
+        // Press Right three times -> button 3 ([N] 新增 SSH 出口), then Enter opens SSH ExitForm!
+        for _ in 0..3 {
+            handle_key(
+                &mut st,
+                KeyEvent::new(KeyCode::Right, KeyModifiers::NONE),
+                &tx,
+                &inflight,
+            );
+        }
+        assert_eq!(st.sel_action_btn, 3);
         term.draw(|f| render::draw(f, &mut st)).unwrap();
         let buf = term.backend().buffer();
         let decode_buf = |buf: &ratatui::buffer::Buffer, w: u16, h: u16| -> String {
@@ -4514,6 +4620,24 @@ mod tests {
             exits_rendered.contains("▸[N] 新增 SSH 出口◂"),
             "focused button must show keyboard focus marker and shortcut; got:\n{exits_rendered}"
         );
+
+        // Also verify Direct Local Proxy mode renders cleanly on Exits and Overview.
+        st.config.proxy.mode = ProxyMode::DirectLocal;
+        st.live_proxy.proxy_mode = ProxyMode::DirectLocal;
+        st.live_proxy.mixed_port_open = true;
+        st.clamp_selections();
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let direct_exits = decode_buf(term.backend().buffer(), 120, 34);
+        assert!(
+            direct_exits.contains("免TUN本地直连"),
+            "DirectLocal topbar must show 免TUN本地直连; got:\n{direct_exits}"
+        );
+        // Restore FailClosed before testing ExitForm Enter on button 3.
+        st.config.proxy.mode = ProxyMode::FailClosed;
+        st.live_proxy.proxy_mode = ProxyMode::FailClosed;
+        st.pane_focus = PaneFocus::Actions;
+        st.sel_action_btn = 3;
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
 
         handle_key(
             &mut st,

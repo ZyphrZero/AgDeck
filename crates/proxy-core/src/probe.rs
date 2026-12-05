@@ -185,6 +185,169 @@ pub fn probe_google_gen204(mixed_port: u16, timeout_secs: u64) -> Option<u16> {
     Some(resp.status().as_u16())
 }
 
+fn probe_google_service(mixed_port: u16) -> ServiceProbeItem {
+    let code = probe_google_gen204(mixed_port, 10);
+    match code {
+        Some(204) | Some(200) => ServiceProbeItem {
+            service: "Google".into(),
+            status_code: code.unwrap().to_string(),
+            ok: true,
+            detail: "Reachable".into(),
+        },
+        Some(c) => ServiceProbeItem {
+            service: "Google".into(),
+            status_code: c.to_string(),
+            ok: false,
+            detail: "Unexpected HTTP status".into(),
+        },
+        None => ServiceProbeItem {
+            service: "Google".into(),
+            status_code: "000".into(),
+            ok: false,
+            detail: "No HTTP response".into(),
+        },
+    }
+}
+
+fn probe_claude_service(mixed_port: u16) -> (ServiceProbeItem, Option<String>) {
+    let h_trace = std::thread::spawn(move || {
+        let agent = build_http_proxy_agent(mixed_port, 10).ok()?;
+        let body = agent
+            .get("https://claude.ai/cdn-cgi/trace")
+            .call()
+            .ok()?
+            .body_mut()
+            .read_to_string()
+            .ok()?;
+        let mut ip = None;
+        let mut loc = None;
+        let mut colo = None;
+        for line in body.lines() {
+            if let Some(v) = line.strip_prefix("ip=") {
+                ip = parse_ip_address(v);
+            } else if let Some(v) = line.strip_prefix("loc=") {
+                loc = Some(v.trim().to_string());
+            } else if let Some(v) = line.strip_prefix("colo=") {
+                colo = Some(v.trim().to_string());
+            }
+        }
+        Some((ip, loc, colo))
+    });
+    let h_page = std::thread::spawn(move || {
+        let agent = build_http_proxy_agent(mixed_port, 10).ok()?;
+        let resp = agent
+            .get("https://claude.ai/")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            )
+            .call()
+            .ok()?;
+        let code = resp.status().as_u16();
+        let cf_mitigated = resp
+            .headers()
+            .get("cf-mitigated")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_ascii_lowercase());
+        Some((code, cf_mitigated))
+    });
+
+    let (trace_ip, loc, colo) = h_trace.join().ok().flatten().unwrap_or((None, None, None));
+    let page = h_page.join().ok().flatten();
+    let geo = match (loc.as_deref(), colo.as_deref()) {
+        (Some(l), Some(c)) => format!(" ({l}/{c})"),
+        (Some(l), None) => format!(" ({l})"),
+        _ => String::new(),
+    };
+
+    let item = match (trace_ip.clone(), page) {
+        (Some(ip), Some((c, cf_mit))) => {
+            let is_challenge = cf_mit.as_deref().is_some_and(|v| v.contains("challenge"));
+            let ok = matches!(c, 200..=399) || (c == 403 && is_challenge);
+            let note = if c == 403 && is_challenge {
+                format!("exit {ip}{geo} CF challenge")
+            } else if c == 403 {
+                format!("exit {ip}{geo} 403 blocked")
+            } else {
+                format!("exit {ip}{geo}")
+            };
+            ServiceProbeItem {
+                service: "Claude".into(),
+                status_code: c.to_string(),
+                ok,
+                detail: note,
+            }
+        }
+        (_, Some((c, _))) => ServiceProbeItem {
+            service: "Claude".into(),
+            status_code: c.to_string(),
+            ok: false,
+            detail: "No Cloudflare trace IP".into(),
+        },
+        _ => ServiceProbeItem {
+            service: "Claude".into(),
+            status_code: "000".into(),
+            ok: false,
+            detail: "Timeout or blocked".into(),
+        },
+    };
+    (item, trace_ip)
+}
+
+fn probe_chatgpt_service(mixed_port: u16) -> ServiceProbeItem {
+    let Ok(agent) = build_http_proxy_agent(mixed_port, 10) else {
+        return ServiceProbeItem {
+            service: "ChatGPT".into(),
+            status_code: "000".into(),
+            ok: false,
+            detail: "Proxy client init failed".into(),
+        };
+    };
+    match agent
+        .get("https://chatgpt.com")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .call()
+    {
+        Ok(r) => {
+            let c = r.status().as_u16();
+            let is_challenge = r
+                .headers()
+                .get("cf-mitigated")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("challenge"));
+            let ok = matches!(c, 200..=399) || (c == 403 && is_challenge);
+            let detail = if c == 403 && is_challenge {
+                "CF challenge (reachable)"
+            } else if c == 403 {
+                "403 blocked"
+            } else if c == 451 {
+                "451 geo-blocked"
+            } else if c >= 500 {
+                "5xx server error"
+            } else if ok {
+                "Reachable"
+            } else {
+                "Unexpected HTTP status"
+            };
+            ServiceProbeItem {
+                service: "ChatGPT".into(),
+                status_code: c.to_string(),
+                ok,
+                detail: detail.into(),
+            }
+        }
+        Err(_) => ServiceProbeItem {
+            service: "ChatGPT".into(),
+            status_code: "000".into(),
+            ok: false,
+            detail: "No HTTP response".into(),
+        },
+    }
+}
+
 /// Concurrently probe pinned services and verify dual-end exit IP consistency (including Claude trace IP).
 pub fn run_concurrent_probes(
     exit: &ExitProfile,
@@ -201,177 +364,15 @@ pub fn run_concurrent_probes(
     });
     let h_routed =
         any_pinned.then(|| std::thread::spawn(move || probe_routed_exit_ip(mixed_port, 10)));
-
-    let h_google = proxy_cfg.pin_google.then(|| {
-        std::thread::spawn(move || {
-            let code = probe_google_gen204(mixed_port, 10);
-            match code {
-                Some(204) | Some(200) => ServiceProbeItem {
-                    service: "Google".into(),
-                    status_code: code.unwrap().to_string(),
-                    ok: true,
-                    detail: "Reachable".into(),
-                },
-                Some(c) => ServiceProbeItem {
-                    service: "Google".into(),
-                    status_code: c.to_string(),
-                    ok: false,
-                    detail: "Unexpected HTTP status".into(),
-                },
-                None => ServiceProbeItem {
-                    service: "Google".into(),
-                    status_code: "000".into(),
-                    ok: false,
-                    detail: "No HTTP response".into(),
-                },
-            }
-        })
-    });
-
-    // Run Claude cdn-cgi/trace and page probe concurrently to halve latency and detect Cloudflare challenge vs block.
-    let h_claude = proxy_cfg.pin_claude.then(|| {
-        std::thread::spawn(move || -> (ServiceProbeItem, Option<String>) {
-            let h_trace = std::thread::spawn(move || {
-                let agent = build_http_proxy_agent(mixed_port, 10).ok()?;
-                let body = agent
-                    .get("https://claude.ai/cdn-cgi/trace")
-                    .call()
-                    .ok()?
-                    .body_mut()
-                    .read_to_string()
-                    .ok()?;
-                let mut ip = None;
-                let mut loc = None;
-                let mut colo = None;
-                for line in body.lines() {
-                    if let Some(v) = line.strip_prefix("ip=") {
-                        ip = parse_ip_address(v);
-                    } else if let Some(v) = line.strip_prefix("loc=") {
-                        loc = Some(v.trim().to_string());
-                    } else if let Some(v) = line.strip_prefix("colo=") {
-                        colo = Some(v.trim().to_string());
-                    }
-                }
-                Some((ip, loc, colo))
-            });
-            let h_page = std::thread::spawn(move || {
-                let agent = build_http_proxy_agent(mixed_port, 10).ok()?;
-                let resp = agent
-                    .get("https://claude.ai/")
-                    .header(
-                        "User-Agent",
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                    )
-                    .call()
-                    .ok()?;
-                let code = resp.status().as_u16();
-                let cf_mitigated = resp
-                    .headers()
-                    .get("cf-mitigated")
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_ascii_lowercase());
-                Some((code, cf_mitigated))
-            });
-
-            let trace = h_trace.join().ok().flatten();
-            let page = h_page.join().ok().flatten();
-            let (trace_ip, loc, colo) = trace.unwrap_or((None, None, None));
-            let geo = match (loc.as_deref(), colo.as_deref()) {
-                (Some(l), Some(c)) => format!(" ({l}/{c})"),
-                (Some(l), None) => format!(" ({l})"),
-                _ => String::new(),
-            };
-
-            let item = match (trace_ip.clone(), page) {
-                (Some(ip), Some((c, cf_mit))) => {
-                    let is_challenge = cf_mit.as_deref().is_some_and(|v| v.contains("challenge"));
-                    let ok = matches!(c, 200..=399) || (c == 403 && is_challenge);
-                    let note = if c == 403 && is_challenge {
-                        format!("exit {ip}{geo} CF challenge")
-                    } else if c == 403 {
-                        format!("exit {ip}{geo} 403 blocked")
-                    } else {
-                        format!("exit {ip}{geo}")
-                    };
-                    ServiceProbeItem {
-                        service: "Claude".into(),
-                        status_code: c.to_string(),
-                        ok,
-                        detail: note,
-                    }
-                }
-                (_, Some((c, _))) => ServiceProbeItem {
-                    service: "Claude".into(),
-                    status_code: c.to_string(),
-                    ok: false,
-                    detail: "No Cloudflare trace IP".into(),
-                },
-                _ => ServiceProbeItem {
-                    service: "Claude".into(),
-                    status_code: "000".into(),
-                    ok: false,
-                    detail: "Timeout or blocked".into(),
-                },
-            };
-            (item, trace_ip)
-        })
-    });
-
-    let h_chatgpt = proxy_cfg.pin_chatgpt.then(|| {
-        std::thread::spawn(move || {
-            let Ok(agent) = build_http_proxy_agent(mixed_port, 10) else {
-                return ServiceProbeItem {
-                    service: "ChatGPT".into(),
-                    status_code: "000".into(),
-                    ok: false,
-                    detail: "Proxy client init failed".into(),
-                };
-            };
-            match agent
-                .get("https://chatgpt.com")
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                )
-                .call()
-            {
-                Ok(r) => {
-                    let c = r.status().as_u16();
-                    let is_challenge = r
-                        .headers()
-                        .get("cf-mitigated")
-                        .and_then(|v| v.to_str().ok())
-                        .is_some_and(|s| s.to_ascii_lowercase().contains("challenge"));
-                    let ok = matches!(c, 200..=399) || (c == 403 && is_challenge);
-                    let detail = if c == 403 && is_challenge {
-                        "CF challenge (reachable)"
-                    } else if c == 403 {
-                        "403 blocked"
-                    } else if c == 451 {
-                        "451 geo-blocked"
-                    } else if c >= 500 {
-                        "5xx server error"
-                    } else if ok {
-                        "Reachable"
-                    } else {
-                        "Unexpected HTTP status"
-                    };
-                    ServiceProbeItem {
-                        service: "ChatGPT".into(),
-                        status_code: c.to_string(),
-                        ok,
-                        detail: detail.into(),
-                    }
-                }
-                Err(_) => ServiceProbeItem {
-                    service: "ChatGPT".into(),
-                    status_code: "000".into(),
-                    ok: false,
-                    detail: "No HTTP response".into(),
-                },
-            }
-        })
-    });
+    let h_google = proxy_cfg
+        .pin_google
+        .then(|| std::thread::spawn(move || probe_google_service(mixed_port)));
+    let h_claude = proxy_cfg
+        .pin_claude
+        .then(|| std::thread::spawn(move || probe_claude_service(mixed_port)));
+    let h_chatgpt = proxy_cfg
+        .pin_chatgpt
+        .then(|| std::thread::spawn(move || probe_chatgpt_service(mixed_port)));
 
     let mut services = Vec::new();
     let mut claude_trace_ip = None;
@@ -452,6 +453,52 @@ pub fn run_concurrent_probes(
         claude_trace_ip,
         consistent,
         confirmed_leak,
+        services,
+        warnings,
+    }
+}
+
+/// Probe outbound IP and Google / Claude / ChatGPT reachability directly through the local proxy
+/// port (`http://127.0.0.1:<mixed_port>`) in Direct Local Proxy (TUN-free) mode without an SSH/SOCKS5 exit.
+pub fn run_local_proxy_probes(mixed_port: u16) -> ProbeSummary {
+    let h_routed = std::thread::spawn(move || probe_routed_exit_ip(mixed_port, 10));
+    let h_google = std::thread::spawn(move || probe_google_service(mixed_port));
+    let h_claude = std::thread::spawn(move || probe_claude_service(mixed_port));
+    let h_chatgpt = std::thread::spawn(move || probe_chatgpt_service(mixed_port));
+
+    let mut services = Vec::new();
+    let mut claude_trace_ip = None;
+    if let Ok(item) = h_google.join() {
+        services.push(item);
+    }
+    if let Ok((item, tip)) = h_claude.join() {
+        claude_trace_ip = tip;
+        services.push(item);
+    }
+    if let Ok(item) = h_chatgpt.join() {
+        services.push(item);
+    }
+    let routed_exit_ip = h_routed
+        .join()
+        .ok()
+        .flatten()
+        .or_else(|| claude_trace_ip.clone());
+    let mut warnings = Vec::new();
+    if routed_exit_ip.is_none() {
+        warnings.push(format!(
+            "Could not reach api.ipify.org via local proxy 127.0.0.1:{mixed_port}"
+        ));
+    }
+    let google_ok = services
+        .iter()
+        .find(|s| s.service == "Google")
+        .is_some_and(|s| s.ok);
+    ProbeSummary {
+        direct_exit_ip: None,
+        routed_exit_ip,
+        claude_trace_ip,
+        consistent: google_ok && warnings.is_empty(),
+        confirmed_leak: false,
         services,
         warnings,
     }

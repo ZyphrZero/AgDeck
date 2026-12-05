@@ -390,7 +390,7 @@ fn ask_yes_no(_title: &str, _msg: &str) -> bool {
 mod win_tray {
     use super::{ask_yes_no, load_i18n_for, open_console_tui, show_error, show_info, to_wide};
     use app_core::{
-        AccountQuotaSnapshot, AccountStore, AppConfig, AppPaths, QuotaAccountStatus,
+        AccountQuotaSnapshot, AccountStore, AppConfig, AppPaths, ProxyMode, QuotaAccountStatus,
         QuotaCacheFile, SecretStore,
     };
     use patcher_core::{PatchCache, TargetKind};
@@ -679,6 +679,7 @@ mod win_tray {
     const CMD_LAUNCH_IDE: usize = 1005;
     const CMD_EXIT_TAKEOVER: usize = 1006;
     const CMD_REFRESH_QUOTAS: usize = 1007;
+    const CMD_TOGGLE_PROXY_MODE: usize = 1008;
     const CMD_QUIT: usize = 1099;
     const CMD_EXIT_BASE: usize = 2000;
     const CMD_ACCOUNT_BASE: usize = 3000;
@@ -818,6 +819,15 @@ mod win_tray {
     }
 
     fn compute_health(proxy: &ProxyLiveSnapshot, patch_alerts: usize) -> TrayHealth {
+        if proxy.proxy_mode == ProxyMode::DirectLocal {
+            return if !proxy.mixed_port_open {
+                TrayHealth::Gray
+            } else if patch_alerts == 0 {
+                TrayHealth::Green
+            } else {
+                TrayHealth::Yellow
+            };
+        }
         if proxy.client.route_state != RouteState::On {
             return TrayHealth::Gray;
         }
@@ -990,13 +1000,29 @@ mod win_tray {
     fn build_tooltip_text(snap: &TraySnapshot) -> String {
         let i18n = load_i18n_for(Some(&snap.cfg));
         let is_zh = i18n.locale().starts_with("zh");
-        let lock_label = if snap.proxy.client.route_state == RouteState::On {
-            i18n.text("common.locked")
+        let lock_label: String = if snap.cfg.proxy.mode == ProxyMode::DirectLocal {
+            let mp = snap.proxy.client.mixed_port;
+            if snap.proxy.mixed_port_open {
+                if is_zh {
+                    format!("直连:{mp}")
+                } else {
+                    format!("Local:{mp}")
+                }
+            } else if is_zh {
+                format!("端口未开:{mp}")
+            } else {
+                format!("Port Off:{mp}")
+            }
+        } else if snap.proxy.client.route_state == RouteState::On {
+            i18n.text("common.locked").to_string()
         } else {
-            i18n.text("common.unlocked")
+            i18n.text("common.unlocked").to_string()
         };
 
         if snap.active_email == "-" || snap.active_email.trim().is_empty() {
+            if snap.cfg.proxy.mode == ProxyMode::DirectLocal {
+                return format!("AgDeck | {lock_label}");
+            }
             let exit_name = snap
                 .proxy
                 .active_exit
@@ -1372,7 +1398,12 @@ mod win_tray {
         if interval == 0 || snap.accounts.accounts.is_empty() {
             return;
         }
-        if snap.proxy.client.route_state != RouteState::On || !snap.proxy.mixed_port_open {
+        let proxy_ready = if snap.cfg.proxy.mode == ProxyMode::DirectLocal {
+            snap.proxy.mixed_port_open
+        } else {
+            snap.proxy.client.route_state == RouteState::On && snap.proxy.mixed_port_open
+        };
+        if !proxy_ready {
             return;
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -1647,26 +1678,46 @@ mod win_tray {
                 return;
             }
 
-            let exit_name = snap
-                .proxy
-                .active_exit
-                .as_ref()
-                .map(|e| e.name.as_str())
-                .unwrap_or_else(|| i18n.text("common.none"));
-            let route_text = if snap.proxy.client.route_state == RouteState::On {
-                i18n.text("common.locked")
-            } else {
-                i18n.text("common.unlocked")
-            };
+            let is_direct = snap.cfg.proxy.mode == ProxyMode::DirectLocal;
             let busy_suffix = if busy {
                 format!(" [{}]", i18n.text("common.loading"))
             } else {
                 String::new()
             };
-            let status_hdr = escape_menu_label(&format!(
-                "AgDeck | {} | {} | {}{}",
-                exit_name, route_text, snap.active_email, busy_suffix
-            ));
+            let status_hdr = if is_direct {
+                let mp = snap.proxy.client.mixed_port;
+                let state_lbl = if snap.proxy.mixed_port_open {
+                    if is_zh { "监听中" } else { "Online" }
+                } else if is_zh {
+                    "未监听"
+                } else {
+                    "Offline"
+                };
+                escape_menu_label(&format!(
+                    "AgDeck | {}:{} ({}) | {}{}",
+                    if is_zh { "本地直连" } else { "Direct" },
+                    mp,
+                    state_lbl,
+                    snap.active_email,
+                    busy_suffix
+                ))
+            } else {
+                let exit_name = snap
+                    .proxy
+                    .active_exit
+                    .as_ref()
+                    .map(|e| e.name.as_str())
+                    .unwrap_or_else(|| i18n.text("common.none"));
+                let route_text = if snap.proxy.client.route_state == RouteState::On {
+                    i18n.text("common.locked")
+                } else {
+                    i18n.text("common.unlocked")
+                };
+                escape_menu_label(&format!(
+                    "AgDeck | {} | {} | {}{}",
+                    exit_name, route_text, snap.active_email, busy_suffix
+                ))
+            };
             AppendMenuW(
                 menu,
                 MF_STRING | MF_GRAYED,
@@ -1687,70 +1738,90 @@ mod win_tray {
             }
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-            if snap.proxy.is_external_ssh_only_occupier() {
+            if is_direct {
                 AppendMenuW(
                     menu,
                     MF_STRING,
-                    CMD_EXIT_TAKEOVER,
-                    to_wide(&escape_menu_label(i18n.text("action.exit.takeover"))).as_ptr(),
+                    CMD_TOGGLE_PROXY_MODE,
+                    to_wide(&escape_menu_label(i18n.text("tray.switch_to_fail_closed"))).as_ptr(),
                 );
             } else {
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    CMD_EXIT_ENABLE,
-                    to_wide(&escape_menu_label(i18n.text("tray.exit_enable"))).as_ptr(),
-                );
-            }
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_EXIT_DISABLE,
-                to_wide(&escape_menu_label(i18n.text("tray.exit_disable"))).as_ptr(),
-            );
-
-            // Multi-exit submenu
-            let exit_sub = CreatePopupMenu();
-            if !exit_sub.is_null() {
-                if snap.cfg.exits.is_empty() {
+                if snap.proxy.is_external_ssh_only_occupier() {
                     AppendMenuW(
-                        exit_sub,
-                        MF_STRING | MF_GRAYED,
-                        0,
-                        to_wide(&empty_label).as_ptr(),
+                        menu,
+                        MF_STRING,
+                        CMD_EXIT_TAKEOVER,
+                        to_wide(&escape_menu_label(i18n.text("action.exit.takeover"))).as_ptr(),
                     );
                 } else {
-                    for (i, e) in snap.cfg.exits.iter().take(MAX_MENU_ITEMS).enumerate() {
-                        let active =
-                            snap.cfg.proxy.active_exit_id.as_deref() == Some(e.id.as_str());
-                        let label = escape_menu_label(&format!(
-                            "{}{} ({})",
-                            if active { "● " } else { "   " },
-                            e.name,
-                            e.mode.as_str()
-                        ));
-                        AppendMenuW(
-                            exit_sub,
-                            MF_STRING,
-                            CMD_EXIT_BASE + i,
-                            to_wide(&label).as_ptr(),
-                        );
-                    }
-                    if snap.cfg.exits.len() > MAX_MENU_ITEMS {
-                        let extra = snap.cfg.exits.len() - MAX_MENU_ITEMS;
-                        let more = if is_zh {
-                            format!("（还有 {extra} 个出口 — 请打开控制台管理）")
-                        } else {
-                            format!("(+{extra} more — open Console)")
-                        };
-                        AppendMenuW(exit_sub, MF_STRING | MF_GRAYED, 0, to_wide(&more).as_ptr());
-                    }
+                    AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        CMD_EXIT_ENABLE,
+                        to_wide(&escape_menu_label(i18n.text("tray.exit_enable"))).as_ptr(),
+                    );
                 }
                 AppendMenuW(
                     menu,
-                    MF_POPUP,
-                    exit_sub as usize,
-                    to_wide(&escape_menu_label(i18n.text("tray.switch_exit"))).as_ptr(),
+                    MF_STRING,
+                    CMD_EXIT_DISABLE,
+                    to_wide(&escape_menu_label(i18n.text("tray.exit_disable"))).as_ptr(),
+                );
+
+                // Multi-exit submenu
+                let exit_sub = CreatePopupMenu();
+                if !exit_sub.is_null() {
+                    if snap.cfg.exits.is_empty() {
+                        AppendMenuW(
+                            exit_sub,
+                            MF_STRING | MF_GRAYED,
+                            0,
+                            to_wide(&empty_label).as_ptr(),
+                        );
+                    } else {
+                        for (i, e) in snap.cfg.exits.iter().take(MAX_MENU_ITEMS).enumerate() {
+                            let active =
+                                snap.cfg.proxy.active_exit_id.as_deref() == Some(e.id.as_str());
+                            let label = escape_menu_label(&format!(
+                                "{}{} ({})",
+                                if active { "● " } else { "   " },
+                                e.name,
+                                e.mode.as_str()
+                            ));
+                            AppendMenuW(
+                                exit_sub,
+                                MF_STRING,
+                                CMD_EXIT_BASE + i,
+                                to_wide(&label).as_ptr(),
+                            );
+                        }
+                        if snap.cfg.exits.len() > MAX_MENU_ITEMS {
+                            let extra = snap.cfg.exits.len() - MAX_MENU_ITEMS;
+                            let more = if is_zh {
+                                format!("（还有 {extra} 个出口 — 请打开控制台管理）")
+                            } else {
+                                format!("(+{extra} more — open Console)")
+                            };
+                            AppendMenuW(
+                                exit_sub,
+                                MF_STRING | MF_GRAYED,
+                                0,
+                                to_wide(&more).as_ptr(),
+                            );
+                        }
+                    }
+                    AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        exit_sub as usize,
+                        to_wide(&escape_menu_label(i18n.text("tray.switch_exit"))).as_ptr(),
+                    );
+                }
+                AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    CMD_TOGGLE_PROXY_MODE,
+                    to_wide(&escape_menu_label(i18n.text("tray.switch_to_direct"))).as_ptr(),
                 );
             }
 
@@ -2110,6 +2181,52 @@ mod win_tray {
                         }
                         Err(e) => TrayOutcome::Error("AgDeck".into(), e.to_string()),
                     }
+                });
+            }
+            CMD_TOGGLE_PROXY_MODE => {
+                spawn_guarded_action(rt, move |paths, _| {
+                    let _lock = match app_core::acquire_process_lock(&paths) {
+                        Ok(l) => l,
+                        Err(e) => return TrayOutcome::Error("AgDeck".into(), e.to_string()),
+                    };
+                    let mut cfg = match AppConfig::load_or_default(&paths) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return TrayOutcome::Error(
+                                "AgDeck".into(),
+                                format!("Failed to load config: {e}"),
+                            );
+                        }
+                    };
+                    let next = cfg.proxy.mode.toggle();
+                    cfg.proxy.mode = next;
+                    if let Err(e) = cfg.save(&paths) {
+                        return TrayOutcome::Error("AgDeck".into(), format!("Save config: {e}"));
+                    }
+                    let ctx = proxy_core::resolve_client_context(&cfg.proxy);
+                    let msg = match next {
+                        ProxyMode::DirectLocal => {
+                            if is_zh {
+                                format!(
+                                    "已切换为免 TUN 本地代理直连模式（http://127.0.0.1:{}，无需 SSH / 无需开 TUN）。",
+                                    ctx.mixed_port
+                                )
+                            } else {
+                                format!(
+                                    "Switched to Direct Local Proxy mode (http://127.0.0.1:{}, no SSH/TUN required).",
+                                    ctx.mixed_port
+                                )
+                            }
+                        }
+                        ProxyMode::FailClosed => {
+                            if is_zh {
+                                "已切换为专属出口防漏模式（SSH / SOCKS5）。".into()
+                            } else {
+                                "Switched to Fail-Closed Exclusive Exit mode (SSH / SOCKS5).".into()
+                            }
+                        }
+                    };
+                    TrayOutcome::Info("AgDeck".into(), msg)
                 });
             }
             CMD_EXIT_DISABLE => {

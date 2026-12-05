@@ -6,7 +6,8 @@ use account_core::{
 use app_core::crypto::exit_socks_pass_key;
 use app_core::{
     AccountQuotaSnapshot, AccountRecord, AppConfig, AppPaths, ExitMode, ExitProfile,
-    KeyModelQuotas, QuotaAccountStatus, QuotaCacheFile, SecretStore, acquire_process_lock,
+    KeyModelQuotas, ProxyMode, QuotaAccountStatus, QuotaCacheFile, SecretStore,
+    acquire_process_lock,
 };
 use proxy_core::{ExitLinkState, RouteState, quick_exit_state, resolve_client_context, win_tcp};
 use serde::{Deserialize, Serialize};
@@ -84,6 +85,22 @@ pub fn resolve_account_proxy_route(
     secrets: &SecretStore,
     acc: &AccountRecord,
 ) -> AccountProxyRoute {
+    // Direct Local Proxy (TUN-free) mode: route through `http://127.0.0.1:<mixed_port>` without
+    // requiring SSH/SOCKS5 exclusive exits or Clash routing script locks.
+    if config.proxy.mode == ProxyMode::DirectLocal {
+        let ctx = resolve_client_context(&config.proxy);
+        if !win_tcp::is_local_port_open(ctx.mixed_port, 350) {
+            return AccountProxyRoute::Unavailable(format!(
+                "Local proxy port 127.0.0.1:{} is not listening (Direct Local Proxy mode)",
+                ctx.mixed_port
+            ));
+        }
+        return AccountProxyRoute::Proxy {
+            url: format!("http://127.0.0.1:{}", ctx.mixed_port),
+            via_label: format!("local:{}", ctx.mixed_port),
+        };
+    }
+
     let active_exit_id = config.proxy.active_exit_id.as_deref();
     let is_bound_other = acc.bound_exit_id.as_deref().is_some_and(|bid| {
         !bid.trim().is_empty()

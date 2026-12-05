@@ -6,7 +6,7 @@ use crate::tui::state::{
 };
 use app_core::{
     AccountPublicView, AccountQuotaSnapshot, AccountSortMode, ClientType, ExitMode,
-    OAuthClientKind, QuotaAccountStatus, format_relative_age,
+    OAuthClientKind, ProxyMode, QuotaAccountStatus, format_relative_age,
 };
 use patcher_core::{GateState, TargetKind};
 use proxy_core::{ExitLinkState, RouteState};
@@ -203,6 +203,7 @@ fn render_topbar(frame: &mut Frame<'_>, area: Rect, st: &TuiState) {
         RouteState::On => (st.i18n.text("common.offline"), p.warning),
         _ => (st.i18n.text("common.unlocked"), p.danger),
     };
+    let is_direct = st.config.proxy.mode == ProxyMode::DirectLocal;
     let acc_badge = st.active_keyring_email.as_deref().unwrap_or("-");
     let busy_badge = if st.busy {
         let spin = SPINNER[st.spinner_tick % SPINNER.len()];
@@ -211,7 +212,7 @@ fn render_topbar(frame: &mut Frame<'_>, area: Rect, st: &TuiState) {
         String::new()
     };
 
-    let line = Line::from(vec![
+    let mut top_spans = vec![
         Span::styled(
             format!(" {} ", st.i18n.text("app.name")),
             Style::default()
@@ -223,40 +224,94 @@ fn render_topbar(frame: &mut Frame<'_>, area: Rect, st: &TuiState) {
             busy_badge,
             Style::default().fg(p.warning).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(" {}:", st.i18n.text("status.exit")),
-            Style::default().fg(p.text3),
-        ),
-        Span::styled(
-            format!("[{exit_txt}]"),
-            Style::default().fg(exit_col).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  {}:", st.i18n.text("status.route")),
-            Style::default().fg(p.text3),
-        ),
-        Span::styled(
-            format!("[{route_txt}]"),
-            Style::default().fg(route_col).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("  {}:", st.i18n.text("status.protect")),
-            Style::default().fg(p.text3),
-        ),
-        Span::styled(
-            format!("[{}]", st.guard_pins_human()),
-            Style::default().fg(p.accent2),
-        ),
-        Span::styled(
-            format!(
-                "  {}:{}:{}  {}:",
-                st.i18n.text("status.client"),
-                st.live_proxy.client.kind.short_name(),
-                st.live_proxy.client.mixed_port,
-                if is_zh { "托盘" } else { "Tray" },
+    ];
+
+    if is_direct {
+        let mp = st.live_proxy.client.mixed_port;
+        let (port_txt, port_col) = if st.live_proxy.mixed_port_open {
+            if let Some(ref ip) = st.live_proxy.direct_ip {
+                (format!("127.0.0.1:{mp} ({ip})"), p.success)
+            } else {
+                (
+                    format!("127.0.0.1:{mp} {}", if is_zh { "已监听" } else { "Online" }),
+                    p.success,
+                )
+            }
+        } else {
+            (
+                format!(
+                    "127.0.0.1:{mp} {}",
+                    if is_zh { "未监听" } else { "Offline" }
+                ),
+                p.danger,
+            )
+        };
+        top_spans.extend([
+            Span::styled(
+                if is_zh { " 模式:" } else { " Mode:" },
+                Style::default().fg(p.text3),
             ),
-            Style::default().fg(p.text2),
-        ),
+            Span::styled(
+                if is_zh {
+                    "[免TUN本地直连]"
+                } else {
+                    "[Direct Local]"
+                },
+                Style::default().fg(p.info).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}:", st.i18n.text("status.client")),
+                Style::default().fg(p.text3),
+            ),
+            Span::styled(
+                format!("[{port_txt}]"),
+                Style::default().fg(port_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}:", if is_zh { "托盘" } else { "Tray" }),
+                Style::default().fg(p.text2),
+            ),
+        ]);
+    } else {
+        top_spans.extend([
+            Span::styled(
+                format!(" {}:", st.i18n.text("status.exit")),
+                Style::default().fg(p.text3),
+            ),
+            Span::styled(
+                format!("[{exit_txt}]"),
+                Style::default().fg(exit_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}:", st.i18n.text("status.route")),
+                Style::default().fg(p.text3),
+            ),
+            Span::styled(
+                format!("[{route_txt}]"),
+                Style::default().fg(route_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("  {}:", st.i18n.text("status.protect")),
+                Style::default().fg(p.text3),
+            ),
+            Span::styled(
+                format!("[{}]", st.guard_pins_human()),
+                Style::default().fg(p.accent2),
+            ),
+            Span::styled(
+                format!(
+                    "  {}:{}:{}  {}:",
+                    st.i18n.text("status.client"),
+                    st.live_proxy.client.kind.short_name(),
+                    st.live_proxy.client.mixed_port,
+                    if is_zh { "托盘" } else { "Tray" },
+                ),
+                Style::default().fg(p.text2),
+            ),
+        ]);
+    }
+
+    top_spans.extend([
         Span::styled(
             if st.tray_status.running {
                 if is_zh { "[开]" } else { "[ON]" }
@@ -276,6 +331,7 @@ fn render_topbar(frame: &mut Frame<'_>, area: Rect, st: &TuiState) {
             Style::default().fg(p.text2),
         ),
     ]);
+    let line = Line::from(top_spans);
     frame.render_widget(
         Paragraph::new(line).style(Style::default().bg(p.surface_alt).fg(p.text1)),
         area,
@@ -697,96 +753,192 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
         .split(v[2]);
 
-    // Card 1: Exclusive Exit & Leak-Lock
-    let exit_name = st
-        .live_proxy
-        .active_exit
-        .as_ref()
-        .map(|e| format!("{} ({})", e.name, e.display_endpoint()))
-        .unwrap_or_else(|| format!("({})", st.i18n.text("common.none")));
-    let conn_line = match st.live_proxy.exit_state {
-        ExitLinkState::Connected => (
-            st.live_proxy
-                .direct_ip
-                .as_deref()
-                .map(|ip| format!("{} ({ip})", st.i18n.text("common.connected")))
-                .unwrap_or_else(|| st.i18n.text("common.connected").to_string()),
-            p.success,
-        ),
-        ExitLinkState::Listening => (st.i18n.text("common.listening").to_string(), p.info),
-        ExitLinkState::PortOccupied => (
-            if is_zh {
-                format!("被 {} 占用", st.format_port_occupiers())
-            } else {
-                format!("Held by {}", st.format_port_occupiers())
-            },
-            if st.live_proxy.is_external_ssh_only_occupier() {
-                p.warning
-            } else {
-                p.danger
-            },
-        ),
-        ExitLinkState::ProbeFailed => (st.i18n.text("common.probe_failed").to_string(), p.warning),
-        ExitLinkState::Disconnected => (st.i18n.text("common.disconnected").to_string(), p.warning),
-        ExitLinkState::Unconfigured => (st.i18n.text("common.none").to_string(), p.text3),
-    };
-    let proxy_run_str = if st.live_proxy.mixed_port_open {
-        st.i18n.text("common.running")
-    } else {
-        st.i18n.text("common.stopped")
-    };
-    let mut pins_full = st.guard_pins_human();
-    if st.config.proxy.pin_shared_saas {
-        pins_full.push_str(if is_zh {
-            " + 共享遥测"
+    // Card 1: Exclusive Exit & Leak-Lock (or Direct Local TUN-Free Proxy)
+    let is_direct = st.config.proxy.mode == ProxyMode::DirectLocal;
+    let (card1_title, exit_lines) = if is_direct {
+        let mp = st.live_proxy.client.mixed_port;
+        let port_src = if st.config.proxy.mixed_port.is_some() {
+            if is_zh { "手动指定" } else { "custom" }
+        } else if is_zh {
+            "自动检测"
         } else {
-            " + Telemetry"
-        });
-    }
-    let exit_lines = vec![
-        Line::from(""),
-        kv_line(
-            st.i18n.text("label.active_exit"),
-            &exit_name,
-            p.text3,
-            p.text1,
-            true,
-        ),
-        kv_line(
-            if is_zh { "通道状态" } else { "Tunnel" },
-            &conn_line.0,
-            p.text3,
-            conn_line.1,
-            true,
-        ),
-        kv_line(
-            st.i18n.text("label.proxy_client"),
-            &format!(
-                "{} :{} ({})",
-                st.live_proxy.client.kind.short_name(),
-                st.live_proxy.client.mixed_port,
-                proxy_run_str
-            ),
-            p.text3,
-            if st.live_proxy.mixed_port_open {
-                p.success
+            "auto"
+        };
+        let status_txt = if st.live_proxy.mixed_port_open {
+            if let Some(ref ip) = st.live_proxy.direct_ip {
+                format!("{} ({ip})", if is_zh { "监听中" } else { "Listening" })
+            } else if is_zh {
+                "监听中（免 TUN 可直连）".into()
             } else {
-                p.danger
+                "Listening (TUN-Free Ready)".into()
+            }
+        } else if is_zh {
+            "未监听（请先启动本地代理软件）".into()
+        } else {
+            "Not Listening (Start Proxy App)".into()
+        };
+        let mut lines = vec![
+            Line::from(""),
+            kv_line(
+                if is_zh { "代理模式" } else { "Mode" },
+                if is_zh {
+                    "免 TUN 本地代理直连（无需 SSH / 无需 TUN）"
+                } else {
+                    "Direct Local Proxy (TUN-Free, No SSH)"
+                },
+                p.text3,
+                p.info,
+                true,
+            ),
+            kv_line(
+                if is_zh { "本地代理" } else { "Endpoint" },
+                &format!("http://127.0.0.1:{mp} ({port_src})"),
+                p.text3,
+                p.text1,
+                true,
+            ),
+            kv_line(
+                if is_zh { "端口状态" } else { "Status" },
+                &status_txt,
+                p.text3,
+                if st.live_proxy.mixed_port_open {
+                    p.success
+                } else {
+                    p.danger
+                },
+                true,
+            ),
+            kv_line(
+                if is_zh { "代理范围" } else { "Scope" },
+                if is_zh {
+                    "Antigravity APP/IDE/CLI + 切号 + 额度查询"
+                } else {
+                    "Antigravity APP/IDE/CLI + Switch + Quotas"
+                },
+                p.text3,
+                p.accent2,
+                false,
+            ),
+        ];
+        if st.live_proxy.client.route_state == RouteState::On {
+            lines.push(kv_line(
+                if is_zh { "历史防漏" } else { "Old Rules" },
+                if is_zh {
+                    "代理软件仍保留旧防漏脚本（可在 [1] 一键卸载）"
+                } else {
+                    "Previous Fail-Closed script still mounted (removable in [1])"
+                },
+                p.text3,
+                p.warning,
+                false,
+            ));
+        }
+        (
+            if is_zh {
+                "免 TUN 本地代理直连".to_string()
+            } else {
+                "Direct Local Proxy (TUN-Free)".to_string()
             },
-            false,
-        ),
-        kv_line(
-            st.i18n.text("label.guard_pins"),
-            &pins_full,
-            p.text3,
-            p.accent2,
-            false,
-        ),
-    ];
+            lines,
+        )
+    } else {
+        let exit_name = st
+            .live_proxy
+            .active_exit
+            .as_ref()
+            .map(|e| format!("{} ({})", e.name, e.display_endpoint()))
+            .unwrap_or_else(|| format!("({})", st.i18n.text("common.none")));
+        let conn_line = match st.live_proxy.exit_state {
+            ExitLinkState::Connected => (
+                st.live_proxy
+                    .direct_ip
+                    .as_deref()
+                    .map(|ip| format!("{} ({ip})", st.i18n.text("common.connected")))
+                    .unwrap_or_else(|| st.i18n.text("common.connected").to_string()),
+                p.success,
+            ),
+            ExitLinkState::Listening => (st.i18n.text("common.listening").to_string(), p.info),
+            ExitLinkState::PortOccupied => (
+                if is_zh {
+                    format!("被 {} 占用", st.format_port_occupiers())
+                } else {
+                    format!("Held by {}", st.format_port_occupiers())
+                },
+                if st.live_proxy.is_external_ssh_only_occupier() {
+                    p.warning
+                } else {
+                    p.danger
+                },
+            ),
+            ExitLinkState::ProbeFailed => {
+                (st.i18n.text("common.probe_failed").to_string(), p.warning)
+            }
+            ExitLinkState::Disconnected => {
+                (st.i18n.text("common.disconnected").to_string(), p.warning)
+            }
+            ExitLinkState::Unconfigured => (st.i18n.text("common.none").to_string(), p.text3),
+        };
+        let proxy_run_str = if st.live_proxy.mixed_port_open {
+            st.i18n.text("common.running")
+        } else {
+            st.i18n.text("common.stopped")
+        };
+        let mut pins_full = st.guard_pins_human();
+        if st.config.proxy.pin_shared_saas {
+            pins_full.push_str(if is_zh {
+                " + 共享遥测"
+            } else {
+                " + Telemetry"
+            });
+        }
+        (
+            st.i18n.text("card.exit.title").to_string(),
+            vec![
+                Line::from(""),
+                kv_line(
+                    st.i18n.text("label.active_exit"),
+                    &exit_name,
+                    p.text3,
+                    p.text1,
+                    true,
+                ),
+                kv_line(
+                    if is_zh { "通道状态" } else { "Tunnel" },
+                    &conn_line.0,
+                    p.text3,
+                    conn_line.1,
+                    true,
+                ),
+                kv_line(
+                    st.i18n.text("label.proxy_client"),
+                    &format!(
+                        "{} :{} ({})",
+                        st.live_proxy.client.kind.short_name(),
+                        st.live_proxy.client.mixed_port,
+                        proxy_run_str
+                    ),
+                    p.text3,
+                    if st.live_proxy.mixed_port_open {
+                        p.success
+                    } else {
+                        p.danger
+                    },
+                    false,
+                ),
+                kv_line(
+                    st.i18n.text("label.guard_pins"),
+                    &pins_full,
+                    p.text3,
+                    p.accent2,
+                    false,
+                ),
+            ],
+        )
+    };
     frame.render_widget(
         Paragraph::new(exit_lines)
             .wrap(Wrap { trim: true })
-            .block(card_block(st.i18n.text("card.exit.title"), st, false)),
+            .block(card_block(card1_title, st, false)),
         top[0],
     );
 
@@ -1046,32 +1198,104 @@ fn render_exits(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
     let (left, right) = split_master_detail(area);
 
     let items = st.exits_items();
+    let is_direct = st.config.proxy.mode == ProxyMode::DirectLocal;
     let mut rows = vec![GroupedRow::Header(
         if is_zh {
-            "专属出口配置（单击选中 / 双击或回车激活）"
+            "代理工作模式（点击或回车一键切换）"
         } else {
-            "Exclusive Exit Profiles"
+            "Proxy Working Mode (Click/Enter)"
         }
         .into(),
     )];
-    if st.config.exits.is_empty() {
-        rows.push(GroupedRow::StaticNote(
-            if is_zh {
-                "  尚未添加任何出口 — 点击右侧「新增 SSH 出口」或「新增 SOCKS5 出口」"
-            } else {
-                "  No exit profiles yet — click Add SSH or Add SOCKS5 on the right"
-            }
-            .into(),
-        ));
-    }
 
+    let mut added_exits_hdr = false;
     let mut added_pins_hdr = false;
     let mut added_proxy_hdr = false;
     for (idx, item) in items.iter().enumerate() {
         let sel = idx == st.sel_exit;
         let ptr = if sel { "▸" } else { " " };
         match item {
+            ExitsItem::ProxyModeToggle => {
+                let mp = st.live_proxy.client.mixed_port;
+                let (mode_pill, mode_col) = if is_direct {
+                    (
+                        if is_zh {
+                            format!("[免 TUN 本地直连 :{mp}]")
+                        } else {
+                            format!("[Direct Local :{mp}]")
+                        },
+                        p.info,
+                    )
+                } else {
+                    (
+                        if is_zh {
+                            "[专属出口防漏 (SSH/SOCKS5)]".into()
+                        } else {
+                            "[Fail-Closed (SSH/SOCKS5)]".into()
+                        },
+                        p.success,
+                    )
+                };
+                rows.push(GroupedRow::Item {
+                    select_idx: idx,
+                    selected: sel,
+                    spans: vec![
+                        Span::raw(format!(
+                            "{ptr} {}  ",
+                            pad_width(if is_zh { "工作模式" } else { "Proxy Mode" }, 18)
+                        )),
+                        Span::styled(
+                            mode_pill,
+                            Style::default().fg(mode_col).add_modifier(Modifier::BOLD),
+                        ),
+                    ],
+                    row_style: Style::default().fg(p.text1),
+                });
+                if is_direct {
+                    rows.push(GroupedRow::StaticNote(
+                        if is_zh {
+                            "  无需 SSH VPS / 无需开启系统 TUN，直接通过下方本地端口代理 Antigravity"
+                        } else {
+                            "  No SSH VPS or TUN required — routes Antigravity directly via local proxy port"
+                        }
+                        .into(),
+                    ));
+                } else {
+                    rows.push(GroupedRow::Spacer);
+                    rows.push(GroupedRow::Header(
+                        if is_zh {
+                            "专属出口配置（单击选中 / 双击或回车激活）"
+                        } else {
+                            "Exclusive Exit Profiles"
+                        }
+                        .into(),
+                    ));
+                    added_exits_hdr = true;
+                    if st.config.exits.is_empty() {
+                        rows.push(GroupedRow::StaticNote(
+                            if is_zh {
+                                "  尚未添加任何出口 — 新增 SSH/SOCKS5 出口，或点上方切换为「免 TUN 本地直连」"
+                            } else {
+                                "  No exit profiles yet — add SSH/SOCKS5 or switch to Direct Local above"
+                            }
+                            .into(),
+                        ));
+                    }
+                }
+            }
             ExitsItem::ExitProfile(i) => {
+                if !added_exits_hdr {
+                    rows.push(GroupedRow::Spacer);
+                    rows.push(GroupedRow::Header(
+                        if is_zh {
+                            "专属出口配置（单击选中 / 双击或回车激活）"
+                        } else {
+                            "Exclusive Exit Profiles"
+                        }
+                        .into(),
+                    ));
+                    added_exits_hdr = true;
+                }
                 let e = &st.config.exits[*i];
                 let active = st
                     .config
@@ -1264,6 +1488,20 @@ fn build_exit_detail_lines<'a>(st: &TuiState, selected: Option<&ExitsItem>) -> V
     let p = st.theme.palette;
     let is_zh = st.is_zh();
     match selected {
+        Some(ExitsItem::ProxyModeToggle) => plain_help_lines(
+            p,
+            st.i18n.text("action.exit.proxy_mode"),
+            if is_zh {
+                "支持两种模式按需一键切换：\n• 免 TUN 本地直连（类似 agy-powertools）：无需 SSH VPS、不改动 Clash 规则、无需开系统 TUN，直接通过 127.0.0.1:7890 等本地代理端口启动 Antigravity、切号与查额度，兼容 Clash / FlClash / Clash Verge / v2rayN / sing-box。\n• 专属出口防漏：将 Google / Claude / GPT 流量在代理软件内锁死到自建 SSH VPS 或独享 SOCKS5，断连即阻断。"
+            } else {
+                "Switch anytime between two workflows:\n• Direct Local Proxy (TUN-free, like agy-powertools): No SSH VPS, no Clash script injection, no TUN needed — routes Antigravity, OAuth, quotas & switching directly via 127.0.0.1:7890 (works with Clash / FlClash / Clash Verge / v2rayN / sing-box).\n• Fail-Closed Exclusive Exit: Pins Google/Claude/GPT strictly to your dedicated SSH VPS or SOCKS5."
+            },
+            &format!(
+                "Mode: {} | Endpoint: http://127.0.0.1:{}",
+                st.config.proxy.mode.as_str(),
+                st.live_proxy.client.mixed_port
+            ),
+        ),
         Some(ExitsItem::ExitProfile(i)) => {
             if let Some(e) = st.config.exits.get(*i) {
                 let mut lines = vec![

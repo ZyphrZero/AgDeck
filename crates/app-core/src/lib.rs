@@ -8,8 +8,8 @@ pub mod paths;
 pub mod quota;
 
 pub use config::{
-    AccountSortMode, AppConfig, ClientType, ExitMode, ExitProfile, ProxyConfig, QuotaConfig,
-    TargetsConfig, UiConfig,
+    AccountSortMode, AppConfig, ClientType, ExitMode, ExitProfile, ProxyConfig, ProxyMode,
+    QuotaConfig, TargetsConfig, UiConfig,
 };
 pub use crypto::SecretStore;
 pub use error::{AppError, Result};
@@ -240,5 +240,35 @@ mod tests {
         };
         assert!(!format!("{rec:?}").contains("1//ref"));
         assert!(!format!("{rec:?}").contains("ya29.tok"));
+    }
+
+    #[test]
+    fn proxy_mode_parsing_and_default_backwards_compat() {
+        assert_eq!(
+            ProxyMode::parse_strict("direct-local").unwrap(),
+            ProxyMode::DirectLocal
+        );
+        assert_eq!(
+            ProxyMode::parse_strict("tun-free").unwrap(),
+            ProxyMode::DirectLocal
+        );
+        assert_eq!(
+            ProxyMode::parse_strict("fail-closed").unwrap(),
+            ProxyMode::FailClosed
+        );
+        assert!(ProxyMode::parse_strict("unknown-mode").is_err());
+        assert_eq!(ProxyMode::FailClosed.toggle(), ProxyMode::DirectLocal);
+        assert_eq!(ProxyMode::DirectLocal.toggle(), ProxyMode::FailClosed);
+
+        // Legacy config.toml omitting `proxy.mode` must cleanly default to FailClosed.
+        let legacy_toml = r#"
+version = 1
+[proxy]
+client_type = "flclash"
+mixed_port = 7890
+"#;
+        let parsed: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(parsed.proxy.mode, ProxyMode::FailClosed);
+        assert_eq!(parsed.proxy.mixed_port, Some(7890));
     }
 }
