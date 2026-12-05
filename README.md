@@ -62,25 +62,37 @@ AgDeck/
 
 需要 **Rust 1.92+**（Edition 2024），支持在 Windows、macOS、Linux 直接编译（Linux 托盘基于纯 Rust `ksni`，无需安装 GTK / libappindicator 开发包）：
 
-```powershell
-# 编译 Release 二进制
-cargo build --release --workspace
+**Windows（PowerShell）：**
 
-# 组装单入口发布目录 dist\AgDeck\（顶层仅 agdeck.exe，后台组件收纳在 bin\）
+```powershell
+# 一键编译 Release 并组装单入口发布目录 dist\AgDeck\
 .\scripts\package-release.ps1
 ```
 
-打包完成后，日常只需双击打开 **`dist\AgDeck\agdeck.exe`**（`bin\agdeck-tray.exe` 会自动随控制台启动并在版本更新时自动替换，无需手动打开）：
+**macOS / Linux（Bash）：**
 
-```text
-dist\AgDeck\
-├── agdeck.exe            # 唯一入口（双击打开控制台，自动拉起/更新系统托盘）
-└── bin\
-    ├── agdeck-tray.exe   # 内部无黑窗托盘与零黑窗快捷方式后台组件
-    └── ag-patcher.exe    # 独立解限 CLI（可选）
+```bash
+# 一键编译 Release 并组装单入口发布目录 dist/AgDeck/
+./scripts/package-release.sh
+
+# 同时生成可分发的 .tar.gz 压缩包（含 LICENSE 与 README）
+./scripts/package-release.sh --archive
+
+# macOS 专属：构建 Apple Silicon + Intel 通用二进制（需已安装两个 rustup target）
+./scripts/package-release.sh --universal --archive
 ```
 
-> 开发者在 `target\release\` 或 `target\debug\` 中直接运行平铺产物也同样兼容。
+打包完成后，日常只需运行顶层唯一入口 **`dist/AgDeck/agdeck`**（Windows 为 **`dist\AgDeck\agdeck.exe`**），`bin/agdeck-tray` 会自动随控制台启动并在版本更新时自动热替换，无需手动打开：
+
+```text
+dist/AgDeck/
+├── agdeck(.exe)          # 唯一入口（启动控制台，自动拉起/更新系统托盘）
+└── bin/
+    ├── agdeck-tray(.exe) # 内部后台系统托盘与快捷方式直启组件
+    └── ag-patcher(.exe)  # 独立解限 CLI（可选）
+```
+
+> 开发者在 `target/release/` 或 `target/debug/` 中直接运行平铺产物也同样兼容。
 
 ### 日常使用命令
 

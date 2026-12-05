@@ -62,22 +62,34 @@ AgDeck/
 
 Requires **Rust 1.92+** (Edition 2024) on Windows, macOS, or Linux (Linux tray uses pure-Rust `ksni` with zero GTK/libappindicator C dev dependencies):
 
-```powershell
-# Build release binaries
-cargo build --release --workspace
+**Windows (PowerShell):**
 
-# Assemble single-entry package in dist\AgDeck\ (top-level agdeck.exe + internal bin\ helpers)
+```powershell
+# Build release binaries and assemble the single-entry package in dist\AgDeck\
 .\scripts\package-release.ps1
 ```
 
-Once packaged, open **`dist\AgDeck\agdeck.exe`** as the single entry point (`bin\agdeck-tray.exe` auto-starts and auto-replaces stale tray processes automatically; flat `target\release\` layout also remains supported for development):
+**macOS / Linux (Bash):**
+
+```bash
+# Build release binaries and assemble the single-entry package in dist/AgDeck/
+./scripts/package-release.sh
+
+# Also create a distributable .tar.gz archive (with LICENSE and READMEs)
+./scripts/package-release.sh --archive
+
+# macOS only: build a Universal Binary (arm64 + x86_64 via lipo) and archive it
+./scripts/package-release.sh --universal --archive
+```
+
+Once packaged, open **`dist/AgDeck/agdeck`** (or **`dist\AgDeck\agdeck.exe`** on Windows) as the single entry point (`bin/agdeck-tray` auto-starts and auto-replaces stale tray processes automatically; flat `target/release/` layout also remains supported for development):
 
 ```text
-dist\AgDeck\
-├── agdeck.exe            # Single user entry point (auto-starts & auto-updates tray)
-└── bin\
-    ├── agdeck-tray.exe   # Internal windowless tray & zero-flash shortcut helper
-    └── ag-patcher.exe    # Standalone patcher CLI (optional)
+dist/AgDeck/
+├── agdeck(.exe)          # Single user entry point (auto-starts & auto-updates tray)
+└── bin/
+    ├── agdeck-tray(.exe) # Internal system tray & direct shortcut launcher helper
+    └── ag-patcher(.exe)  # Standalone patcher CLI (optional)
 ```
 
 ### Common Commands

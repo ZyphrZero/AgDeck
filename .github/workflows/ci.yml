@@ -22,12 +22,22 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo build --workspace --bins
-      - name: Smoke-test agdeck-tray binary (Unix)
+      - name: Smoke-test agdeck-tray binary & POSIX packaging script (Unix)
         if: runner.os != 'Windows'
         run: |
           test -x target/debug/agdeck-tray
           ./target/debug/agdeck-tray --version
           file target/debug/agdeck-tray
+          bash -n scripts/package-release.sh
+          ./scripts/package-release.sh --help >/dev/null
+          ./scripts/package-release.sh --skip-build --profile debug --out-dir dist/ci-smoke --archive
+          test -x dist/ci-smoke/agdeck
+          test -x dist/ci-smoke/bin/agdeck-tray
+          test -x dist/ci-smoke/bin/ag-patcher
+          test -f dist/ci-smoke/LICENSE
+          test -f dist/ci-smoke.tar.gz
+          ./dist/ci-smoke/bin/agdeck-tray --version
+          rm -rf dist/ci-smoke dist/ci-smoke.tar.gz
       - name: Smoke-test agdeck-tray binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh

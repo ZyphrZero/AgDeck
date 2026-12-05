@@ -91,19 +91,17 @@ jobs:
           fi
       - name: Package full POSIX single-entry bundle & standalone patcher (GPL-3.0)
         run: |
-          mkdir -p "dist/${{ matrix.bundle }}/bin"
-          cp "target/${{ matrix.target }}/release/agdeck" "dist/${{ matrix.bundle }}/agdeck"
-          cp "target/${{ matrix.target }}/release/agdeck-tray" "dist/${{ matrix.bundle }}/bin/agdeck-tray"
-          cp "target/${{ matrix.target }}/release/ag-patcher" "dist/${{ matrix.bundle }}/bin/ag-patcher"
-          chmod +x "dist/${{ matrix.bundle }}/agdeck" "dist/${{ matrix.bundle }}/bin/agdeck-tray" "dist/${{ matrix.bundle }}/bin/ag-patcher"
-          cp LICENSE README.md README_EN.md "dist/${{ matrix.bundle }}/"
-          tar -czf "dist/${{ matrix.bundle }}.tar.gz" -C dist "${{ matrix.bundle }}"
+          ./scripts/package-release.sh \
+            --skip-build \
+            --target "${{ matrix.target }}" \
+            --out-dir "dist/${{ matrix.bundle }}" \
+            --archive-path "dist/${{ matrix.bundle }}.tar.gz"
 
           mkdir -p "dist/${{ matrix.patcher }}"
           cp "target/${{ matrix.target }}/release/ag-patcher" "dist/${{ matrix.patcher }}/ag-patcher"
           chmod +x "dist/${{ matrix.patcher }}/ag-patcher"
           cp LICENSE README.md README_EN.md "dist/${{ matrix.patcher }}/"
-          tar -czf "dist/${{ matrix.patcher }}.tar.gz" -C dist "${{ matrix.patcher }}"
+          COPYFILE_DISABLE=1 tar -czf "dist/${{ matrix.patcher }}.tar.gz" -C dist "${{ matrix.patcher }}"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.bundle }}
