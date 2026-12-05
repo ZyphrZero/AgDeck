@@ -980,14 +980,13 @@ fn find_visible_terminal_window_by_title(title_needle: &str) -> usize {
         EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
     };
 
-    struct TitleSearch<'a> {
+    struct TitleSearch {
         needle_lower: String,
         found: usize,
-        _marker: std::marker::PhantomData<&'a ()>,
     }
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
-        let ctx = unsafe { &mut *(lparam as *mut TitleSearch<'_>) };
+        let ctx = unsafe { &mut *(lparam as *mut TitleSearch) };
         if unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
@@ -1017,10 +1016,9 @@ fn find_visible_terminal_window_by_title(title_needle: &str) -> usize {
     let mut ctx = TitleSearch {
         needle_lower: title_needle.to_ascii_lowercase(),
         found: 0,
-        _marker: std::marker::PhantomData,
     };
     unsafe {
-        EnumWindows(Some(enum_cb), (&mut ctx as *mut TitleSearch<'_>) as LPARAM);
+        EnumWindows(Some(enum_cb), (&mut ctx as *mut TitleSearch) as LPARAM);
     }
     ctx.found
 }

@@ -28,13 +28,9 @@ pub fn should_emit_password_for_prompt(prompt: Option<&str>) -> bool {
         return true;
     };
     let lower = p.to_ascii_lowercase();
-    if lower.contains("(yes/no")
+    !(lower.contains("(yes/no")
         || lower.contains("continue connecting")
-        || lower.contains("fingerprint")
-    {
-        return false;
-    }
-    true
+        || lower.contains("fingerprint"))
 }
 
 /// Entry-point hook for `agdeck.exe` and `agdeck-tray.exe` when OpenSSH invokes the binary as
