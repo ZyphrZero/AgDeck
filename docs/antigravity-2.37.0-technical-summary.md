@@ -1,0 +1,219 @@
+# Antigravity APP 2.37.0 技术分析总结（补丁维护与后续开发基线）
+
+> **采样日期**：2026-12-02  
+> **目标样本**：Windows x64 `Antigravity APP 2.37.0`（本地实机安装目录 `C:\Users\Administrator\AppData\Local\Programs\antigravity`）  
+> **对应 Patcher 基线**：`AvenCores-open-antigravity-patcher` v1.3.9（`HEAD 8d4f941`，已合入上游 PR #12）  
+> **分析方式**：纯只读静态分析（PE 节表、Go `pclntab`、`.rdata` Protobuf 描述符、`app.asar` 解包），未修改安装目录或运行中进程。
+
+---
+
+## 1. 版本与组件基线
+
+| 组件 | 相对路径（安装目录下） | 大小 | 版本 / 构建特征 | Authenticode 签名 | 原始 SHA-256 |
+| --- | --- | --- | --- | --- | --- |
+| Electron 壳主程序 | `Antigravity.exe` | 246,599,680 B (235.18 MiB) | FileVersion `2.37.0`，ProductVersion `2.37.0.0` | `NotSigned` | — |
+| Electron 版本文件 | `version` | 6 B | `44.9.1` | — | — |
+| Electron 应用包 | `resources/app.asar` | 6,760,065 B (6.45 MiB) | `package.json` `version: "2.37.0"`，入口 `dist/main.js` | — | — |
+| 自动更新配置 | `resources/app-update.yml` | 144 B | `provider: generic`，`antigravity-hub-auto-updater` | — | — |
+| Go 核心后端（原版备份） | `resources/bin/language_server.exe.agybak` | 215,160,320 B (205.19 MiB) | PE64 x86-64 (`0x8664`)，Go 1.26，238,144 个函数符号 | `NotSigned` | `777e6d1cce5c93a9802d6dd47d708e330bbe1526cbc0b6a57db2b3cc0bf3023c` |
+| Go 核心后端（本机当前） | `resources/bin/language_server.exe` | 215,160,320 B (205.19 MiB) | 仅含 Gate 1 补丁（`partial` 状态） | `NotSigned` | `3cc65eab2ed270daee05c556e7848c56dea9e32d257c63326418f02bf082321f` |
+
+### 1.1 `app.asar` 关键依赖与架构分工
+
+`resources/app.asar` 的 `package.json` 声明的运行时依赖仅 7 项：
+- `@bufbuild/protobuf` (`^2.11.0`)、`@connectrpc/connect` (`^2.1.2`)、`@connectrpc/connect-node` (`^2.2.0`)
+- `chrome-devtools-mcp` (`^1.12.0`，解包位于 `resources/app.asar.unpacked/node_modules/chrome-devtools-mcp`)
+- `electron-log` (`^5.4.3`)、`electron-updater` (`^6.8.9`)、`js-yaml` (`^4.3.2`)
+
+经扫描 `app.asar` 中 `dist/` 下全部 178 个 JS 模块：
+- **Electron 主进程不参与账号资格判断**：`dist/` 中不存在 `hasValidAuth`、`ineligible`、`failure_kind` 或 `isGoogleInternal` 判断逻辑。
+- **主进程职责**：
+  - `dist/languageServer.js`：通过 `path.join(process.resourcesPath, 'bin', isWindows ? 'language_server.exe' : 'language_server')` 定位并拉起后端，支持 `language_server.exe --stamp` 读取构建 CL、监控崩溃重启及本地证书信任。
+  - `dist/authBootstrap.js`：向本地后端发起 `POST /auth/mint` 获取单次 UI bootstrap token，供渲染窗口连接 `https://127.0.0.1:<port>`（定义于 `dist/constants.js`）。
+  - 与本仓库 [discovery.py](../source/patcher/manager/discovery.py#L97-L218) 的发现逻辑完全兼容：`find_manager_binary()` 命中 `resources/bin/language_server.exe`，`find_asar_relative_to_manager()` 命中 `resources/app.asar` 并准确读取版本 `2.37.0`。
+
+---
+
+## 2. `language_server.exe` 二进制布局（PE64 / Go 1.26）
+
+### 2.1 PE64 节表与地址换算
+
+PE ImageBase 为 `0x140000000`，共 14 个节（关键节如下）：
+
+| 节名 | 文件偏移范围 (`raw`) | 原始大小 (Bytes) | 虚拟地址 (`VA`) | 权限 | 说明 |
+| --- | --- | ---: | --- | --- | --- |
+| `.text` | `0x00000600 .. 0x03fec600` | 67,026,944 | `0x000140001000` | `XR` | Go 机器码（含认证校验函数） |
+| `.rdata` | `0x03fec600 .. 0x0ac88c00` | 113,886,720 | `0x000143fed000` | `R` | 只读字符串池、Go `pclntab`、Protobuf 描述符与 struct tags |
+| `.data` | `0x0ac88c00 .. 0x0c90ce00` | 29,901,312 | `0x00014ac8a000` | `RW` | 可写全局数据 |
+| `.pdata` | `0x0c90ce00 .. 0x0cb04a00` | 2,063,360 | `0x00014e9b0000` | `R` | x64 异常处理表 |
+| `protodes` | `0x0cb0ac00 .. 0x0cb16200` | 46,592 | `0x00014ebb4000` | `R` | 附加 Protobuf 描述符段 |
+| `.reloc` | `0x0cb16200 .. 0x0cd31600` | 2,208,768 | `0x00014ebc0000` | `R` | 基址重定位表 |
+
+**地址换算公式（用于后续版本快速对表）**：
+- `.text` 段内：`text_rel = file_off - 0x600`，`RVA = text_rel + 0x1000 = file_off + 0xa00`，`VA = 0x140000000 + RVA`。
+- `.rdata` 段内：`RVA = 0x3fed000 + (file_off - 0x3fec600) = file_off + 0xa00`，`VA = 0x140000000 + RVA`。
+- Go `pclntab` 位于文件偏移 `0x050fdf80`（magic `0xfffffff1`，`nfunc = 238,144`，`nfiles = 6,510`，`funcnameOff = 0x48`，`pclnOff = 0x25b4a88`），其 `entryOff` 基准即为 `.text` 起始地址（`text_rel`）。
+
+---
+
+## 3. 2.37.0 认证与资格校验架构
+
+### 3.1 调用链路
+
+```mermaid
+flowchart TD
+    UI["Electron 渲染窗口 (https://127.0.0.1:port)"] -->|"ConnectRPC: GetAuthStatus"| Srv["(*Server).GetAuthStatus<br/>text_rel 0x3a68860"]
+    Srv --> AC["(*AuthClient).GetAuthStatus<br/>text_rel 0x323b0c0"]
+    AC --> Val["validateCurrentAuthWithCause"]
+    Val -->|"个人账号"| Personal["(*PersonalAuthValidator).Validate<br/>text_rel 0x324ede0..0x324ef60"]
+    Val -.->|"企业账号 (独立路径)"| Ent["(*EnterpriseAuthValidator).Validate<br/>text_rel 0x324ef60..0x324f5c0"]
+    Val -.->|"内部账号 (独立路径)"| Int["(*InternalAuthValidator).Validate<br/>text_rel 0x324ec60..0x324ede0"]
+    Personal -->|"+0x0c0"| Onboard["ValidateAndOnboardAccount<br/>text_rel 0x324f5c0..0x324fbc0"]
+    Onboard -->|"+0x062"| LCA["(*CodeAssistClient).fetchLoadCodeAssistResponse<br/>text_rel 0x2dc9be0"]
+    LCA -->|"JSON 响应含 ineligibleTiers"| Onboard
+    Onboard -->|"返回 *AuthResult"| Gate1["Gate 1 检查点: +0xca (file 0x324f4aa)<br/>cmp byte [rax+8], 0; je +0x3b"]
+    Gate1 -->|"ConnectRPC 响应 AuthResult"| UI
+```
+
+### 3.2 关键业务函数符号清单（Go `pclntab`）
+
+| `text_rel` | 文件偏移 | 函数全名 | 作用说明 |
+| --- | --- | --- | --- |
+| `0x3a68860` | `0x3a68e60` | `.../language_server.(*Server).GetAuthStatus` | gRPC / ConnectRPC `GetAuthStatus` 服务入口 |
+| `0x323b0c0` | `0x323b6c0` | `.../authclient.(*AuthClient).GetAuthStatus` | 读取缓存、同步本地 token 并触发校验 |
+| `0x324ec60` | `0x324f260` | `.../authclient.(*InternalAuthValidator).Validate` | 内部账号校验器（不经过 Gate 1） |
+| `0x324ede0` | `0x324f3e0` | `.../authclient.(*PersonalAuthValidator).Validate` | **个人账号校验器（Gate 1 所在函数，大小 384 B）** |
+| `0x324ef60` | `0x324f560` | `.../authclient.(*EnterpriseAuthValidator).Validate` | 企业账号校验器（不经过 Gate 1，大小 1,632 B） |
+| `0x324f5c0` | `0x324fbc0` | `.../authclient.ValidateAndOnboardAccount` | 调用 `fetchLoadCodeAssistResponse`、`GetAllowedTiers`、`(*IneligibleTier).GetValidationUrl`、`OnboardUser`、`GetUserStatus` |
+| `0x2dc9be0` | `0x2dca1e0` | `.../codeassistclient.(*CodeAssistClient).fetchLoadCodeAssistResponse` | 拉取服务端 `LoadCodeAssistResponse` |
+
+### 3.3 关键 Protobuf 数据模型
+
+1. **`exa.language_server_pb.AuthResult`**（由 `GetAuthStatus` 返回给前端）：
+   - `has_valid_auth` (field 1, `bool`, JSON `hasValidAuth`)
+   - `ui_message` (`string`, JSON `uiMessage`)
+   - `is_gcp_tos` (`bool`, JSON `isGcpTos`)
+   - `project_id` (`string`, JSON `projectId`)
+   - `location` (`string`, JSON `location`)
+   - `oneof failure_details`：
+     - `ineligible` (**field 3**, `exa.language_server_pb.IneligibleInfo`, JSON `ineligible`)
+     - `verification_required` (`exa.language_server_pb.VerificationRequired`, JSON `verificationRequired`)
+     - `tos_violation` (`exa.language_server_pb.TosErrorInfo`, JSON `tosViolation`)
+     - `general_error` (`generalError`)
+     - `project_required` (`projectRequired`)
+
+2. **`google.internal.cloud.code.v1internal.LoadCodeAssistResponse`**（由 `cloudcode-pa` API 返回给 `language_server`）：
+   - `allowed_tiers` / `allowedTiers`
+   - `ineligible_tiers` (**field 5**, repeated `IneligibleTier`, JSON `ineligibleTiers` / `ineligible_tiers`)
+   - `cloudaicompanion_project`、`project_validation_error`、`gcp_managed`、`manage_subscription_uri` 等
+
+---
+
+## 4. 现有 Patcher v1.3.9 双门控在 2.37.0 上的精确映射
+
+### 4.1 Gate 1：`MANAGER_GATE_X64` (`hasValidAuth=true`)
+
+- **定义位置**：[source/patcher/manager/patcher.py](../source/patcher/manager/patcher.py#L97-L103)
+- **命中位置**：`(*PersonalAuthValidator).Validate` 函数内偏移 `+0xca`（文件偏移 `0x324f4aa`，`text_rel 0x324eeaa`，`VA 0x14324feaa`），全文件唯一匹配。
+- **字节变换（6 字节等长替换）**：
+  - 原版（`.agybak`）：`80 78 08 00 74 3b` → `cmp byte ptr [rax+8], 0; je +0x3b`
+  - 补丁后：`c6 40 08 01 90 90` → `mov byte ptr [rax+8], 1; nop; nop`
+  - 后继锚点指令（不变）：`48 8b 54 24 70 48 89 50 60`（`mov rdx, [rsp+0x70]; mov [rax+0x60], rdx`）
+- **局限说明**：Gate 1 仅在内存中把 `AuthResult.HasValidAuth`（偏移 `+0x08`）写为 `1` 并跳过早退，不会清空已经填充的 `AuthResult.FailureDetails`（`IneligibleInfo`）。这就是 2.35.1+ / 2.37.0 仅打 Gate 1 仍会被 `ineligible` 拦截的根因。
+
+### 4.2 Gate 2：`ineligible -> inexigible` 全量 23 处 `.rdata` 审计
+
+- **定义位置**：[source/patcher/manager/patcher.py](../source/patcher/manager/patcher.py#L125-L127)、[`_apply_client_gate()`](../source/patcher/manager/patcher.py#L220-L229)
+- **段分布统计**：2.37.0 原版共命中 **23 处** `b"ineligible"`，**100% 位于 `.rdata` 只读数据段**（`.text` 指令段 0 处）。等长替换（10 B → 10 B）保持 PE 文件大小 `215,160,320` 字节及全部节偏移不变。
+
+#### 按归属分类汇总
+
+| 类别 | 数量 | 编号 | 归属对象 | 替换为 `inexigible` 的真实作用与影响 |
+| --- | ---: | --- | --- | --- |
+| **A. `AuthResult.ineligible`** | 3 | `#11, #12, #14` | `exa.language_server_pb.AuthResult` 的 Protobuf `name`/`json_name` 及 Go struct tag (`bytes,3,opt,name=ineligible,proto3,oneof`) | **核心生效点（下游）**：ConnectRPC JSON 序列化输出键变为 `"inexigible"`，前端按 `"ineligible"` 匹配不到而忽略该拒绝对象 |
+| **B. `LoadCodeAssistResponse.ineligible_tiers`** | 5 | `#09, #10, #15, #16, #17` | `v1internal.LoadCodeAssistResponse` 的 `ineligible_tiers`/`ineligibleTiers` 描述符与 `json:"ineligible_tiers,omitempty"` 标签 | **核心生效点（上游，PR 文档未单列）**：Go 反序列化服务端 JSON `ineligibleTiers` 时因键名不匹配直接丢弃，从源头阻断 `IneligibleInfo` 构造 |
+| **C. 独立字符串常量** | 1 | `#01` | Go 字符串池 `"ineligible"` | 日志/状态字符串变为 `"inexigible"`，无破坏性 |
+| **D. CCPA 遥测键名** | 3 | `#02, #03, #04` | `ccpa_ineligible_tier_id` / `_reason_code` / `_reason_message` | 遥测字段名改写，无功能影响 |
+| **E. `QuotaSummary` 与函数符号名** | 11 | `#05–#08, #13, #18–#23` | `v1main` / `v1internal` 两套 `QuotaSummary` 的 `ineligible_reason`/`ineligibleReason`（10 处）及 `codeassistclient.ineligibleReasonsMatch` 函数名符号（1 处） | **轻微附带影响**：JSON 中的 banked quota reset 不可用原因字段可能被反序列化忽略；函数名符号仅影响 stacktrace，不影响调用 |
+
+#### 全部 23 处精确偏移索引表
+
+| # | 文件偏移 | VA | 节 | 类别 | 原始片段摘要 |
+| -: | --- | --- | --- | :-: | --- |
+| 01 | `0x0407d7ae` | `0x14407e1ae` | `.rdata` | C | 字符串池常量 `"ineligible"` |
+| 02 | `0x0416c3c0` | `0x14416cdc0` | `.rdata` | D | `ccpa_ineligible_tier_id` |
+| 03 | `0x041a45f7` | `0x1441a4ff7` | `.rdata` | D | `ccpa_ineligible_reason_code` |
+| 04 | `0x041c51e9` | `0x1441c5be9` | `.rdata` | D | `ccpa_ineligible_reason_message` |
+| 05 | `0x0438cbcf` | `0x14438d5cf` | `.rdata` | E | `v1main.QuotaSummary` descriptor `ineligible_reason` |
+| 06 | `0x0438cc31` | `0x14438d631` | `.rdata` | E | `v1main.QuotaSummary` descriptor `ineligibleReason` |
+| 07 | `0x043c7730` | `0x1443c8130` | `.rdata` | E | `v1internal.QuotaSummary` descriptor `ineligible_reason` |
+| 08 | `0x043c7799` | `0x1443c8199` | `.rdata` | E | `v1internal.QuotaSummary` descriptor `ineligibleReason` |
+| 09 | `0x044afdbd` | `0x1444b07bd` | `.rdata` | B | `LoadCodeAssistResponse` descriptor `ineligible_tiers` |
+| 10 | `0x044afe0c` | `0x1444b080c` | `.rdata` | B | `LoadCodeAssistResponse` descriptor `ineligibleTiers` |
+| 11 | `0x04955302` | `0x144955d02` | `.rdata` | A | `AuthResult` descriptor `name="ineligible"` |
+| 12 | `0x0495533e` | `0x144955d3e` | `.rdata` | A | `AuthResult` descriptor `json_name="ineligible"` |
+| 13 | `0x06535c8c` | `0x14653668c` | `.rdata` | E | `pclntab` 函数名 `codeassistclient.ineligibleReasonsMatch` |
+| 14 | `0x09eb4dc0` | `0x149eb57c0` | `.rdata` | A | Go struct tag `protobuf:"bytes,3,opt,name=ineligible,proto3,oneof"` |
+| 15 | `0x0a0e0874` | `0x14a0e1274` | `.rdata` | B | Go struct tag `name=ineligible_tiers` |
+| 16 | `0x0a0e088a` | `0x14a0e128a` | `.rdata` | B | Go struct tag `json=ineligibleTiers` |
+| 17 | `0x0a0e08a8` | `0x14a0e12a8` | `.rdata` | B | Go struct tag `json:"ineligible_tiers,omitempty"` |
+| 18 | `0x0a5edabf` | `0x14a5ee4bf` | `.rdata` | E | `v1main.QuotaSummary` struct tag `name=ineligible_reason` |
+| 19 | `0x0a5edad6` | `0x14a5ee4d6` | `.rdata` | E | `v1main.QuotaSummary` struct tag `json=ineligibleReason` |
+| 20 | `0x0a5edb41` | `0x14a5ee541` | `.rdata` | E | `v1main.QuotaSummary` struct tag `json:"ineligible_reason,omitempty"` |
+| 21 | `0x0a60ecf2` | `0x14a60f6f2` | `.rdata` | E | `v1internal.QuotaSummary` struct tag `name=ineligible_reason` |
+| 22 | `0x0a60ed09` | `0x14a60f709` | `.rdata` | E | `v1internal.QuotaSummary` struct tag `json=ineligibleReason` |
+| 23 | `0x0a60ed7b` | `0x14a60f77b` | `.rdata` | E | `v1internal.QuotaSummary` struct tag `json:"ineligible_reason,omitempty"` |
+
+### 4.3 状态机与备份保护核对
+
+当前 `get_status()`（[patcher.py](../source/patcher/manager/patcher.py#L232-L250)）与 `_make_backup()`（[patcher.py](../source/patcher/manager/patcher.py#L257-L292)）的状态组合矩阵：
+
+| Gate 1 (`hasValidAuth`) | Gate 2 (`ineligible`) | `get_status()` 返回 | `refresh_backup` | `do_restore_manager()` |
+| --- | --- | --- | --- | --- |
+| `unpatched` | `unpatched` / `not_applicable` | `unpatched` | `True`（允许随版本更新刷新 `.agybak`） | 提示未打补丁需二次确认 |
+| `patched` | `patched` / `not_applicable` | `patched` | `False`（保留原版 `.agybak`） | 允许直接恢复 |
+| `patched` | `unpatched`（**本机当前状态**） | `partial` | `False`（保留原版 `.agybak`） | 允许直接恢复 |
+| 其他混合状态 | — | `partial` | `False`（保留原版 `.agybak`） | 允许直接恢复 |
+
+---
+
+## 5. 后续补丁开发的准备与工程改进清单
+
+### 5.1 当时（v1.3.9）的待改进点与后续落地情况
+
+> **注（v1.4.0 更新）**：下述四项改进已在 v1.3.10–v1.4.0 中完成落地（含主菜单 `partial` 细分状态提示、PE/ELF/Mach-O 可执行区段只读保护及端到端合成样本测试）；关于 `agy` CLI 双链路与多门控分析详见 [agy-cli-technical-summary.md](./agy-cli-technical-summary.md)。
+
+1. **CLI 主屏状态区分 `partial`**：
+   - 现状：[cli.py](../source/patcher/cli.py#L256-L258) 仅调用 `is_mgr_patched()`（布尔值），导致本机 `partial` 状态在主菜单被笼统显示为 `not patched`。
+   - 建议：改用 `get_status(manager_path)`，将 `partial` 明确渲染为 `partially patched (missing client gate)`（黄色提示），便于用户一眼识别旧版补丁需要升级补齐。
+2. **`do_patch_manager()` 的 `partially_patched` 提示边界**：
+   - 现状：[patcher.py](../source/patcher/manager/patcher.py#L357-L360) 仅判断 `kind == "patched" or client_state == "patched"`；若出现 `kind == "unpatched"` 且 `client_state == "partial"` 时会跳过提示语（虽不影响 `refresh_backup = False` 与正常写入）。
+   - 建议：改为 `client_state in ("patched", "partial")` 或直接复用与 `get_status()` 一致的状态判定函数，消除重复条件逻辑。
+3. **Gate 2 精准作用域替换的可选演进**：
+   - 现状：全局替换所有 23 处 `b"ineligible"` 简单稳定，但会顺带改写 11 处 `QuotaSummary` / 函数名符号和 3 处 CCPA 遥测键。
+   - 风险预案：
+     - 若未来版本在 `.text` 附近或关键非认证逻辑中引入含 `ineligible` 的新标识符，全量替换可能产生误伤；可演进为**仅在 `.rdata` 范围内匹配**，或只精准替换类别 A（`AuthResult` 描述符/标签）与类别 B（`LoadCodeAssistResponse` 描述符/标签）。
+     - 若未来版本将 ConnectRPC / `LoadCodeAssist` 通信从 JSON 切换为纯 Protobuf 二进制 wire format（仅依赖 field number `3` / `5`，不再依赖字段名），纯字符串重命名将失效，届时需要转向解析对应的 Go 校验逻辑（例如 `ValidateAndOnboardAccount` 中对 `IneligibleTiers` 的处理分支）。
+4. **测试覆盖与仓库卫生**：
+   - 现状：[test_manager_ineligible.py](../source/test_manager_ineligible.py) 仅覆盖 4 个纯函数测试，尚未覆盖 `get_status()` 状态矩阵、`do_patch_manager()` 补全流程、`_make_backup()` 原版备份保护、`do_restore_manager()` 以及 ARM64 `MANAGER_GATE_ARM64`。
+   - 建议：新增基于 `tempfile.TemporaryDirectory` 的端到端单元测试（x64 + arm64 合成样本）；同时在仓库根目录补充 `.gitignore` 忽略 `source/dist/`、`source/build/`、`*.spec`、`__pycache__/`。
+
+### 5.2 后续新版本（2.38+）升级时的标准排查流程
+
+当 Antigravity APP 发布新版本导致现有补丁提示 `signature not found` 或认证仍被拦截时，可按以下只读排查步骤定位变化：
+
+1. **提取基础信息**：读取 `resources/app.asar` 中的 `package.json` 版本与 `resources/app-update.yml`，检查 `resources/bin/language_server.exe` 大小、PE 节表与 Go 版本。
+2. **检查 Gate 1 唯一性**：在 `language_server.exe` 中用 `MANAGER_GATE.resolve()` 测试是否唯一命中；若未命中，解析 Go `pclntab`（magic `0xfffffff1`）查找 `(*PersonalAuthValidator).Validate` 及其调用的 `ValidateAndOnboardAccount`，对比 `HasValidAuth` 结构体字段偏移与分支指令变化（x64 / arm64 均需确认）。
+3. **审计 Gate 2 分布**：统计 `b"ineligible"` 在各 PE 节的分布，确认：
+   - `.text` 段命中数为 `0`；
+   - `AuthResult`（`exa.language_server_pb.IneligibleInfo`）与 `LoadCodeAssistResponse`（`ineligible_tiers` / `ineligibleTiers`）描述符仍在 `.rdata` 中且字段名未变更；
+   - 是否新增其他客户端资格门控字段。
+4. **回归验证与构建**：在隔离环境运行单元测试与合成二进制端到端测试后，按 [build.txt](../source/build.txt) 构建产物并做启动冒烟校验。
+
+---
+
+## 6. 范围与边界提醒
+
+- **服务端限制不变**：本仓库的补丁机制仅处理客户端侧门控；若服务端接口基于出口 IP 直接拒绝，仍需要受支持地区的网络出口。
+- **未覆盖的其他失败分支**：`AuthResult.failure_details` 中的 `verification_required`、`tos_violation`、`general_error`、`project_required`，以及 `EnterpriseAuthValidator` / `InternalAuthValidator` 均不在现有补丁覆盖范围内。
+- **自动更新覆盖**：`resources/app-update.yml` 启用的自动更新会在升级时替换 `language_server.exe`，升级后需重新执行 patcher。
