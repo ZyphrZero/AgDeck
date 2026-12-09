@@ -189,3 +189,7 @@ agdeck vault import backup.agbundle
 
 - TUI 视觉体系与配色×样式架构参考自 [ZyphrZero/CqShell](https://github.com/ZyphrZero/CqShell)（GPL-3.0）；
 - 二进制门控与内嵌渲染器 ZIP 解限原理承继自 [AvenCores-open-antigravity-patcher](https://github.com/AvenCores-open-antigravity-patcher)（GPL-3.0）及社区上游研究。
+
+## 友情链接
+
+- [**LINUX DO**](https://linux.do/) — 新的理想型社区，真诚、友善、团结、专业，欢迎一起交流 Linux、开源项目与开发技术。
