@@ -188,7 +188,8 @@ agdeck vault import backup.agbundle
 本项目采用 **GNU General Public License v3.0** 开源许可，详见 [LICENSE](./LICENSE)。
 
 - TUI 视觉体系与配色×样式架构参考自 [ZyphrZero/CqShell](https://github.com/ZyphrZero/CqShell)（GPL-3.0）；
-- 二进制门控与内嵌渲染器 ZIP 解限原理承继自 [AvenCores-open-antigravity-patcher](https://github.com/AvenCores-open-antigravity-patcher)（GPL-3.0）及社区上游研究。
+- 多账号全端同步切号流程、设备指纹隔离、防竞态热切顺序与额度拉取思路参考自 [lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager)（CC BY-NC-SA 4.0）；
+- 二进制门控与内嵌渲染器 ZIP 解限原理承继自 [trustybird/AvenCores-open-antigravity-patcher](https://github.com/trustybird/AvenCores-open-antigravity-patcher)（GPL-3.0）及社区上游研究。
 
 ## 友情链接
 

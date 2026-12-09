@@ -197,4 +197,5 @@ cargo build --release --workspace
 Licensed under the **GNU General Public License v3.0** — see [LICENSE](./LICENSE).
 
 - TUI visual design and palette × style architecture inspired by [ZyphrZero/CqShell](https://github.com/ZyphrZero/CqShell) (GPL-3.0);
-- Binary eligibility gates and embedded renderer ZIP unlock techniques adapted from [AvenCores-open-antigravity-patcher](https://github.com/AvenCores-open-antigravity-patcher) (GPL-3.0) and upstream community research.
+- Multi-account full-client switching workflow, device fingerprint isolation, race-free hot-switch sequence, and quota query design inspired by [lbjlaq/Antigravity-Manager](https://github.com/lbjlaq/Antigravity-Manager) (CC BY-NC-SA 4.0);
+- Binary eligibility gates and embedded renderer ZIP unlock techniques adapted from [trustybird/AvenCores-open-antigravity-patcher](https://github.com/trustybird/AvenCores-open-antigravity-patcher) (GPL-3.0) and upstream community research.
