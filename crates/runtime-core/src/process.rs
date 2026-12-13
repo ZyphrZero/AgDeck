@@ -589,6 +589,7 @@ pub fn cleanup_suspended_agy_in_parent_shell() -> Vec<u32> {
 /// Ensure Antigravity log directories exist across platforms before launching GUI targets
 /// (`Antigravity-Manager` Fixes #4057: prevents `ENOENT language_server.log` crash on startup).
 pub fn ensure_antigravity_log_directories() {
+    #[cfg(unix)]
     let Ok(home) = app_core::paths::user_home_dir() else {
         return;
     };

@@ -10,7 +10,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(not(windows))]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
@@ -25,6 +27,7 @@ pub const CRED_MAX_BLOB_BYTES: usize = 2560;
 /// writes land in the `apple-tool:` partition readable by `agy` CLI and `Antigravity.app` 2.x.
 pub const MACOS_SECURITY_MAX_JSON_BYTES: usize = 2800;
 
+#[cfg(not(windows))]
 const KEYCHAIN_PASSIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
