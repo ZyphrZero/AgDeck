@@ -301,7 +301,7 @@ pub fn refresh_single_account_quota(
         paths,
         config,
         &mut effective_secrets,
-        Some(acc.client_kind),
+        None,
     );
 
     let (snap, mutated) = match resolve_account_proxy_route(paths, config, &effective_secrets, &acc)
@@ -616,7 +616,7 @@ pub fn probe_single_account_ban(
         paths,
         config,
         &mut effective_secrets,
-        Some(acc.client_kind),
+        None,
     );
 
     let (outcome, mutated) = probe_account_ban_via_proxy(

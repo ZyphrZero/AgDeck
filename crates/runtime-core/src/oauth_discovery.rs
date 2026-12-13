@@ -15,6 +15,7 @@ const CLIENT_SECRET_PREFIX: &[u8] = b"GOCSPX-";
 const CLIENT_SECRET_LEN: usize = 35; // "GOCSPX-" (7) + 28 token chars
 const MAX_SCAN_BINARY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SCAN_ASAR_BYTES: u64 = 64 * 1024 * 1024;
+const OAUTH_DISCOVERY_VERIFIED_PAIR_KEY: &str = "oauth:discovery_verified_pair";
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct DiscoveredOAuthClients {
@@ -915,9 +916,78 @@ pub fn discover_local_antigravity_oauth_clients(cfg: &AppConfig) -> DiscoveredOA
     discovered
 }
 
+fn has_runtime_oauth_env_override() -> bool {
+    [
+        "AGDECK_OAUTH_PERSONAL_CLIENT_ID",
+        "AGDECK_OAUTH_PERSONAL_CLIENT_SECRET",
+        "AGDECK_OAUTH_GCP_CLIENT_ID",
+        "AGDECK_OAUTH_GCP_CLIENT_SECRET",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// Reconcile an older vault where `oauth:personal:*` and `oauth:gcp:*` were saved in inverted order
+/// against the locally installed Antigravity `(personal, gcp)` OAuth client pair. Never overwrites
+/// custom user-configured client IDs that are not an exact swap of the discovered Antigravity pair.
+///
+/// Returns `(healed_inverted_pair, verified_marker_updated)`.
+fn heal_inverted_oauth_clients_in_store(
+    secrets: &mut SecretStore,
+    discovered: &DiscoveredOAuthClients,
+) -> (bool, bool) {
+    let (p_id_key, p_sec_key) = oauth_id_secret_keys(OAuthClientKind::Personal);
+    let (g_id_key, g_sec_key) = oauth_id_secret_keys(OAuthClientKind::Gcp);
+
+    let Some(cur_p) = secrets
+        .get(p_id_key)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return (false, false);
+    };
+    let Some(cur_g) = secrets
+        .get(g_id_key)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return (false, false);
+    };
+
+    let (Some((disc_p_id, disc_p_sec)), Some((disc_g_id, disc_g_sec))) =
+        (&discovered.personal, &discovered.gcp)
+    else {
+        return (false, false);
+    };
+    if disc_p_id == disc_g_id {
+        return (false, false);
+    }
+
+    if cur_p == *disc_g_id && cur_g == *disc_p_id {
+        secrets.set(p_id_key, disc_p_id.clone());
+        secrets.set(p_sec_key, disc_p_sec.clone());
+        secrets.set(g_id_key, disc_g_id.clone());
+        secrets.set(g_sec_key, disc_g_sec.clone());
+        secrets.set(
+            OAUTH_DISCOVERY_VERIFIED_PAIR_KEY,
+            format!("{disc_p_id}|{disc_g_id}"),
+        );
+        (true, true)
+    } else {
+        secrets.set(
+            OAUTH_DISCOVERY_VERIFIED_PAIR_KEY,
+            format!("{cur_p}|{cur_g}"),
+        );
+        (false, true)
+    }
+}
+
 /// Ensure OAuth client credentials are available in `secrets`, automatically discovering them from
 /// a locally installed Antigravity binary and persisting them into the encrypted local vault when
-/// missing. Never overwrites existing user-configured or environment-provided credentials.
+/// missing (and auto-healing any legacy inverted `personal <-> gcp` auto-discovery pair).
+/// Never overwrites existing user-configured or environment-provided credentials.
 ///
 /// Returns the list of client kinds newly discovered and added.
 pub fn ensure_oauth_clients_available(
@@ -926,6 +996,65 @@ pub fn ensure_oauth_clients_available(
     secrets: &mut SecretStore,
     required_kind: Option<OAuthClientKind>,
 ) -> Vec<OAuthClientKind> {
+    let (p_id_key, p_sec_key) = oauth_id_secret_keys(OAuthClientKind::Personal);
+    let (g_id_key, g_sec_key) = oauth_id_secret_keys(OAuthClientKind::Gcp);
+
+    let mut cached_discovery: Option<DiscoveredOAuthClients> = None;
+
+    if !has_runtime_oauth_env_override()
+        && let (Some(cur_p), Some(cur_g), Some(_), Some(_)) = (
+            secrets
+                .get(p_id_key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            secrets
+                .get(g_id_key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            secrets
+                .get(p_sec_key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            secrets
+                .get(g_sec_key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+    {
+        let expected_marker = format!("{cur_p}|{cur_g}");
+        if secrets
+            .get(OAUTH_DISCOVERY_VERIFIED_PAIR_KEY)
+            .map(str::trim)
+            != Some(expected_marker.as_str())
+        {
+            let disc = discover_local_antigravity_oauth_clients(cfg);
+            let (healed, marker_updated) = heal_inverted_oauth_clients_in_store(secrets, &disc);
+            cached_discovery = Some(disc);
+            if healed || marker_updated {
+                if let Ok(_lock) = acquire_process_lock(paths) {
+                    let mut disk = SecretStore::load_or_default(paths).unwrap_or_default();
+                    if healed {
+                        for key in [p_id_key, p_sec_key, g_id_key, g_sec_key] {
+                            if let Some(val) = secrets.get(key) {
+                                disk.set(key, val);
+                            }
+                        }
+                    }
+                    if let Some(marker) = secrets.get(OAUTH_DISCOVERY_VERIFIED_PAIR_KEY) {
+                        disk.set(OAUTH_DISCOVERY_VERIFIED_PAIR_KEY, marker);
+                    }
+                    let _ = disk.save(paths);
+                }
+                if healed {
+                    app_core::append_runtime_log(
+                        paths,
+                        "INFO healed inverted local Antigravity OAuth client pair in vault",
+                    );
+                }
+            }
+        }
+    }
+
     let already_ready = match required_kind {
         Some(k) => resolve_oauth_client(k, secrets).is_ok(),
         None => {
@@ -937,7 +1066,8 @@ pub fn ensure_oauth_clients_available(
         return Vec::new();
     }
 
-    let discovered = discover_local_antigravity_oauth_clients(cfg);
+    let discovered =
+        cached_discovery.unwrap_or_else(|| discover_local_antigravity_oauth_clients(cfg));
     if discovered.is_empty() {
         return Vec::new();
     }
@@ -962,6 +1092,18 @@ pub fn ensure_oauth_clients_available(
     }
 
     if !newly_added.is_empty() {
+        if let (Some(p_id), Some(g_id)) = (
+            secrets
+                .get(p_id_key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            secrets
+                .get(g_id_key)
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            secrets.set(OAUTH_DISCOVERY_VERIFIED_PAIR_KEY, format!("{p_id}|{g_id}"));
+        }
         // Persist newly discovered OAuth client pairs under process lock without clobbering
         // concurrent changes to other secrets.
         if let Ok(_lock) = acquire_process_lock(paths) {
@@ -972,6 +1114,9 @@ pub fn ensure_oauth_clients_available(
                     disk.set(k_id, cid);
                     disk.set(k_sec, csec);
                 }
+            }
+            if let Some(marker) = secrets.get(OAUTH_DISCOVERY_VERIFIED_PAIR_KEY) {
+                disk.set(OAUTH_DISCOVERY_VERIFIED_PAIR_KEY, marker);
             }
             let _ = disk.save(paths);
         }
@@ -1322,6 +1467,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn heals_legacy_inverted_personal_and_gcp_oauth_pair_without_clobbering_custom_clients() {
+        let p_id = "111122223333-personaltestclientid000001.apps.googleusercontent.com".to_string();
+        let p_sec = synthetic_secret("PersonalSecret0123456789abcd");
+        let g_id = "444455556666-gcptestclientid00000000002.apps.googleusercontent.com".to_string();
+        let g_sec = synthetic_secret("GcpCloudSecret0123456789abcd");
+
+        let discovered = DiscoveredOAuthClients {
+            personal: Some((p_id.clone(), p_sec.clone())),
+            gcp: Some((g_id.clone(), g_sec.clone())),
+            source_path: None,
+        };
+
+        // 1. Legacy inverted auto-discovery store gets healed in-place and stamped verified.
+        let mut inverted = SecretStore::default();
+        inverted.set("oauth:personal:client_id", g_id.clone());
+        inverted.set("oauth:personal:client_secret", g_sec.clone());
+        inverted.set("oauth:gcp:client_id", p_id.clone());
+        inverted.set("oauth:gcp:client_secret", p_sec.clone());
+
+        let (healed, stamped) = heal_inverted_oauth_clients_in_store(&mut inverted, &discovered);
+        assert!(healed);
+        assert!(stamped);
+        assert_eq!(
+            inverted.get("oauth:personal:client_id"),
+            Some(p_id.as_str())
+        );
+        assert_eq!(
+            inverted.get("oauth:personal:client_secret"),
+            Some(p_sec.as_str())
+        );
+        assert_eq!(inverted.get("oauth:gcp:client_id"), Some(g_id.as_str()));
+        assert_eq!(
+            inverted.get("oauth:gcp:client_secret"),
+            Some(g_sec.as_str())
+        );
+        assert_eq!(
+            inverted.get(OAUTH_DISCOVERY_VERIFIED_PAIR_KEY),
+            Some(format!("{p_id}|{g_id}").as_str())
+        );
+
+        // 2. Custom user-configured OAuth clients are never overwritten, only stamped verified.
+        let custom_p = "999900001111-customuseroauthclient00001.apps.googleusercontent.com";
+        let custom_sec = synthetic_secret("CustomUserSecret0123456789ab");
+        let mut custom = SecretStore::default();
+        custom.set("oauth:personal:client_id", custom_p);
+        custom.set("oauth:personal:client_secret", custom_sec.clone());
+        custom.set("oauth:gcp:client_id", g_id.clone());
+        custom.set("oauth:gcp:client_secret", g_sec.clone());
+
+        let (healed_custom, stamped_custom) =
+            heal_inverted_oauth_clients_in_store(&mut custom, &discovered);
+        assert!(!healed_custom);
+        assert!(stamped_custom);
+        assert_eq!(custom.get("oauth:personal:client_id"), Some(custom_p));
+        assert_eq!(
+            custom.get("oauth:personal:client_secret"),
+            Some(custom_sec.as_str())
+        );
     }
 
     #[test]

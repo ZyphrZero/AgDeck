@@ -4,7 +4,8 @@ use crate::oauth::{
 };
 use app_core::{
     AccountQuotaSnapshot, AccountRecord, KeyModelQuotas, ModelQuotaEntry, QuotaAccountStatus,
-    QuotaBucket, QuotaGroup, SecretStore, extract_gemini4_codename, resolve_subscription_tier,
+    QuotaBucket, QuotaGroup, SecretStore, extract_gemini4_codename, is_known_tier,
+    normalize_subscription_tier, resolve_subscription_tier, tier_priority,
 };
 use regex::Regex;
 use serde::Deserialize;
@@ -38,6 +39,10 @@ const LOAD_CODE_ASSIST_ENDPOINTS: [&str; 3] = [
     "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:loadCodeAssist",
     "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
 ];
+
+const AICODE_FETCH_LICENSES_URL: &str = "https://aicode.googleapis.com/v1alpha:fetchLicenses";
+const BUSINESS_AICODE_FETCH_LICENSES_URL: &str =
+    "https://businessaicode.googleapis.com/v1beta:fetchLicenses";
 
 const FETCH_MODELS_ENDPOINTS: [&str; 2] = [
     "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
@@ -146,6 +151,130 @@ impl LoadProjectResponse {
             .find_map(|tier| tier.id.as_deref().or(tier.name.as_deref()))
             .unwrap_or("free-tier");
         (resolve_subscription_tier(Some(raw)), raw.to_owned())
+    }
+
+    fn explicit_paid_subscription(&self) -> Option<(String, String)> {
+        let raw = self
+            .paid_tier
+            .as_ref()
+            .and_then(|tier| tier.id.as_deref().or(tier.name.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let norm = normalize_subscription_tier(raw);
+        (is_known_tier(&norm) && norm != "FREE").then(|| (norm, raw.to_owned()))
+    }
+
+    fn explicit_subscription(&self) -> Option<(String, String)> {
+        let raw = self
+            .paid_tier
+            .iter()
+            .chain(&self.current_tier)
+            .find_map(|tier| tier.id.as_deref().or(tier.name.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        Some((resolve_subscription_tier(Some(raw)), raw.to_owned()))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct FetchLicensesResponse {
+    #[serde(default)]
+    licenses: Vec<AicodeLicense>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AicodeLicense {
+    #[serde(rename = "userTier", alias = "tierId", alias = "subscriptionTier")]
+    user_tier: Option<String>,
+    #[serde(rename = "tierDisplayName")]
+    tier_display_name: Option<String>,
+    #[serde(rename = "projectId")]
+    project_id: Option<String>,
+}
+
+fn parse_fetch_licenses_tier(body: &str) -> Option<(String, String, Option<String>)> {
+    let parsed = serde_json::from_str::<FetchLicensesResponse>(body).ok()?;
+    let mut best: Option<(String, String, Option<String>)> = None;
+
+    for lic in parsed.licenses {
+        let ut = lic
+            .user_tier
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let dn = lic
+            .tier_display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (norm, raw) = if let Some(u) = ut
+            && is_known_tier(&normalize_subscription_tier(u))
+        {
+            (normalize_subscription_tier(u), u.to_string())
+        } else if let Some(d) = dn
+            && is_known_tier(&normalize_subscription_tier(d))
+        {
+            (normalize_subscription_tier(d), ut.unwrap_or(d).to_string())
+        } else if let Some(fallback_raw) = ut.or(dn) {
+            (
+                resolve_subscription_tier(Some(fallback_raw)),
+                fallback_raw.to_string(),
+            )
+        } else {
+            continue;
+        };
+
+        let pid = lic
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let replace = match &best {
+            None => true,
+            Some((cur_norm, _, cur_pid)) => {
+                let new_prio = tier_priority(Some(&norm));
+                let cur_prio = tier_priority(Some(cur_norm));
+                new_prio < cur_prio || (new_prio == cur_prio && cur_pid.is_none() && pid.is_some())
+            }
+        };
+        if replace {
+            best = Some((norm, raw, pid));
+        }
+    }
+    best
+}
+
+fn combine_project_and_tier(
+    lca: Option<&LoadProjectResponse>,
+    license: Option<(String, String, Option<String>)>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let lca_pid = lca
+        .and_then(|d| d.project_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let lic_pid = license.as_ref().and_then(|(_, _, p)| p.clone());
+    let project_id = lca_pid.or(lic_pid);
+
+    match (lca, license) {
+        (Some(lca_data), Some((lic_tier, lic_raw, _))) => {
+            if let Some((lca_tier, lca_raw)) = lca_data.explicit_subscription()
+                && tier_priority(Some(&lca_tier)) <= tier_priority(Some(&lic_tier))
+            {
+                (project_id, Some(lca_tier), Some(lca_raw))
+            } else {
+                (project_id, Some(lic_tier), Some(lic_raw))
+            }
+        }
+        (Some(lca_data), None) => {
+            let (tier, raw) = lca_data.subscription();
+            (project_id, Some(tier), Some(raw))
+        }
+        (None, Some((lic_tier, lic_raw, _))) => (project_id, Some(lic_tier), Some(lic_raw)),
+        (None, None) => (None, None, None),
     }
 }
 
@@ -424,23 +553,97 @@ fn parse_summary_bucket(b: QuotaSummaryBucket, observed_at_ms: i64) -> Option<Qu
     })
 }
 
-/// Authoritatively resolve `(project_id, normalized_tier, raw_tier)` via `v1internal:loadCodeAssist`.
-pub fn resolve_project_and_tier_via_proxy(
+fn fetch_single_license_endpoint(
+    agent: &ureq::Agent,
+    ep: &'static str,
     access_token: &str,
-    proxy_url: &str,
-    hub_ua_override: &str,
+    hub_ua: &str,
+) -> Option<(String, String, Option<String>)> {
+    let now = Instant::now();
+    let is_cooling = failure_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ep)
+        .is_some_and(|t| now.duration_since(*t) < Duration::from_secs(ENDPOINT_COOLDOWN_SECS));
+    if is_cooling {
+        return None;
+    }
+
+    match agent
+        .get(ep)
+        .header("Authorization", &format!("Bearer {access_token}"))
+        .header("User-Agent", hub_ua)
+        .call()
+    {
+        Ok(mut resp) => {
+            let status = resp.status().as_u16();
+            if (200..300).contains(&status) {
+                mark_endpoint_success(ep);
+                let body = resp.body_mut().read_to_string().ok()?;
+                parse_fetch_licenses_tier(&body)
+            } else {
+                if status == 429 || status >= 500 {
+                    mark_endpoint_failure(ep);
+                }
+                None
+            }
+        }
+        Err(_) => {
+            mark_endpoint_failure(ep);
+            None
+        }
+    }
+}
+
+fn fetch_aicode_license_tier(
+    agent: &ureq::Agent,
+    access_token: &str,
+    hub_ua: &str,
+) -> Option<(String, String, Option<String>)> {
+    let consumer =
+        fetch_single_license_endpoint(agent, AICODE_FETCH_LICENSES_URL, access_token, hub_ua);
+    if let Some((ref tier, _, _)) = consumer
+        && tier != "FREE"
+    {
+        return consumer;
+    }
+    let business = fetch_single_license_endpoint(
+        agent,
+        BUSINESS_AICODE_FETCH_LICENSES_URL,
+        access_token,
+        hub_ua,
+    );
+    match (consumer, business) {
+        (Some(c), Some(b)) => {
+            if tier_priority(Some(&b.0)) < tier_priority(Some(&c.0))
+                || (tier_priority(Some(&b.0)) == tier_priority(Some(&c.0))
+                    && c.2.is_none()
+                    && b.2.is_some())
+            {
+                Some(b)
+            } else {
+                Some(c)
+            }
+        }
+        (Some(c), None) => Some(c),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn resolve_project_and_tier_with_agent(
+    agent: &ureq::Agent,
+    access_token: &str,
+    hub_ua: &str,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let Ok(agent) = build_proxy_agent(proxy_url, 15) else {
-        return (None, None, None);
-    };
-    let hub_ua = resolve_hub_user_agent(hub_ua_override);
     let payload = json!({"metadata": {"ideType": "ANTIGRAVITY"}});
+    let mut lca_data: Option<LoadProjectResponse> = None;
 
     for ep in ordered_endpoints(&LOAD_CODE_ASSIST_ENDPOINTS) {
         let res = agent
             .post(ep)
             .header("Authorization", &format!("Bearer {access_token}"))
-            .header("User-Agent", &hub_ua)
+            .header("User-Agent", hub_ua)
             .send_json(&payload);
 
         match res {
@@ -451,8 +654,17 @@ pub fn resolve_project_and_tier_via_proxy(
                         && let Ok(data) = serde_json::from_str::<LoadProjectResponse>(&body)
                     {
                         mark_endpoint_success(ep);
-                        let (tier, raw) = data.subscription();
-                        return (data.project_id, Some(tier), Some(raw));
+                        if let Some((tier, raw)) = data.explicit_paid_subscription() {
+                            let pid = data
+                                .project_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            return (pid, Some(tier), Some(raw));
+                        }
+                        lca_data = Some(data);
+                        break;
                     }
                 } else if status == 429 || status >= 500 {
                     mark_endpoint_failure(ep);
@@ -463,7 +675,23 @@ pub fn resolve_project_and_tier_via_proxy(
             }
         }
     }
-    (None, None, None)
+
+    let license_tier = fetch_aicode_license_tier(agent, access_token, hub_ua);
+    combine_project_and_tier(lca_data.as_ref(), license_tier)
+}
+
+/// Authoritatively resolve `(project_id, normalized_tier, raw_tier)` via `v1internal:loadCodeAssist`
+/// and Antigravity 2.x `aicode` / `businessaicode` `fetchLicenses`.
+pub fn resolve_project_and_tier_via_proxy(
+    access_token: &str,
+    proxy_url: &str,
+    hub_ua_override: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(agent) = build_proxy_agent(proxy_url, 15) else {
+        return (None, None, None);
+    };
+    let hub_ua = resolve_hub_user_agent(hub_ua_override);
+    resolve_project_and_tier_with_agent(&agent, access_token, &hub_ua)
 }
 
 enum SummaryFetchOutcome {
@@ -738,9 +966,9 @@ pub fn fetch_account_quota_via_proxy(
     };
     let hub_ua = resolve_hub_user_agent(hub_ua_override);
 
-    // 2. Authoritative loadCodeAssist for project_id & subscription tier
+    // 2. Authoritative loadCodeAssist + aicode:fetchLicenses for project_id & subscription tier
     let (fresh_pid, fresh_tier, fresh_raw_tier) =
-        resolve_project_and_tier_via_proxy(&acc.access_token, proxy_url, hub_ua_override);
+        resolve_project_and_tier_with_agent(&agent, &acc.access_token, &hub_ua);
     if let Some(ref pid) = fresh_pid
         && acc.project_id.as_deref() != Some(pid.as_str())
     {
@@ -1179,6 +1407,87 @@ mod tests {
         assert_eq!(
             ultra.subscription(),
             ("ULTRA".into(), "g1-ultra-tier".into())
+        );
+        assert_eq!(
+            ultra.explicit_paid_subscription(),
+            Some(("ULTRA".into(), "g1-ultra-tier".into()))
+        );
+    }
+
+    #[test]
+    fn unified_login_resolves_ultra_from_aicode_fetch_licenses_when_load_code_assist_omits_paid_tier()
+     {
+        // Exact upstream payload shape when Antigravity 2.x Unified Google Login is used:
+        // `loadCodeAssist` omits `paidTier` and `currentTier` with `GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT`,
+        // while `aicode.googleapis.com/v1alpha:fetchLicenses` returns `g1-ultra-tier`.
+        let unified_lca: LoadProjectResponse = serde_json::from_value(json!({
+            "allowedTiers": [{"id": "standard-tier", "isDefault": true, "usesGcpTos": true}],
+            "ineligibleTiers": [{
+                "reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT",
+                "tierId": "free-tier"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(unified_lca.explicit_paid_subscription(), None);
+        assert_eq!(unified_lca.explicit_subscription(), None);
+
+        let fetch_licenses_body = r#"{
+            "licenses": [
+                {
+                    "userTier": "g1-ultra-tier",
+                    "tierDisplayName": "Google AI Ultra",
+                    "upgradeSubscription": {
+                        "text": "You are subscribed to the best Google AI plan."
+                    }
+                }
+            ]
+        }"#;
+        let parsed_lic = parse_fetch_licenses_tier(fetch_licenses_body);
+        assert_eq!(
+            parsed_lic,
+            Some(("ULTRA".into(), "g1-ultra-tier".into(), None))
+        );
+
+        let combined = combine_project_and_tier(Some(&unified_lca), parsed_lic);
+        assert_eq!(
+            combined,
+            (None, Some("ULTRA".into()), Some("g1-ultra-tier".into()))
+        );
+
+        // Business / Enterprise license with projectId populates missing project_id and ENTERPRISE tier.
+        let biz_lic = parse_fetch_licenses_tier(
+            r#"{"licenses":[{"userTier":"enterprise-tier","tierDisplayName":"Gemini Code Assist Enterprise","projectId":"corp-ai-prod"}]}"#,
+        );
+        assert_eq!(
+            combine_project_and_tier(Some(&unified_lca), biz_lic),
+            (
+                Some("corp-ai-prod".into()),
+                Some("ENTERPRISE".into()),
+                Some("enterprise-tier".into())
+            )
+        );
+
+        // Legacy GCP account with explicit `currentTier: standard-tier` is not downgraded by a consumer `free-tier` license.
+        let gcp_lca: LoadProjectResponse = serde_json::from_value(json!({
+            "cloudaicompanionProject": "gcp-work-123",
+            "currentTier": {"id": "standard-tier"}
+        }))
+        .unwrap();
+        let free_lic = parse_fetch_licenses_tier(r#"{"licenses":[{"userTier":"free-tier"}]}"#);
+        assert_eq!(
+            combine_project_and_tier(Some(&gcp_lca), free_lic),
+            (
+                Some("gcp-work-123".into()),
+                Some("ENTERPRISE".into()),
+                Some("standard-tier".into())
+            )
+        );
+
+        // Empty `licenses` falls back cleanly to `LoadProjectResponse::subscription()`.
+        assert_eq!(parse_fetch_licenses_tier(r#"{"licenses":[]}"#), None);
+        assert_eq!(
+            combine_project_and_tier(Some(&unified_lca), None),
+            (None, Some("FREE".into()), Some("free-tier".into()))
         );
     }
 
