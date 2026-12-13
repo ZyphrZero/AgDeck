@@ -31,6 +31,7 @@ use std::io::{IsTerminal, Write};
 struct UnifiedStatus {
     proxy: proxy_core::ProxyLiveSnapshot,
     active_keyring_email: Option<String>,
+    current_account_id: Option<u32>,
     accounts_count: usize,
     patch_targets: Vec<patcher_core::TargetInspection>,
     update: Option<runtime_core::UpdateCheckCache>,
@@ -386,9 +387,8 @@ fn main() -> Result<()> {
         } => {
             let proxy = proxy_core::sample_live_status(&paths, &config, &secrets, remote);
             let active_keyring_email = account_core::read_active_email();
-            let accounts_count = account_core::load_vault(&paths)
-                .map(|s| s.accounts.len())
-                .unwrap_or(0);
+            let store = account_core::load_vault(&paths)?;
+            let accounts_count = store.accounts.len();
             let mut cache = PatchCache::load_or_default(&paths.patch_cache_file());
             let overrides = target_patch_overrides(&config);
             let patch_targets = cache.inspect_all(&overrides, refresh_patch);
@@ -398,6 +398,7 @@ fn main() -> Result<()> {
             let status = UnifiedStatus {
                 proxy,
                 active_keyring_email,
+                current_account_id: store.current_account_id,
                 accounts_count,
                 patch_targets,
                 update,
@@ -433,8 +434,11 @@ fn main() -> Result<()> {
                         status.proxy.direct_ip
                     );
                 }
+                if let Some(current) = store.current_account() {
+                    println!("AgDeck  : #{} {}", current.index, current.email);
+                }
                 println!(
-                    "Account : {} (vault={} accounts)",
+                    "Keyring : {} (vault={} accounts)",
                     status.active_keyring_email.as_deref().unwrap_or("(empty)"),
                     status.accounts_count
                 );
@@ -537,7 +541,7 @@ fn main() -> Result<()> {
                 let st = runtime_core::inspect_tray_status(&paths);
                 emit(&st, cli.json, |s| {
                     println!(
-                        "[OK] Windows sign-in tray autostart -> {}",
+                        "[OK] Sign-in tray autostart -> {}",
                         if s.autostart_enabled { "ON" } else { "OFF" }
                     );
                 })?;
@@ -1138,14 +1142,19 @@ fn main() -> Result<()> {
                 #[derive(Serialize)]
                 struct AccountListJson {
                     version: u32,
+                    current_account_id: Option<u32>,
                     accounts: Vec<AccountListEntryJson>,
                 }
                 let store = account_core::load_vault(&paths)?;
                 let cache = QuotaCacheFile::load_or_default(&paths);
-                let active = account_core::read_active_email();
+                let active = store
+                    .current_account()
+                    .map(|account| account.email.clone())
+                    .or_else(account_core::read_active_email);
                 let now_ts = chrono::Utc::now().timestamp();
                 let payload = AccountListJson {
                     version: store.version,
+                    current_account_id: store.current_account_id,
                     accounts: store
                         .accounts
                         .iter()
@@ -1218,7 +1227,7 @@ fn main() -> Result<()> {
                 };
                 let missing_refresh = saved.refresh_token.is_none();
                 let quota_snap =
-                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email).ok();
+                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email);
                 append_runtime_log(
                     &paths,
                     &format!("account capture -> #{} {}", saved.index, saved.email),
@@ -1229,10 +1238,7 @@ fn main() -> Result<()> {
                         "[OK] Captured active account #{} {} into DPAPI vault",
                         v.index, v.email
                     );
-                    if let Some(q) = &quota_snap {
-                        let now_ts = chrono::Utc::now().timestamp();
-                        println!("     Quota: {}", q.dual_window_summary(false, now_ts));
-                    }
+                    print_initial_quota(&quota_snap);
                     if missing_refresh {
                         eprintln!(
                             "[WARN] Captured entry has no refresh_token; offline switching requires OAuth re-login."
@@ -1277,10 +1283,18 @@ fn main() -> Result<()> {
                     for l in &r.logs {
                         println!("  {l}");
                     }
-                    if let Some(q) = &r.quota_summary {
-                        println!("[OK] Switched to #{} {}  ({q})", r.account_index, r.email);
+                    let note = r
+                        .quota_summary
+                        .as_ref()
+                        .map(|summary| format!("  ({summary})"))
+                        .unwrap_or_default();
+                    if cfg!(target_os = "macos") {
+                        println!(
+                            "[OK] Local account updated to #{} {}{note}. Check the signed-in account in Antigravity.",
+                            r.account_index, r.email
+                        );
                     } else {
-                        println!("[OK] Switched to #{} {}", r.account_index, r.email);
+                        println!("[OK] Switched to #{} {}{note}", r.account_index, r.email);
                     }
                 })?;
             }
@@ -1351,9 +1365,8 @@ fn main() -> Result<()> {
                     account_core::save_vault(&paths, &store)?;
                     saved
                 };
-                let missing_refresh = saved.refresh_token.is_none();
                 let quota_snap =
-                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email).ok();
+                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email);
                 append_runtime_log(
                     &paths,
                     &format!("account login -> #{} {}", saved.index, saved.email),
@@ -1364,15 +1377,7 @@ fn main() -> Result<()> {
                         "[OK] Saved account #{} {} into encrypted local vault",
                         r.index, r.email
                     );
-                    if let Some(q) = &quota_snap {
-                        let now_ts = chrono::Utc::now().timestamp();
-                        println!("     Quota: {}", q.dual_window_summary(false, now_ts));
-                    }
-                    if missing_refresh {
-                        eprintln!(
-                            "[WARN] Account still has no refresh_token; re-authorize with consent if offline switching is needed."
-                        );
-                    }
+                    print_initial_quota(&quota_snap);
                 })?;
             }
             AccountCmd::ImportToken {
@@ -1420,7 +1425,7 @@ fn main() -> Result<()> {
                     saved
                 };
                 let quota_snap =
-                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email).ok();
+                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email);
                 append_runtime_log(
                     &paths,
                     &format!("account import-token -> #{} {}", saved.index, saved.email),
@@ -1433,10 +1438,7 @@ fn main() -> Result<()> {
                         r.email,
                         r.client_kind.as_str()
                     );
-                    if let Some(q) = &quota_snap {
-                        let now_ts = chrono::Utc::now().timestamp();
-                        println!("     Quota: {}", q.dual_window_summary(false, now_ts));
-                    }
+                    print_initial_quota(&quota_snap);
                 })?;
             }
             AccountCmd::Quota {
@@ -1711,7 +1713,7 @@ fn main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!(e))?
                     .context("Account not found")?
                     .clone();
-                store.accounts.retain(|a| a.index != hit.index);
+                store.remove_account(hit.index);
                 account_core::save_vault(&paths, &store)?;
                 let mut cache = QuotaCacheFile::load_or_default(&paths);
                 if cache.remove(&hit.email) {
@@ -2067,6 +2069,16 @@ fn format_ascii_bar(pct: i32, width: usize) -> String {
     format!("[{}{}]", "#".repeat(filled), "-".repeat(empty))
 }
 
+fn print_initial_quota(result: &runtime_core::Result<AccountQuotaSnapshot>) {
+    match result {
+        Ok(snapshot) => {
+            let summary = snapshot.dual_window_summary(false, chrono::Utc::now().timestamp());
+            println!("     Quota: {summary}");
+        }
+        Err(error) => eprintln!("[WARN] Account saved. Quota lookup failed: {error}"),
+    }
+}
+
 fn print_quota_snapshot_detail(snap: &AccountQuotaSnapshot) {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let now_ts = now_ms / 1000;
@@ -2118,7 +2130,7 @@ fn print_quota_snapshot_detail(snap: &AccountQuotaSnapshot) {
 
     let pools = snap.pool_window_summaries(now_ts, false);
     if pools.is_empty() {
-        println!("Pools  : (no dual-window buckets reported)");
+        println!("Pools  : {}", snap.compact_summary(false, now_ts));
     } else {
         for pool in &pools {
             println!("Pool   : {}", pool.pool_name);

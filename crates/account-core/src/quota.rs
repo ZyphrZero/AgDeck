@@ -4,8 +4,7 @@ use crate::oauth::{
 };
 use app_core::{
     AccountQuotaSnapshot, AccountRecord, KeyModelQuotas, ModelQuotaEntry, QuotaAccountStatus,
-    QuotaBucket, QuotaGroup, SecretStore, extract_gemini4_codename, is_known_tier,
-    normalize_subscription_tier, resolve_subscription_tier,
+    QuotaBucket, QuotaGroup, SecretStore, extract_gemini4_codename, resolve_subscription_tier,
 };
 use regex::Regex;
 use serde::Deserialize;
@@ -128,10 +127,26 @@ struct LoadProjectResponse {
 
 #[derive(Debug, Deserialize)]
 struct TierInfo {
-    #[serde(rename = "isDefault")]
     is_default: Option<bool>,
     id: Option<String>,
     name: Option<String>,
+}
+
+impl LoadProjectResponse {
+    fn subscription(&self) -> (String, String) {
+        let default_tier =
+            self.allowed_tiers.iter().flatten().find(|tier| {
+                tier.id.as_deref() == Some("free-tier") || tier.is_default == Some(true)
+            });
+        let raw = self
+            .paid_tier
+            .iter()
+            .chain(&self.current_tier)
+            .chain(default_tier)
+            .find_map(|tier| tier.id.as_deref().or(tier.name.as_deref()))
+            .unwrap_or("free-tier");
+        (resolve_subscription_tier(Some(raw)), raw.to_owned())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -432,44 +447,15 @@ pub fn resolve_project_and_tier_via_proxy(
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 if (200..300).contains(&status) {
-                    mark_endpoint_success(ep);
                     if let Ok(body) = resp.body_mut().read_to_string()
                         && let Ok(data) = serde_json::from_str::<LoadProjectResponse>(&body)
                     {
-                        let raw_tier = data
-                            .paid_tier
-                            .as_ref()
-                            .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                            .or_else(|| {
-                                data.current_tier
-                                    .as_ref()
-                                    .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                            })
-                            .or_else(|| {
-                                data.allowed_tiers.as_ref().and_then(|allowed| {
-                                    allowed
-                                        .iter()
-                                        .find(|t| {
-                                            t.id.as_deref() == Some("free-tier")
-                                                || t.is_default == Some(true)
-                                        })
-                                        .and_then(|t| t.id.clone().or_else(|| t.name.clone()))
-                                })
-                            })
-                            .unwrap_or_else(|| "free-tier".to_string());
-
-                        let normalized = normalize_subscription_tier(&raw_tier);
-                        let subscription_tier = if is_known_tier(&normalized) {
-                            Some(normalized)
-                        } else {
-                            Some("FREE".to_string())
-                        };
-                        return (data.project_id, subscription_tier, Some(raw_tier));
+                        mark_endpoint_success(ep);
+                        let (tier, raw) = data.subscription();
+                        return (data.project_id, Some(tier), Some(raw));
                     }
-                } else {
-                    if status == 429 || status >= 500 {
-                        mark_endpoint_failure(ep);
-                    }
+                } else if status == 429 || status >= 500 {
+                    mark_endpoint_failure(ep);
                 }
             }
             Err(_) => {
@@ -683,6 +669,7 @@ pub fn fetch_account_quota_via_proxy(
     let now_ms = chrono::Utc::now().timestamp_millis();
     let now_ts = now_ms / 1000;
     let mut mutated = false;
+    let existing = existing.filter(|snapshot| snapshot.email.eq_ignore_ascii_case(&acc.email));
 
     // 1. Ensure fresh access_token strictly via proxy
     match ensure_fresh_token_via_proxy(acc, secrets, proxy_url) {
@@ -761,10 +748,10 @@ pub fn fetch_account_quota_via_proxy(
         mutated = true;
     }
     let project_id = fresh_pid.or_else(|| acc.project_id.clone());
-    let subscription_tier = fresh_tier
-        .or_else(|| existing.and_then(|e| e.subscription_tier.clone()))
-        .map(|t| resolve_subscription_tier(Some(&t)));
-    let raw_tier = fresh_raw_tier.or_else(|| existing.and_then(|e| e.raw_tier.clone()));
+    let subscription_tier =
+        fresh_tier.or_else(|| existing.and_then(|snapshot| snapshot.subscription_tier.clone()));
+    let raw_tier =
+        fresh_raw_tier.or_else(|| existing.and_then(|snapshot| snapshot.raw_tier.clone()));
 
     // 3. fetchAvailableModels (Daily -> Sandbox)
     let payload = match project_id.as_deref() {
@@ -855,9 +842,9 @@ pub fn fetch_account_quota_via_proxy(
             },
             now_ms,
         );
-        if snap.subscription_tier.is_none() {
-            snap.subscription_tier = subscription_tier;
-        }
+        snap.subscription_tier = subscription_tier;
+        snap.raw_tier = raw_tier;
+        snap.project_id = project_id;
         return (snap, mutated);
     };
 
@@ -915,6 +902,13 @@ pub fn fetch_account_quota_via_proxy(
     }
 
     let mut model_entries = Vec::new();
+    let model_buckets: HashMap<_, _> = groups
+        .iter()
+        .filter(|group| group.is_model_breakdown())
+        .flat_map(|group| &group.buckets)
+        .filter(|bucket| !bucket.is_expired(now_ts))
+        .map(|bucket| (bucket.bucket_id.trim().to_ascii_lowercase(), bucket))
+        .collect();
     for (name, info) in models_resp.models {
         let nl = name.trim().to_ascii_lowercase();
         if info.disabled == Some(true)
@@ -927,11 +921,14 @@ pub fn fetch_account_quota_via_proxy(
         if !supported_ids.is_empty() && !supported_ids.contains(&nl) {
             continue;
         }
-        let model_pct = parse_model_quota_pct(info.quota_info.as_ref());
+        let bucket = model_buckets.get(&nl);
+        let model_pct = parse_model_quota_pct(info.quota_info.as_ref())
+            .or_else(|| bucket.map(|entry| entry.percentage()));
         let model_reset = info
             .quota_info
             .as_ref()
             .and_then(|q| q.reset_time.clone())
+            .or_else(|| bucket.map(|entry| entry.reset_time.clone()))
             .filter(|s| !s.trim().is_empty());
 
         // Match group percentage
@@ -960,7 +957,7 @@ pub fn fetch_account_quota_via_proxy(
             }
             (Some(m), None) => (m, model_reset.unwrap_or_default()),
             (None, Some(g)) => (g, group_reset.unwrap_or_default()),
-            (None, None) => (100, String::new()),
+            (None, None) => continue,
         };
 
         model_entries.push(ModelQuotaEntry {
@@ -984,7 +981,7 @@ pub fn fetch_account_quota_via_proxy(
     let mut key_models = extract_key_model_quotas(&model_entries);
     // Align key_models headline with authoritative dual-window groups.
     for g in &groups {
-        if g.dedicated_g4_codename(&known_g4_codenames).is_some() {
+        if g.is_model_breakdown() || g.dedicated_g4_codename(&known_g4_codenames).is_some() {
             continue;
         }
         if let Some(pct) = g.effective_percentage(now_ts) {
@@ -1010,7 +1007,7 @@ pub fn fetch_account_quota_via_proxy(
     (
         AccountQuotaSnapshot {
             email: acc.email.clone(),
-            subscription_tier: subscription_tier.or_else(|| Some("FREE".to_string())),
+            subscription_tier,
             raw_tier,
             project_id,
             groups,
@@ -1029,22 +1026,20 @@ fn match_group_for_model<'a>(
     name_lower: &str,
     known_codenames: &[String],
 ) -> Option<&'a QuotaGroup> {
+    let mut pools = groups.iter().filter(|group| !group.is_model_breakdown());
     let g4 = extract_gemini4_codename(name_lower);
     if g4.is_none() && (name_lower.starts_with("claude") || name_lower.starts_with("gpt")) {
-        return groups
-            .iter()
+        return pools
             .find(|g| g.dedicated_g4_codename(known_codenames).is_none() && g.is_third_party());
     }
     if let Some(ref code) = g4
-        && let Some(specific) = groups
-            .iter()
+        && let Some(specific) = pools
+            .clone()
             .find(|g| g.dedicated_g4_codename(known_codenames).as_deref() == Some(code.as_str()))
     {
         return Some(specific);
     }
-    groups
-        .iter()
-        .find(|g| !g.is_third_party() && g.dedicated_g4_codename(known_codenames).is_none())
+    pools.find(|g| !g.is_third_party() && g.dedicated_g4_codename(known_codenames).is_none())
 }
 
 /// Pure classifier for data-plane `generateContent` ban probe responses.
@@ -1162,6 +1157,30 @@ pub fn probe_account_ban_via_proxy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_offer_is_not_a_paid_subscription() {
+        let response: LoadProjectResponse = serde_json::from_value(json!({
+            "allowedTiers": [{"id": "standard-tier", "isDefault": true}],
+            "ineligibleTiers": [{"reasonCode": "GOOGLE_TOS_NOT_SUPPORTED_BY_CLIENT"}]
+        }))
+        .unwrap();
+        assert_eq!(response.subscription(), ("FREE".into(), "free-tier".into()));
+    }
+
+    #[test]
+    fn load_project_distinguishes_paid_ultra_from_an_offered_tier() {
+        let ultra: LoadProjectResponse = serde_json::from_value(json!({
+            "paidTier": {"id": "g1-ultra-tier"},
+            "currentTier": {"id": "standard-tier"},
+            "ineligibleTiers": [{"reasonCode": "OTHER_TIER"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            ultra.subscription(),
+            ("ULTRA".into(), "g1-ultra-tier".into())
+        );
+    }
 
     #[test]
     fn proto3_omitted_remaining_fraction_recovers_zero_percent() {

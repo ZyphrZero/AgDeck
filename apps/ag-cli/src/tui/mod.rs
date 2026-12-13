@@ -48,6 +48,7 @@ enum BgMessage {
         probe_remote: bool,
         snap: Box<ProxyLiveSnapshot>,
         email: Option<String>,
+        accounts: Box<account_core::Result<app_core::AccountStore>>,
         powertools: PowertoolsStatus,
         tray_status: TrayStatus,
         quotas: QuotaCacheFile,
@@ -150,14 +151,12 @@ pub fn run_tui(
             Ok(TrayStartOutcome::Started) => {
                 state.tray_status.running = true;
                 state.tray_status.running_outdated = false;
-                state.push_log("[OK] Auto-started Windows system tray icon");
+                state.push_log("[OK] Auto-started system tray icon");
             }
             Ok(TrayStartOutcome::ReplacedOutdated) => {
                 state.tray_status.running = true;
                 state.tray_status.running_outdated = false;
-                state.push_log(
-                    "[OK] Auto-replaced outdated Windows system tray icon with current build",
-                );
+                state.push_log("[OK] Auto-replaced outdated system tray icon with current build");
             }
             Ok(TrayStartOutcome::AlreadyUpToDate) => {
                 state.tray_status = inspect_tray_status(&state.paths);
@@ -227,6 +226,7 @@ fn event_loop(
                     probe_remote,
                     snap,
                     email,
+                    accounts,
                     powertools,
                     tray_status,
                     quotas,
@@ -251,10 +251,12 @@ fn event_loop(
                             }
                         }
                         st.live_proxy = next_snap;
-                        st.active_keyring_email = email;
+                        match *accounts {
+                            Ok(store) => st.update_account_status(Some(store), email, quotas),
+                            Err(error) => st.status_banner = format!("[ERR] {error}"),
+                        }
                         st.powertools = Some(powertools);
                         st.tray_status = tray_status;
-                        st.quotas = quotas;
                         if let Some(info) = update_info {
                             st.update_info = Some(*info);
                         }
@@ -271,7 +273,7 @@ fn event_loop(
                     }
                 }
                 BgMessage::QuotaUpdated { cache, log_line } => {
-                    st.quotas = cache;
+                    st.update_account_status(None, st.active_keyring_email.clone(), cache);
                     if let Some(line) = log_line {
                         st.push_log(line);
                     }
@@ -449,13 +451,16 @@ fn event_loop(
                         if let Ok(s) = SecretStore::load_or_default(&st.paths) {
                             st.secrets = s;
                         }
-                        if let Ok(v) = account_core::load_vault(&st.paths) {
-                            st.accounts = v;
+                        match account_core::load_vault(&st.paths) {
+                            Ok(store) => st.update_account_status(
+                                Some(store),
+                                account_core::read_active_email(),
+                                QuotaCacheFile::load_or_default(&st.paths),
+                            ),
+                            Err(error) => st.status_banner = format!("[ERR] {error}"),
                         }
-                        st.quotas = QuotaCacheFile::load_or_default(&st.paths);
                         st.device_baseline_exists =
                             account_core::load_device_baseline(&st.paths).is_some();
-                        st.active_keyring_email = account_core::read_active_email();
                         st.app_shortcut = runtime_core::inspect_shortcut(LaunchTarget::App).ok();
                         st.ide_shortcut = runtime_core::inspect_shortcut(LaunchTarget::Ide).ok();
                         st.clamp_selections();
@@ -661,6 +666,7 @@ fn request_status_refresh(
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let snap = sample_live_status(&paths, &cfg, &sec, probe_remote);
             let email = account_core::read_active_email();
+            let accounts = account_core::load_vault(&paths);
             let proxy_url = format!("http://127.0.0.1:{}", snap.client.mixed_port);
             let powertools = runtime_core::inspect_powertools_proxy(
                 &proxy_url,
@@ -670,15 +676,24 @@ fn request_status_refresh(
             let tray_status = inspect_tray_status(&paths);
             let quotas = QuotaCacheFile::load_or_default(&paths);
             let update_info = runtime_core::UpdateCheckCache::load_cached(&paths).map(Box::new);
-            (snap, email, powertools, tray_status, quotas, update_info)
+            (
+                snap,
+                email,
+                accounts,
+                powertools,
+                tray_status,
+                quotas,
+                update_info,
+            )
         }));
         drop(_reset);
-        if let Ok((snap, email, powertools, tray_status, quotas, update_info)) = res {
+        if let Ok((snap, email, accounts, powertools, tray_status, quotas, update_info)) = res {
             let _ = tx.send(BgMessage::StatusRefresh {
                 poll_gen,
                 probe_remote,
                 snap: Box::new(snap),
                 email,
+                accounts: Box::new(accounts),
                 powertools,
                 tray_status,
                 quotas,
@@ -2485,6 +2500,37 @@ fn handle_oauth_wait_key(st: &mut TuiState, key: KeyEvent, mut wait: OAuthLoginW
     }
 }
 
+fn initial_quota_note(
+    result: runtime_core::Result<app_core::AccountQuotaSnapshot>,
+    logs: &mut Vec<String>,
+    is_zh: bool,
+) -> String {
+    match result {
+        Ok(snapshot) => {
+            let summary = snapshot.dual_window_summary(is_zh, chrono::Utc::now().timestamp());
+            let level = if matches!(snapshot.status, app_core::QuotaAccountStatus::Healthy) {
+                "OK"
+            } else {
+                "WARN"
+            };
+            logs.push(format!(
+                "[{level}] Initial quota for {}: {summary}",
+                snapshot.email
+            ));
+            format!(" ({summary})")
+        }
+        Err(error) => {
+            logs.push(format!("[WARN] Initial quota failed: {error}"));
+            if is_zh {
+                "（额度查询失败）"
+            } else {
+                " (quota unavailable)"
+            }
+            .into()
+        }
+    }
+}
+
 fn start_interactive_oauth_login(st: &mut TuiState, kind: OAuthClientKind, tx: &Sender<BgMessage>) {
     let is_zh = st.is_zh();
     let verified_port = match verify_fail_closed_gate(&st.paths, &st.config) {
@@ -2610,25 +2656,16 @@ fn start_interactive_oauth_login(st: &mut TuiState, kind: OAuthClientKind, tx: &
                         "[OK] Saved account #{} ({}) into DPAPI vault",
                         saved.index, saved.email
                     ));
-                    if saved.refresh_token.is_none() {
-                        logs.push("[WARN] 本次授权未返回 refresh_token".into());
-                    }
-                    let q_note = match refresh_single_account_quota(
-                        &paths,
-                        &cfg_snapshot,
-                        &sec_snapshot,
-                        &saved.email,
-                    ) {
-                        Ok(snap) => {
-                            let s = snap.dual_window_summary(is_zh, chrono::Utc::now().timestamp());
-                            logs.push(format!("[OK] Initial quota for {}: {s}", saved.email));
-                            format!(" ({s})")
-                        }
-                        Err(e) => {
-                            logs.push(format!("[WARN] Initial quota skipped: {e}"));
-                            String::new()
-                        }
-                    };
+                    let q_note = initial_quota_note(
+                        refresh_single_account_quota(
+                            &paths,
+                            &cfg_snapshot,
+                            &sec_snapshot,
+                            &saved.email,
+                        ),
+                        &mut logs,
+                        is_zh,
+                    );
                     Ok(if is_zh {
                         format!("[OK] 已登录并保存 {}{q_note}", saved.email)
                     } else {
@@ -2909,26 +2946,16 @@ fn submit_input_modal(
                                 saved.email,
                                 saved.client_kind.as_str()
                             ));
-                            let q_note = match refresh_single_account_quota(
-                                &paths,
-                                &cfg_snapshot,
-                                &sec_snapshot,
-                                &saved.email,
-                            ) {
-                                Ok(snap) => {
-                                    let s = snap
-                                        .dual_window_summary(is_zh, chrono::Utc::now().timestamp());
-                                    logs.push(format!(
-                                        "[OK] Initial quota for {}: {s}",
-                                        saved.email
-                                    ));
-                                    format!(" ({s})")
-                                }
-                                Err(e) => {
-                                    logs.push(format!("[WARN] Initial quota skipped: {e}"));
-                                    String::new()
-                                }
-                            };
+                            let q_note = initial_quota_note(
+                                refresh_single_account_quota(
+                                    &paths,
+                                    &cfg_snapshot,
+                                    &sec_snapshot,
+                                    &saved.email,
+                                ),
+                                &mut logs,
+                                is_zh,
+                            );
                             Ok(if is_zh {
                                 format!("[OK] 已导入账号 {}{q_note}", saved.email)
                             } else {
@@ -3060,9 +3087,9 @@ fn dispatch_command(
                         st.tray_status.running = true;
                         st.tray_status.running_outdated = false;
                         let msg = if is_zh {
-                            "[OK] 已启动任务栏系统托盘图标（右键菜单 / 双击打开控制台）"
+                            "[OK] 已启动系统托盘图标"
                         } else {
-                            "[OK] Started Windows system tray icon"
+                            "[OK] Started system tray icon"
                         };
                         st.push_log(msg);
                         st.status_banner = msg.into();
@@ -3071,7 +3098,7 @@ fn dispatch_command(
                         st.tray_status.running = true;
                         st.tray_status.running_outdated = false;
                         let msg = if is_zh {
-                            "[OK] 已自动重启并更新任务栏托盘图标为当前版本"
+                            "[OK] 已自动重启并更新系统托盘图标为当前版本"
                         } else {
                             "[OK] Replaced outdated system tray icon with current build"
                         };
@@ -3081,7 +3108,7 @@ fn dispatch_command(
                     Ok(TrayStartOutcome::AlreadyUpToDate) => {
                         st.tray_status = inspect_tray_status(&st.paths);
                         st.status_banner = if is_zh {
-                            "[OK] 系统托盘图标已在任务栏运行中（已是最新版本）".into()
+                            "[OK] 系统托盘已在运行中（已是最新版本）".into()
                         } else {
                             "[OK] System tray icon is already running (up to date)".into()
                         };
@@ -3851,7 +3878,7 @@ fn execute_confirmed_command(
         "account.delete" => {
             if let Some(a) = st.selected_account_record().cloned() {
                 match update_vault_locked(st, |store| {
-                    store.accounts.retain(|x| x.index != a.index);
+                    store.remove_account(a.index);
                     Ok(())
                 }) {
                     Ok(()) => {
@@ -4296,22 +4323,16 @@ fn execute_confirmed_command(
                             "[WARN] 捕获的账号缺少 refresh_token，切号前请先重新 OAuth 登录".into(),
                         );
                     }
-                    let q_note = match refresh_single_account_quota(
-                        &paths,
-                        &cfg_snapshot,
-                        &sec_snapshot,
-                        &saved.email,
-                    ) {
-                        Ok(snap) => {
-                            let s = snap.dual_window_summary(is_zh, chrono::Utc::now().timestamp());
-                            logs.push(format!("[OK] Initial quota for {}: {s}", saved.email));
-                            format!(" ({s})")
-                        }
-                        Err(e) => {
-                            logs.push(format!("[WARN] Initial quota skipped: {e}"));
-                            String::new()
-                        }
-                    };
+                    let q_note = initial_quota_note(
+                        refresh_single_account_quota(
+                            &paths,
+                            &cfg_snapshot,
+                            &sec_snapshot,
+                            &saved.email,
+                        ),
+                        &mut logs,
+                        is_zh,
+                    );
                     Ok(format!("[OK] 已捕获账号 {} 入库{q_note}", saved.email))
                 })()
                 .unwrap_or_else(|e| {
@@ -4337,7 +4358,13 @@ fn execute_confirmed_command(
                                 .as_deref()
                                 .map(|s| format!(" ({s})"))
                                 .unwrap_or_default();
-                            Ok(if offline {
+                            Ok(if cfg!(target_os = "macos") {
+                                if is_zh {
+                                    format!("[OK] 本地账号已更新为 {}，请在 Antigravity 确认登录账号{q_note}", r.email)
+                                } else {
+                                    format!("[OK] Local account updated to {}. Check the signed-in account in Antigravity.{q_note}", r.email)
+                                }
+                            } else if offline {
                                 format!("[OK] 已离线切换到账号 {}{q_note}", r.email)
                             } else {
                                 format!("[OK] 已切换到账号 {}{q_note}", r.email)
@@ -4358,8 +4385,19 @@ fn execute_confirmed_command(
                             Ok(snap) => {
                                 let sum =
                                     snap.dual_window_summary(is_zh, chrono::Utc::now().timestamp());
-                                logs.push(format!("[OK] Quota {} -> {sum}", snap.email));
-                                format!("[OK] 额度已更新: {} ({sum})", snap.email)
+                                let result = match (&snap.status, is_zh) {
+                                    (app_core::QuotaAccountStatus::Healthy, true) => {
+                                        "[OK] 额度已更新"
+                                    }
+                                    (app_core::QuotaAccountStatus::Healthy, false) => {
+                                        "[OK] Quota updated"
+                                    }
+                                    (_, true) => "[WARN] 额度未更新",
+                                    (_, false) => "[WARN] Quota not updated",
+                                };
+                                let message = format!("{result}: {} ({sum})", snap.email);
+                                logs.push(message.clone());
+                                message
                             }
                             Err(e) => {
                                 logs.push(format!("[ERR] {e}"));
@@ -5399,6 +5437,73 @@ mod tests {
 
         let existing = vec![ExitProfile::default_ssh("us-vps", "US VPS")];
         assert_eq!(unique_slugify_id("US VPS", &existing), "us-vps-2");
+    }
+
+    #[test]
+    fn initial_quota_warning_is_separate_from_the_saved_account() {
+        let mut logs = Vec::new();
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "email": "personal@example.com", "last_attempt_ms": 0,
+            "key_models": {"gemini_flash": 61}
+        }))
+        .unwrap();
+        let note = initial_quota_note(Ok(snapshot), &mut logs, true);
+        assert!(note.contains("Gemini 61%"));
+        assert!(logs[0].starts_with("[OK]"));
+        let failed = initial_quota_note(
+            Err(runtime_core::RuntimeError::FailClosedBlocked("test".into())),
+            &mut logs,
+            true,
+        );
+        assert!(failed.contains("额度查询失败"));
+        assert!(logs[1].starts_with("[WARN]"));
+    }
+
+    #[test]
+    fn account_details_follow_switch_and_keep_selection_during_quota_reorder() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = TuiState::load(
+            AppPaths::from_root(tmp.path()),
+            None,
+            AppConfig::default(),
+            SecretStore::default(),
+            I18n::load(Some("zh-CN")).unwrap(),
+            None,
+            None,
+        );
+        state.config.quota.account_sort = app_core::AccountSortMode::Tier;
+        for (index, email) in [(1, "first@example.com"), (2, "second@example.com")] {
+            state.accounts.accounts.push(
+                serde_json::from_value(serde_json::json!({
+                    "index": index, "email": email, "expires_at_ms": 0
+                }))
+                .unwrap(),
+            );
+        }
+        state.set_section(Section::Accounts);
+        let mut switched = state.accounts.clone();
+        switched.set_current_account_id(2).unwrap();
+        let keyring = Some("first@example.com".to_string());
+        state.update_account_status(Some(switched), keyring.clone(), QuotaCacheFile::default());
+        assert_eq!(state.selected_account_record().unwrap().index, 2);
+        assert_eq!(state.active_keyring_email, keyring);
+        let mut quotas = QuotaCacheFile::default();
+        quotas.upsert(
+            serde_json::from_value(serde_json::json!({
+                "email": "second@example.com", "subscription_tier": "ULTRA", "last_attempt_ms": 1
+            }))
+            .unwrap(),
+        );
+        state.update_account_status(None, keyring.clone(), quotas.clone());
+        assert_eq!(state.sel_account, 0);
+        assert_eq!(state.selected_account_record().unwrap().index, 2);
+        assert_eq!(
+            state.active_account_quota().unwrap().tier_badge(),
+            Some("ULTRA")
+        );
+        state.set_current_selection(1);
+        state.update_account_status(None, keyring, quotas);
+        assert_eq!(state.selected_account_record().unwrap().index, 1);
     }
 
     #[test]

@@ -184,7 +184,11 @@ pub fn sample_tray_snapshot(paths: &AppPaths, include_patches: bool) -> TraySnap
     let accounts = account_core::load_vault(paths).unwrap_or_default();
     let quotas = QuotaCacheFile::load_or_default(paths);
     let proxy = proxy_core::sample_live_status(paths, &cfg, &sec, false);
-    let active_email = account_core::read_active_email().unwrap_or_else(|| "-".into());
+    let active_email = accounts
+        .current_account()
+        .map(|account| account.email.clone())
+        .or_else(account_core::read_active_email)
+        .unwrap_or_else(|| "-".into());
     let patch_alerts = if include_patches {
         let cache_file = paths.patch_cache_file();
         let mut cache = PatchCache::load_or_default(&cache_file);
@@ -358,7 +362,11 @@ pub fn build_tooltip_text(snap: &TraySnapshot) -> String {
     }
 
     let mut lines = vec![line1];
-    for pool in q.pool_window_summaries(now_ts, is_zh).into_iter().take(2) {
+    let pools = q.pool_window_summaries(now_ts, is_zh);
+    if pools.is_empty() {
+        lines.push(q.compact_summary(is_zh, now_ts));
+    }
+    for pool in pools.into_iter().take(2) {
         let win = match (pool.pct_5h, pool.pct_weekly) {
             (Some(h), Some(w)) => {
                 if is_zh {
@@ -479,11 +487,33 @@ pub fn build_quota_rows(
             });
         }
     }
+    if rows.is_empty() && !snap.is_abnormal() {
+        let (gemini, claude) = snap.effective_headline(now_ts);
+        for (label, percentage) in [("Gemini", gemini), ("Claude/ChatGPT", claude)] {
+            if let Some(percentage) = percentage {
+                rows.push(QuotaRowSummary {
+                    label: label.into(),
+                    percentage,
+                    reset_text: String::new(),
+                    tripped: false,
+                });
+            }
+        }
+    }
     rows
 }
 
 pub fn format_quota_status_line(snap: &AccountQuotaSnapshot, is_zh: bool) -> Option<String> {
     match &snap.status {
+        QuotaAccountStatus::Healthy => None,
+        QuotaAccountStatus::TransientError { .. } => Some(
+            if is_zh {
+                "    ⚠ 额度刷新失败"
+            } else {
+                "    ⚠ Quota refresh failed"
+            }
+            .into(),
+        ),
         QuotaAccountStatus::Banned { code, .. } => Some(format!(
             "    🚫 {} ({code})",
             if is_zh {
@@ -524,7 +554,6 @@ pub fn format_quota_status_line(snap: &AccountQuotaSnapshot, is_zh: bool) -> Opt
                 format!("Bound SSH exit '{exit_name}' inactive (cached)")
             }
         )),
-        _ => None,
     }
 }
 
@@ -1032,7 +1061,17 @@ pub fn execute_background_action(
                     } else {
                         ""
                     };
-                    let msg = if is_zh {
+                    let msg = if cfg!(target_os = "macos") && is_zh {
+                        format!(
+                            "本地账号已更新为 {}。请在 Antigravity 确认登录账号。{q_tail}",
+                            r.email
+                        )
+                    } else if cfg!(target_os = "macos") {
+                        format!(
+                            "Local account updated to {}. Check the signed-in account in Antigravity.{q_tail}",
+                            r.email
+                        )
+                    } else if is_zh {
                         format!("已切换到账号 {}{mode_note}{q_tail}", r.email)
                     } else {
                         format!("Switched account to {}{mode_note}{q_tail}", r.email)

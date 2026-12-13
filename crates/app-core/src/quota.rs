@@ -25,6 +25,18 @@ pub struct QuotaBucket {
 }
 
 impl QuotaBucket {
+    fn is_third_party(&self) -> bool {
+        let id = self.bucket_id.to_ascii_lowercase();
+        let name = self
+            .display_name
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        ["3p", "claude", "gpt"]
+            .iter()
+            .any(|term| id.contains(term) || name.contains(term))
+    }
+
     pub fn is_expired(&self, now_ts: i64) -> bool {
         let trimmed = self.reset_time.trim();
         if trimmed.is_empty() {
@@ -61,21 +73,45 @@ pub struct QuotaGroup {
 }
 
 impl QuotaGroup {
+    pub fn is_model_breakdown(&self) -> bool {
+        self.display_name.trim().eq_ignore_ascii_case("All Models")
+            && self
+                .buckets
+                .iter()
+                .all(|bucket| !bucket.is_5h() && !bucket.is_weekly())
+    }
+
+    fn model_percentages(&self, now_ts: i64) -> (Option<i32>, Option<i32>) {
+        let mut gemini: Option<i32> = None;
+        let mut claude: Option<i32> = None;
+        for bucket in &self.buckets {
+            if bucket.is_expired(now_ts) {
+                continue;
+            }
+            let family = if bucket.is_third_party() {
+                &mut claude
+            } else if bucket.bucket_id.to_ascii_lowercase().starts_with("gemini")
+                || bucket
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|name| name.to_ascii_lowercase().starts_with("gemini"))
+            {
+                &mut gemini
+            } else {
+                continue;
+            };
+            let pct = bucket.percentage();
+            *family = Some(family.map_or(pct, |current| current.min(pct)));
+        }
+        (gemini, claude)
+    }
+
     pub fn is_third_party(&self) -> bool {
         let gname = self.display_name.to_ascii_lowercase();
         if gname.contains("claude") || gname.contains("gpt") || gname.contains("3p") {
             return true;
         }
-        self.buckets.iter().any(|b| {
-            let bid = b.bucket_id.to_ascii_lowercase();
-            let bname = b.display_name.as_deref().unwrap_or("").to_ascii_lowercase();
-            bid.contains("3p")
-                || bid.contains("claude")
-                || bid.contains("gpt")
-                || bname.contains("3p")
-                || bname.contains("claude")
-                || bname.contains("gpt")
-        })
+        !self.is_model_breakdown() && self.buckets.iter().any(QuotaBucket::is_third_party)
     }
 
     pub fn dedicated_g4_codename(&self, known_codenames: &[String]) -> Option<String> {
@@ -304,8 +340,13 @@ impl AccountQuotaSnapshot {
 
         let mut group_gemini: Option<i32> = None;
         let mut group_claude: Option<i32> = None;
+        let mut per_model = (None, None);
 
         for g in &self.groups {
+            if g.is_model_breakdown() {
+                per_model = g.model_percentages(now_ts);
+                continue;
+            }
             if g.dedicated_g4_codename(&codenames).is_some() {
                 continue;
             }
@@ -319,9 +360,10 @@ impl AccountQuotaSnapshot {
         }
 
         let gemini = group_gemini
+            .or(per_model.0)
             .or(self.key_models.gemini_pro)
             .or(self.key_models.gemini_flash);
-        let claude = group_claude.or(self.key_models.claude);
+        let claude = group_claude.or(per_model.1).or(self.key_models.claude);
         (gemini, claude)
     }
 
@@ -341,6 +383,9 @@ impl AccountQuotaSnapshot {
         let codenames = self.known_g4_codenames();
         let mut out = Vec::new();
         for g in &self.groups {
+            if g.is_model_breakdown() {
+                continue;
+            }
             let pool_name = if g.is_third_party() {
                 "Claude/ChatGPT".to_string()
             } else if let Some(code) = g.dedicated_g4_codename(&codenames) {
@@ -357,16 +402,6 @@ impl AccountQuotaSnapshot {
             let b5 = g.active_5h_bucket(now_ts);
             let bw = g.active_weekly_bucket(now_ts);
             if b5.is_none() && bw.is_none() {
-                if let Some(eff) = g.effective_percentage(now_ts) {
-                    out.push(PoolWindowSummary {
-                        pool_name,
-                        pct_5h: Some(eff),
-                        reset_5h: None,
-                        pct_weekly: None,
-                        reset_weekly: None,
-                        weekly_tripped: false,
-                    });
-                }
                 continue;
             }
             out.push(PoolWindowSummary {
@@ -379,39 +414,13 @@ impl AccountQuotaSnapshot {
             });
         }
 
-        if out.is_empty() {
-            let (g, c) = self.effective_headline(now_ts);
-            if let Some(gv) = g {
-                out.push(PoolWindowSummary {
-                    pool_name: "Gemini".into(),
-                    pct_5h: Some(gv),
-                    reset_5h: None,
-                    pct_weekly: None,
-                    reset_weekly: None,
-                    weekly_tripped: false,
-                });
-            }
-            if let Some(cv) = c {
-                out.push(PoolWindowSummary {
-                    pool_name: "Claude/ChatGPT".into(),
-                    pct_5h: Some(cv),
-                    reset_5h: None,
-                    pct_weekly: None,
-                    reset_weekly: None,
-                    weekly_tripped: false,
-                });
-            }
-        }
         out
     }
 
     /// Full-name single-line summary without `G:`/`C:` abbreviations
     /// (e.g. `[ULTRA] Gemini 81% | Claude/ChatGPT 94%`, `🚫封禁`, `⚠需验证`, `⏸`).
     pub fn compact_summary(&self, is_zh: bool, now_ts: i64) -> String {
-        let tier = self
-            .tier_badge()
-            .map(|t| format!("[{t}] "))
-            .unwrap_or_default();
+        let tier = self.summary_prefix();
 
         match &self.status {
             QuotaAccountStatus::Banned { .. } => {
@@ -468,16 +477,19 @@ impl AccountQuotaSnapshot {
         format!("{tier}{core}")
     }
 
+    fn summary_prefix(&self) -> String {
+        self.tier_badge()
+            .map(|label| format!("[{label}] "))
+            .unwrap_or_default()
+    }
+
     /// Dual-window single-line summary spelling out both 5-hour and weekly remaining quotas for
     /// `Gemini` and `Claude/ChatGPT` without abbreviations.
     pub fn dual_window_summary(&self, is_zh: bool, now_ts: i64) -> String {
         if self.is_abnormal() {
             return self.compact_summary(is_zh, now_ts);
         }
-        let tier = self
-            .tier_badge()
-            .map(|t| format!("[{t}] "))
-            .unwrap_or_default();
+        let tier = self.summary_prefix();
         let pools = self.pool_window_summaries(now_ts, is_zh);
         if pools.is_empty() {
             return self.compact_summary(is_zh, now_ts);
@@ -817,6 +829,31 @@ pub fn format_relative_age(ts_ms: i64, now_ms: i64, is_zh: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_models_keeps_gemini_and_claude_separate_without_inventing_windows() {
+        let snapshot: AccountQuotaSnapshot = serde_json::from_value(serde_json::json!({
+            "email": "mixed@example.com",
+            "subscription_tier": "ULTRA",
+            "groups": [{"display_name": "All Models", "buckets": [
+                {"bucket_id": "gemini-4-carbon-high", "window": "", "remaining_fraction": 0.88},
+                {"bucket_id": "gemini-3.1-pro-high", "window": "", "remaining_fraction": 0.72},
+                {"bucket_id": "claude-opus-5-5-high", "window": "", "remaining_fraction": 0.26}
+            ]}],
+            "models": [
+                {"name": "gemini-4-carbon-high", "percentage": 88},
+                {"name": "claude-opus-5-5-high", "percentage": 26}
+            ],
+            "last_attempt_ms": 1
+        }))
+        .unwrap();
+        assert_eq!(
+            snapshot.dual_window_summary(false, 0),
+            "[ULTRA] Gemini 72% | Claude/ChatGPT 26%"
+        );
+        assert_eq!(snapshot.effective_headline(0), (Some(72), Some(26)));
+        assert!(!snapshot.detailed_text_summary(true, 0).contains("5小时"));
+    }
 
     #[test]
     fn quota_cache_dedup_tier_normalizer_and_countdown_helpers() {

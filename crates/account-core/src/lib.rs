@@ -244,6 +244,33 @@ mod tests {
     }
 
     #[test]
+    fn browser_login_requests_offline_consent_with_pkce() {
+        let kind = OAuthClientKind::Personal;
+        let session = PreparedOAuthSession::start(
+            kind,
+            OAuthClientCreds {
+                kind,
+                key: "test".into(),
+                client_id: "test".into(),
+                client_secret: String::new(),
+                is_builtin: false,
+            },
+        )
+        .unwrap();
+        let url = url::Url::parse(&session.auth_url).unwrap();
+        let params = url
+            .query_pairs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(params["prompt"], "consent");
+        assert_eq!(params["access_type"], "offline");
+        assert_eq!(params["include_granted_scopes"], "true");
+        assert!(
+            url.query_pairs()
+                .any(|(key, value)| key == "code_challenge_method" && value == "S256")
+        );
+    }
+
+    #[test]
     fn vault_dpapi_persistence_and_oauth_client_resolution() {
         let tmp = TempDir::new().unwrap();
         let paths = AppPaths::from_root(tmp.path().join("data"));

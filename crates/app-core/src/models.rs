@@ -139,6 +139,8 @@ pub struct AccountStore {
     pub version: u32,
     #[serde(default = "default_next_index")]
     pub next_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_account_id: Option<u32>,
     #[serde(default)]
     pub accounts: Vec<AccountRecord>,
 }
@@ -156,12 +158,33 @@ impl Default for AccountStore {
         Self {
             version: 1,
             next_index: 1,
+            current_account_id: None,
             accounts: Vec::new(),
         }
     }
 }
 
 impl AccountStore {
+    pub fn current_account(&self) -> Option<&AccountRecord> {
+        let index = self.current_account_id?;
+        self.accounts.iter().find(|account| account.index == index)
+    }
+
+    pub fn set_current_account_id(&mut self, index: u32) -> Result<(), String> {
+        if !self.accounts.iter().any(|account| account.index == index) {
+            return Err(format!("Account not found: #{index}"));
+        }
+        self.current_account_id = Some(index);
+        Ok(())
+    }
+
+    pub fn remove_account(&mut self, index: u32) {
+        self.accounts.retain(|account| account.index != index);
+        if self.current_account_id == Some(index) {
+            self.current_account_id = self.accounts.first().map(|account| account.index);
+        }
+    }
+
     pub fn find(&self, query: &str) -> Result<Option<&AccountRecord>, String> {
         let q = query.trim();
         if q.is_empty() {
@@ -294,6 +317,9 @@ impl AccountStore {
             };
             rec.index = idx;
             self.next_index = self.next_index.max(idx.saturating_add(1));
+            if self.accounts.is_empty() {
+                self.current_account_id = Some(idx);
+            }
             self.accounts.push(rec);
             idx
         }
@@ -372,6 +398,7 @@ impl AccountPublicView {
 pub struct AccountStorePublicView {
     pub version: u32,
     pub next_index: u32,
+    pub current_account_id: Option<u32>,
     pub accounts: Vec<AccountPublicView>,
 }
 
@@ -380,6 +407,7 @@ impl AccountStorePublicView {
         Self {
             version: store.version,
             next_index: store.next_index,
+            current_account_id: store.current_account_id,
             accounts: store
                 .accounts
                 .iter()

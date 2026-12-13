@@ -212,7 +212,18 @@ fn record_account_auth_failure_in_cache(paths: &AppPaths, email: &str, status: Q
     let _ = cache.save(paths);
 }
 
-/// Complete Fail-Closed account switch workflow (fully aligned with Antigravity-Manager):
+fn verify_local_account(target: &str, active: Option<&str>) -> Result<()> {
+    if active.is_some_and(|email| email.trim().eq_ignore_ascii_case(target.trim())) {
+        return Ok(());
+    }
+    Err(account_core::AccountError::Account(
+        "Local account switch could not be confirmed. Check the signed-in account in Antigravity."
+            .into(),
+    )
+    .into())
+}
+
+/// Complete Fail-Closed account switch workflow:
 /// 0. Acquire cross-process lock, reload fresh config/secrets, and validate ALL inputs & gates upfront
 /// 1. Activate / verify the target account's bound exit FIRST (guarantees zero cross-IP refresh)
 /// 2. Refresh expiring `access_token` + resolve `project_id` via active Fail-Closed proxy (unless `--offline`)
@@ -475,8 +486,7 @@ pub fn switch_account_fail_closed(
         }
     }
 
-    // Persist refreshed token, project_id, device_profile, and last_used_at in DPAPI vault.
-    target_acc.last_used_at = Some(chrono::Utc::now().to_rfc3339());
+    // Persist refreshed token, project_id and device_profile in DPAPI vault.
     if let Some(rec) = store
         .accounts
         .iter_mut()
@@ -541,9 +551,7 @@ pub fn switch_account_fail_closed(
             // 4d. Wait up to 15s for supervisor to respawn a fresh language_server PID.
             if wait_for_language_server_respawn_excluding(app_exe.as_deref(), 15, &pre_ls_pids) {
                 hot_switched = true;
-                logs.push(
-                    "Hot-switch complete: language_server respawned with new credentials".into(),
-                );
+                logs.push("Hot-switch: language_server respawned".into());
             } else {
                 logs.push(
                     "[WARN] Hot-switch degraded: language_server did not respawn within 15s; falling back to full restart."
@@ -573,6 +581,11 @@ pub fn switch_account_fail_closed(
     }
 
     let cred_report = final_cred_report.expect("credential sync report must exist");
+    if cfg!(target_os = "macos") && opts.write_keyring && !cred_report.keyring_written {
+        return Err(account_core::AccountError::Account(
+            "System account update failed. Local files may have changed. Check the signed-in account in Antigravity.".into(),
+        ).into());
+    }
     if let Some(ref b) = cred_report.backup_file {
         logs.push(format!("Backed up previous Keyring -> {}", b.display()));
     }
@@ -639,6 +652,24 @@ pub fn switch_account_fail_closed(
         Some(lrep)
     };
 
+    if cred_report.keyring_written || (opts.write_keyring && opts.write_files) {
+        verify_local_account(
+            &target_acc.email,
+            account_core::read_active_email().as_deref(),
+        )?;
+    }
+    store
+        .set_current_account_id(target_acc.index)
+        .map_err(account_core::AccountError::Account)?;
+    if let Some(record) = store
+        .accounts
+        .iter_mut()
+        .find(|record| record.index == target_acc.index)
+    {
+        record.last_used_at = Some(chrono::Utc::now().to_rfc3339());
+    }
+    save_vault(paths, &store)?;
+
     // 6. Best-effort quota snapshot refresh for the switched account into shared `quota-cache.json`.
     let mut quota_summary = None;
     if let Some(ref proxy_url) = active_proxy_url {
@@ -666,10 +697,12 @@ pub fn switch_account_fail_closed(
             let _ = save_vault(paths, &store);
         }
         let summary = snap.dual_window_summary(false, chrono::Utc::now().timestamp());
-        logs.push(format!("Updated quota cache -> {summary}"));
-        quota_summary = Some(summary);
         cache.upsert(snap);
-        let _ = cache.save(paths);
+        match cache.save(paths) {
+            Ok(()) => logs.push(format!("Updated quota cache -> {summary}")),
+            Err(error) => logs.push(format!("[WARN] Could not save quota cache: {error}")),
+        }
+        quota_summary = Some(summary);
     }
 
     Ok(SwitchReport {
@@ -801,4 +834,17 @@ pub fn restore_keyring_backup_safe(
         launch,
         logs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_switch_rejects_a_stale_or_missing_active_account() {
+        let target = "new@example.com";
+        assert!(verify_local_account(target, Some("old@example.com")).is_err());
+        assert!(verify_local_account(target, None).is_err());
+        assert!(verify_local_account(target, Some("NEW@example.com")).is_ok());
+    }
 }

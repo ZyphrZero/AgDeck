@@ -204,7 +204,7 @@ fn render_topbar(frame: &mut Frame<'_>, area: Rect, st: &TuiState) {
         _ => (st.i18n.text("common.unlocked"), p.danger),
     };
     let is_direct = st.config.proxy.mode == ProxyMode::DirectLocal;
-    let acc_badge = st.active_keyring_email.as_deref().unwrap_or("-");
+    let acc_badge = st.current_account_email().unwrap_or("-");
     let busy_badge = if st.busy {
         let spin = SPINNER[st.spinner_tick % SPINNER.len()];
         format!(" [{spin} {}] ", st.i18n.text("common.loading"),)
@@ -975,8 +975,7 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
     let now_ms = chrono::Utc::now().timestamp_millis();
     let now_ts = now_ms / 1000;
     let bound_label = st
-        .active_keyring_email
-        .as_deref()
+        .current_account_email()
         .and_then(|em| {
             st.accounts
                 .accounts
@@ -993,7 +992,7 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
         .unwrap_or_else(|| st.i18n.text("common.global_exit"));
     let active_quota = st.active_account_quota();
     let active_email_display = match (
-        st.active_keyring_email.as_deref(),
+        st.current_account_email(),
         active_quota.and_then(|q| q.tier_badge()),
     ) {
         (Some(em), Some(tier)) => format!("{em} [{tier}]"),
@@ -1025,7 +1024,11 @@ fn render_overview(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
     };
     let mut acc_lines = vec![
         kv_line(
-            st.i18n.text("label.keyring"),
+            if st.accounts.current_account().is_some() {
+                "AgDeck"
+            } else {
+                st.i18n.text("label.keyring")
+            },
             &active_email_display,
             p.text3,
             p.success,
@@ -2037,6 +2040,9 @@ fn append_dual_window_quota_bars(
     p: crate::theme::Palette,
 ) {
     let pools = q.pool_window_summaries(now_ts, is_zh);
+    if pools.is_empty() && !q.is_abnormal() {
+        lines.push(Line::from(q.compact_summary(is_zh, now_ts)));
+    }
     for pool in &pools {
         lines.push(Line::from(Span::styled(
             format!("▸ {}", pool.pool_name),
@@ -2156,8 +2162,7 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
             AccountsItem::Account(i) => {
                 let a = &st.accounts.accounts[*i];
                 let is_cur = st
-                    .active_keyring_email
-                    .as_deref()
+                    .current_account_email()
                     .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
                 let view = AccountPublicView::from_record(a);
                 let q_snap = st.quotas.get(&a.email);
@@ -2443,8 +2448,7 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                 let view = AccountPublicView::from_record(a);
                 let q_snap = st.quotas.get(&a.email);
                 let is_cur = st
-                    .active_keyring_email
-                    .as_deref()
+                    .current_account_email()
                     .is_some_and(|e| e.eq_ignore_ascii_case(&a.email));
                 let bound = a
                     .bound_exit_id
@@ -2476,9 +2480,9 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                 if is_cur {
                     title_spans.push(Span::styled(
                         if is_zh {
-                            "  ★ 当前使用"
+                            "  ★ AgDeck 当前账号"
                         } else {
-                            "  ★ Active"
+                            "  ★ Current in AgDeck"
                         },
                         Style::default().fg(p.success).add_modifier(Modifier::BOLD),
                     ));
@@ -3574,6 +3578,18 @@ fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Lin
         }
     };
     match item {
+        #[cfg(target_os = "macos")]
+        SettingsItem::TrayToggleRunning => plain_help_lines(
+            p,
+            st.i18n.text("action.tray.toggle_running"),
+            if is_zh {
+                "AgDeck 常驻顶部菜单栏，不占用 Dock。点击图标可查看状态、打开控制台或退出托盘。首次打开控制台时，macOS 可能会询问是否允许控制“终端”。"
+            } else {
+                "AgDeck runs in the menu bar without a Dock icon. Click the icon to view status, open the console or quit. macOS may ask for permission to control Terminal the first time."
+            },
+            &exe_desc,
+        ),
+        #[cfg(not(target_os = "macos"))]
         SettingsItem::TrayToggleRunning => plain_help_lines(
             p,
             st.i18n.text("action.tray.toggle_running"),
@@ -3588,12 +3604,24 @@ fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Lin
             p,
             st.i18n.text("action.tray.toggle_auto"),
             if is_zh {
-                "默认开启：每次启动 agdeck.exe 时自动静默拉起托盘图标（如检测到旧版本/旧路径托盘在运行会自动无感替换），关闭控制台窗口后托盘仍可继续常驻。"
+                "默认开启。打开控制台时自动启动或更新托盘，关闭控制台后托盘仍可继续运行。"
             } else {
-                "Enabled by default: automatically starts or updates the tray helper silently whenever you open agdeck.exe."
+                "Starts or updates the tray when you open the console. The tray stays active when you close the console. Enabled by default."
             },
             "config.ui.auto_start_tray",
         ),
+        #[cfg(target_os = "macos")]
+        SettingsItem::TrayWindowsAutostart => plain_help_lines(
+            p,
+            st.i18n.text("action.tray.toggle_autostart"),
+            if is_zh {
+                "使用当前用户的 LaunchAgent，在登录 macOS 时自动启动菜单栏图标。移动应用后请重新开启此选项。"
+            } else {
+                "Start the menu bar icon at login using a per-user LaunchAgent. Re-enable this option if you move the app."
+            },
+            "~/Library/LaunchAgents/com.zyphrzero.agdeck.tray.plist",
+        ),
+        #[cfg(not(target_os = "macos"))]
         SettingsItem::TrayWindowsAutostart => plain_help_lines(
             p,
             st.i18n.text("action.tray.toggle_autostart"),

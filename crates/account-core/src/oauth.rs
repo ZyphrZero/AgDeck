@@ -1,6 +1,5 @@
 use crate::error::{AccountError, Result};
 use crate::gemini_files::OAUTH_SCOPES;
-use crate::keyring::decode_id_token_email;
 use app_core::{AccountRecord, OAuthClientKind, SecretStore};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -471,8 +470,12 @@ impl PreparedOAuthSession {
         let refresh_token = tok
             .get("refresh_token")
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| {
+                AccountError::OAuth(
+                    "No refresh token returned. Re-authorize the account before saving.".into(),
+                )
+            })?;
         let id_token = tok
             .get("id_token")
             .and_then(|v| v.as_str())
@@ -484,7 +487,7 @@ impl PreparedOAuthSession {
             .unwrap_or(3599)
             .max(0);
 
-        let email = resolve_email_from_tokens(&agent, &access_token, id_token.as_deref())?;
+        let email = fetch_userinfo_email(&agent, &access_token)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let expires_at_ms = now_ms.saturating_add(expires_in.saturating_mul(1000));
         let is_gcp_tos =
@@ -495,7 +498,7 @@ impl PreparedOAuthSession {
             email,
             alias: None,
             bound_exit_id: None,
-            refresh_token,
+            refresh_token: Some(refresh_token.to_owned()),
             access_token,
             expires_at_ms,
             id_token,
@@ -574,38 +577,50 @@ pub fn extract_code_from_manual_input(raw_input: &str, expected_state: &str) -> 
     Ok(trimmed.to_string())
 }
 
-fn resolve_email_from_tokens(
-    agent: &ureq::Agent,
-    access_token: &str,
-    id_token: Option<&str>,
-) -> Result<String> {
-    if let Some(em) = id_token.and_then(decode_id_token_email) {
-        return Ok(em);
-    }
-    if let Ok(mut uresp) = agent
+fn fetch_userinfo_email(agent: &ureq::Agent, access_token: &str) -> Result<String> {
+    let mut response = agent
         .get(USERINFO_URL)
         .header("Authorization", &format!("Bearer {access_token}"))
         .call()
-        && uresp.status().as_u16() == 200
-        && let Ok(ubody) = uresp.body_mut().read_to_string()
-        && let Ok(ujson) = serde_json::from_str::<serde_json::Value>(&ubody)
-        && let Some(em) = ujson
-            .get("email")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return Ok(em.to_string());
+        .map_err(|error| AccountError::OAuth(format!("Userinfo request failed: {error}")))?;
+    let status = response.status().as_u16();
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|error| AccountError::OAuth(format!("Reading userinfo failed: {error}")))?;
+    parse_userinfo_email(status, &body)
+}
+
+fn parse_userinfo_email(status: u16, body: &str) -> Result<String> {
+    if !(200..300).contains(&status) {
+        return Err(AccountError::OAuth(format!("Userinfo HTTP {status}")));
     }
-    Err(AccountError::OAuth(
-        "Unable to determine account email from Google id_token or userinfo response".into(),
-    ))
+    let user: serde_json::Value = serde_json::from_str(body)?;
+    user.get("email")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|email| !email.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| AccountError::OAuth("Userinfo response missing email".into()))
 }
 
 fn is_client_mismatch_error(status: u16, body_lower: &str) -> bool {
     matches!(status, 400 | 401 | 403)
         || body_lower.contains("unauthorized_client")
         || body_lower.contains("invalid_client")
+}
+
+#[test]
+fn login_requires_a_successful_userinfo_response_with_an_email() {
+    let body = r#"{"email":"second@example.invalid"}"#;
+    assert_eq!(
+        parse_userinfo_email(200, body).unwrap(),
+        "second@example.invalid"
+    );
+    assert!(parse_userinfo_email(403, body).is_err());
+    for invalid in ["{}", r#"{"email":"  "}"#, r#"{"email":false}"#, "invalid"] {
+        assert!(parse_userinfo_email(200, invalid).is_err());
+    }
 }
 
 fn is_validation_text(lower: &str) -> bool {
@@ -809,11 +824,7 @@ pub fn import_account_from_refresh_token(
         .map_err(|e| AccountError::OAuth(e.to_string()))?;
 
     let agent = build_proxy_agent(proxy_url, 20)?;
-    let email = resolve_email_from_tokens(
-        &agent,
-        &refreshed.access_token,
-        refreshed.id_token.as_deref(),
-    )?;
+    let email = fetch_userinfo_email(&agent, &refreshed.access_token)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let expires_at_ms = now_ms.saturating_add(refreshed.expires_in.saturating_mul(1000));
     let is_gcp_tos =

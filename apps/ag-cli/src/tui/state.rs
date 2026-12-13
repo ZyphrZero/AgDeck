@@ -909,7 +909,7 @@ impl TuiState {
         let sidebar_collapsed = config.ui.sidebar_collapsed;
         let data_root_str = paths.root().display().to_string();
 
-        Self {
+        let mut state = Self {
             paths,
             custom_data_dir,
             config,
@@ -966,7 +966,63 @@ impl TuiState {
             list_area: None,
             log_area: None,
             report_area: None,
+        };
+        if let Some(email) = state.current_account_email().map(str::to_owned) {
+            state.select_account_email(&email);
         }
+        state
+    }
+
+    fn select_account_email(&mut self, email: &str) {
+        if let Some((row, index)) =
+            self.sorted_account_indices()
+                .into_iter()
+                .enumerate()
+                .find(|(_, index)| {
+                    self.accounts.accounts[*index]
+                        .email
+                        .eq_ignore_ascii_case(email)
+                })
+        {
+            self.sel_account = row;
+            self.focused_account_idx = index;
+        }
+    }
+
+    pub fn current_account_email(&self) -> Option<&str> {
+        self.accounts
+            .current_account()
+            .map(|account| account.email.as_str())
+            .or(self.active_keyring_email.as_deref())
+    }
+
+    pub fn update_account_status(
+        &mut self,
+        accounts: Option<AccountStore>,
+        email: Option<String>,
+        quotas: QuotaCacheFile,
+    ) {
+        let previous = self.current_account_email().map(str::to_owned);
+        let selected = if self.sel_account < self.accounts.accounts.len() {
+            self.selected_account_record()
+                .map(|account| account.email.clone())
+        } else {
+            None
+        };
+        if let Some(store) = accounts {
+            self.accounts = store;
+        }
+        self.active_keyring_email = email;
+        self.quotas = quotas;
+        let current = self.current_account_email();
+        if current != previous.as_deref()
+            && let Some(next) = current.map(str::to_owned)
+        {
+            self.select_account_email(&next);
+        } else if let Some(selected) = selected {
+            self.select_account_email(&selected);
+        }
+        self.clamp_selections();
     }
 
     pub fn is_zh(&self) -> bool {
@@ -1758,8 +1814,7 @@ impl TuiState {
     }
 
     pub fn active_account_quota(&self) -> Option<&AccountQuotaSnapshot> {
-        self.active_keyring_email
-            .as_deref()
+        self.current_account_email()
             .and_then(|em| self.quotas.get(em))
     }
 

@@ -142,6 +142,35 @@ mod tests {
     }
 
     #[test]
+    fn account_index_tracks_selection_across_login_switch_and_removal() {
+        let mut store: AccountStore = serde_json::from_str(r#"{"accounts":[]}"#).unwrap();
+        assert!(store.current_account().is_none());
+        for (index, email) in [(3, "first@example.invalid"), (9, "second@example.invalid")] {
+            store.upsert(
+                serde_json::from_value(serde_json::json!({
+                    "index": index, "email": email, "expires_at_ms": 0
+                }))
+                .unwrap(),
+            );
+        }
+        assert_eq!(store.current_account().unwrap().index, 3);
+        assert!(store.set_current_account_id(8).is_err());
+        assert_eq!(store.current_account().unwrap().index, 3);
+        store.set_current_account_id(9).unwrap();
+        store.upsert(store.accounts[0].clone());
+        let saved = serde_json::to_vec(&store).unwrap();
+        let mut reloaded: AccountStore = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(
+            reloaded.current_account().unwrap().email,
+            "second@example.invalid"
+        );
+        reloaded.remove_account(9);
+        assert_eq!(reloaded.current_account().unwrap().index, 3);
+        reloaded.remove_account(3);
+        assert!(reloaded.current_account().is_none());
+    }
+
+    #[test]
     fn upsert_preserves_refresh_token_and_sparse_index_and_redacts_public_view() {
         let mut store = AccountStore::default();
         let idx = store.upsert(AccountRecord {
