@@ -17,7 +17,7 @@ pub struct Cli {
     /// Override UI style (auto | rounded | bento | editorial | hud | studio | atelier | heavy | ascii)
     #[arg(long, global = true)]
     pub style: Option<String>,
-    /// Override local data directory (defaults to %LOCALAPPDATA%\AgDeck)
+    /// Override the platform's local AgDeck data directory
     #[arg(long, global = true)]
     pub data_dir: Option<PathBuf>,
     /// Output structured JSON for automation/scripts
@@ -69,7 +69,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: ShortcutCmd,
     },
-    /// Manage the Windows system tray icon (start, stop, status, boot autostart)
+    /// Manage the system tray or macOS menu bar (start, stop, status, autostart)
     Tray {
         #[command(subcommand)]
         action: TrayCmd,
@@ -444,13 +444,13 @@ pub enum ShortcutCmd {
 
 #[derive(Subcommand, Debug)]
 pub enum TrayCmd {
-    /// Show system tray running state, helper binary path, and Windows autostart status
+    /// Show running state, helper path, and sign-in autostart status
     Status,
-    /// Start the windowless Windows system tray icon (quiet if already running)
+    /// Start the tray icon (quiet if already running)
     Start,
     /// Gracefully stop the running system tray icon (preserves Fail-Closed rules & exits)
     Stop,
-    /// Enable or disable Windows sign-in autostart for the tray icon (HKCU Run)
+    /// Enable or disable tray autostart at sign-in
     Autostart {
         /// "on" or "off"
         state: String,

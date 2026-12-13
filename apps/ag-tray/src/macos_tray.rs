@@ -20,7 +20,7 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug)]
 enum MacUserEvent {
@@ -29,11 +29,41 @@ enum MacUserEvent {
     Shutdown,
 }
 
+#[derive(Default)]
+enum RefreshState {
+    #[default]
+    Idle,
+    Sampling,
+    Resample,
+}
+
+impl RefreshState {
+    fn request(&mut self, after_change: bool) -> bool {
+        if matches!(self, Self::Idle) {
+            *self = Self::Sampling;
+            return true;
+        }
+        if after_change {
+            *self = Self::Resample;
+        }
+        false
+    }
+
+    fn finish_sample(&mut self) -> bool {
+        if matches!(self, Self::Resample) {
+            *self = Self::Sampling;
+            return false;
+        }
+        *self = Self::Idle;
+        true
+    }
+}
+
 struct MacTrayRuntime {
     paths: AppPaths,
     custom_data_dir: Option<PathBuf>,
     snapshot: Mutex<TraySnapshot>,
-    refresh_in_flight: AtomicBool,
+    refresh: Mutex<RefreshState>,
     quota_refresh_in_flight: AtomicBool,
     update_check_in_flight: AtomicBool,
     action_busy: AtomicBool,
@@ -45,7 +75,6 @@ struct MacTrayRuntime {
 struct WorkerGuard {
     rt: Arc<MacTrayRuntime>,
     clear_action_busy: bool,
-    clear_refresh: bool,
     clear_quota_refresh: bool,
     clear_update_check: bool,
 }
@@ -54,9 +83,6 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if self.clear_action_busy {
             self.rt.action_busy.store(false, Ordering::Release);
-        }
-        if self.clear_refresh {
-            self.rt.refresh_in_flight.store(false, Ordering::Release);
         }
         if self.clear_quota_refresh {
             self.rt
@@ -72,9 +98,9 @@ impl Drop for WorkerGuard {
     }
 }
 
-fn make_icon(health: TrayHealth) -> Option<Icon> {
+fn make_icon(health: TrayHealth) -> Icon {
     let (rgba, w, h) = render_status_icon_rgba(health);
-    Icon::from_rgba(rgba, w, h).ok()
+    Icon::from_rgba(rgba, w, h).expect("AgDeck status badge must be valid RGBA")
 }
 
 fn append_quota_lines_to_menu(menu: &Menu, snap: &AccountQuotaSnapshot, is_zh: bool, now_ts: i64) {
@@ -99,14 +125,19 @@ fn append_quota_lines_to_menu(menu: &Menu, snap: &AccountQuotaSnapshot, is_zh: b
     }
 }
 
-fn build_macos_menu(snap: &TraySnapshot, busy: bool) -> Menu {
+fn build_macos_menu(snap: &TraySnapshot, status_hdr: &str) -> Menu {
     let i18n = load_i18n_for(Some(&snap.cfg));
     let is_zh = i18n.locale().starts_with("zh");
     let empty_label = format!("({})", i18n.text("common.empty"));
     let menu = Menu::new();
 
     let is_direct = snap.cfg.proxy.mode == ProxyMode::DirectLocal;
-    let status_hdr = build_status_header(snap, &i18n, busy);
+    let _ = menu.append(&MenuItem::with_id(
+        TrayAction::OpenTui.to_menu_id(),
+        i18n.text("tray.open_tui"),
+        true,
+        None,
+    ));
     let _ = menu.append(&MenuItem::new(status_hdr, false, None));
     if snap.patch_alerts > 0 {
         let alert_line = i18n.format(
@@ -337,12 +368,6 @@ fn build_macos_menu(snap: &TraySnapshot, busy: bool) -> Menu {
         None,
     ));
     let _ = menu.append(&MenuItem::with_id(
-        TrayAction::OpenTui.to_menu_id(),
-        i18n.text("tray.open_tui"),
-        true,
-        None,
-    ));
-    let _ = menu.append(&MenuItem::with_id(
         TrayAction::Quit.to_menu_id(),
         i18n.text("tray.quit"),
         true,
@@ -352,14 +377,15 @@ fn build_macos_menu(snap: &TraySnapshot, busy: bool) -> Menu {
     menu
 }
 
-fn trigger_background_refresh(rt: &Arc<MacTrayRuntime>) {
+fn trigger_background_refresh(rt: &Arc<MacTrayRuntime>, after_change: bool) {
     if rt.shutting_down.load(Ordering::Acquire) {
         return;
     }
-    if rt
-        .refresh_in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
+    if !rt
+        .refresh
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .request(after_change)
     {
         return;
     }
@@ -369,21 +395,25 @@ fn trigger_background_refresh(rt: &Arc<MacTrayRuntime>) {
         let _guard = WorkerGuard {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
-            clear_refresh: true,
             clear_quota_refresh: false,
             clear_update_check: false,
         };
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let fresh = sample_tray_snapshot(&rt.paths, true);
-            let mut guard = rt.snapshot.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = fresh;
-        }));
-        if res.is_err() {
-            app_core::append_runtime_log(&rt.paths, "ERROR macOS tray refresh panicked");
-            return;
-        }
-        if !rt.shutting_down.load(Ordering::Acquire) {
+        while !rt.shutting_down.load(Ordering::Acquire) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                sample_tray_snapshot(&rt.paths, true)
+            }));
+            let mut refresh = rt.refresh.lock().unwrap_or_else(|err| err.into_inner());
+            if !refresh.finish_sample() {
+                continue;
+            }
+            let Ok(fresh) = result else {
+                app_core::append_runtime_log(&rt.paths, "ERROR macOS tray refresh panicked");
+                return;
+            };
+            *rt.snapshot.lock().unwrap_or_else(|err| err.into_inner()) = fresh;
+            drop(refresh);
             let _ = rt.proxy.send_event(MacUserEvent::RefreshUi);
+            break;
         }
     });
 }
@@ -413,7 +443,6 @@ fn maybe_trigger_background_quota_refresh(rt: &Arc<MacTrayRuntime>) {
         let _guard = WorkerGuard {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
-            clear_refresh: false,
             clear_quota_refresh: true,
             clear_update_check: false,
         };
@@ -433,7 +462,7 @@ fn maybe_trigger_background_quota_refresh(rt: &Arc<MacTrayRuntime>) {
             }
         }));
         if !rt.shutting_down.load(Ordering::Acquire) {
-            trigger_background_refresh(&rt);
+            trigger_background_refresh(&rt, true);
         }
     });
 }
@@ -463,7 +492,6 @@ fn maybe_trigger_background_update_check(rt: &Arc<MacTrayRuntime>) {
         let _guard = WorkerGuard {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
-            clear_refresh: false,
             clear_quota_refresh: false,
             clear_update_check: true,
         };
@@ -502,7 +530,6 @@ fn spawn_guarded_action(
             let _guard = WorkerGuard {
                 rt: Arc::clone(&rt),
                 clear_action_busy: true,
-                clear_refresh: false,
                 clear_quota_refresh: false,
                 clear_update_check: false,
             };
@@ -522,25 +549,79 @@ fn spawn_guarded_action(
             }
         };
         if !rt.shutting_down.load(Ordering::Acquire) {
-            trigger_background_refresh(&rt);
+            trigger_background_refresh(&rt, true);
         }
         present_outcome(outcome);
     });
 }
 
-fn sync_macos_tray(tray: &TrayIcon, rt: &MacTrayRuntime) {
-    let snap = rt
-        .snapshot
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let busy = rt.action_busy.load(Ordering::Acquire);
-    if let Some(icon) = make_icon(snap.health) {
-        let _ = tray.set_icon(Some(icon));
+struct MenuBar {
+    icon: TrayIcon,
+    health: TrayHealth,
+    tooltip: String,
+    header: String,
+    displayed: TraySnapshot,
+    last_menu_update: Instant,
+}
+
+impl MenuBar {
+    fn new(displayed: TraySnapshot) -> tray_icon::Result<Self> {
+        let header = build_status_header(&displayed, &load_i18n_for(Some(&displayed.cfg)), false);
+        let tooltip = build_tooltip_text(&displayed);
+        let health = displayed.health;
+        let icon = TrayIconBuilder::new()
+            .with_icon(make_icon(health))
+            .with_tooltip(&tooltip)
+            .with_menu(Box::new(build_macos_menu(&displayed, &header)))
+            .build()?;
+        Ok(Self {
+            icon,
+            health,
+            tooltip,
+            header,
+            displayed,
+            last_menu_update: Instant::now(),
+        })
     }
-    let _ = tray.set_tooltip(Some(build_tooltip_text(&snap)));
-    let menu = build_macos_menu(&snap, busy);
-    tray.set_menu(Some(Box::new(menu)));
+
+    fn sync(&mut self, rt: &MacTrayRuntime) -> tray_icon::Result<()> {
+        let snap = rt
+            .snapshot
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if self.health != snap.health {
+            self.icon.set_icon(Some(make_icon(snap.health)))?;
+            self.health = snap.health;
+        }
+        let tooltip = build_tooltip_text(&snap);
+        if self.tooltip != tooltip {
+            self.icon.set_tooltip(Some(&tooltip))?;
+            self.tooltip = tooltip;
+        }
+        let busy = rt.action_busy.load(Ordering::Acquire);
+        let header = build_status_header(&snap, &load_i18n_for(Some(&snap.cfg)), busy);
+        let prev = &self.displayed;
+        let countdown_due = !snap.quotas.entries.is_empty()
+            && self.last_menu_update.elapsed() >= Duration::from_secs(60);
+        if countdown_due
+            || self.header != header
+            || prev.cfg != snap.cfg
+            || prev.proxy.is_external_ssh_only_occupier()
+                != snap.proxy.is_external_ssh_only_occupier()
+            || prev.patch_alerts != snap.patch_alerts
+            || prev.accounts != snap.accounts
+            || prev.quotas != snap.quotas
+            || prev.update_info != snap.update_info
+        {
+            self.icon
+                .set_menu(Some(Box::new(build_macos_menu(&snap, &header))));
+            self.header = header;
+            self.last_menu_update = Instant::now();
+        }
+        self.displayed = snap;
+        Ok(())
+    }
 }
 
 pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if_running: bool) {
@@ -562,13 +643,22 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
             return;
         }
     };
-    runtime_core::write_current_tray_instance_record(&paths);
+    let custom_data_dir =
+        match runtime_core::tray::macos_data_dir_override(custom_data_dir.as_deref()) {
+            Ok(dir) => dir,
+            Err(err) => {
+                show_error("AgDeck", &err.to_string());
+                return;
+            }
+        };
     let record_cleanup = TrayRecordCleanup(paths.clone());
     unix_signals::install_shutdown_handlers();
 
     let mut event_loop = EventLoopBuilder::<MacUserEvent>::with_user_event().build();
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
     event_loop.set_dock_visibility(false);
+    event_loop.set_activate_ignoring_other_apps(false);
+    TrayIconEvent::set_event_handler(Some(drop));
 
     let proxy = event_loop.create_proxy();
     let menu_proxy = proxy.clone();
@@ -581,7 +671,7 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
         paths,
         custom_data_dir,
         snapshot: Mutex::new(initial_snap),
-        refresh_in_flight: AtomicBool::new(false),
+        refresh: Mutex::new(RefreshState::default()),
         quota_refresh_in_flight: AtomicBool::new(false),
         update_check_in_flight: AtomicBool::new(false),
         action_busy: AtomicBool::new(false),
@@ -595,7 +685,7 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
     std::thread::spawn(move || {
         let interval = Duration::from_millis(u64::from(REFRESH_INTERVAL_MS));
         let mut last_tick = Instant::now();
-        trigger_background_refresh(&ticker_rt);
+        trigger_background_refresh(&ticker_rt, false);
         maybe_trigger_background_update_check(&ticker_rt);
         loop {
             std::thread::sleep(Duration::from_millis(200));
@@ -608,14 +698,14 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
             }
             if last_tick.elapsed() >= interval {
                 last_tick = Instant::now();
-                trigger_background_refresh(&ticker_rt);
+                trigger_background_refresh(&ticker_rt, false);
                 maybe_trigger_background_quota_refresh(&ticker_rt);
                 maybe_trigger_background_update_check(&ticker_rt);
             }
         }
     });
 
-    let mut tray_icon: Option<TrayIcon> = None;
+    let mut tray_icon: Option<MenuBar> = None;
     let mut single_guard = Some(single_guard);
     let mut record_cleanup = Some(record_cleanup);
 
@@ -629,39 +719,34 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .clone();
-                let mut builder = TrayIconBuilder::new()
-                    .with_tooltip(build_tooltip_text(&snap))
-                    .with_menu(Box::new(build_macos_menu(&snap, false)));
-                if let Some(icon) = make_icon(snap.health) {
-                    builder = builder.with_icon(icon);
-                }
-                match builder.build() {
-                    Ok(icon) => tray_icon = Some(icon),
+                match MenuBar::new(snap) {
+                    Ok(icon) => {
+                        tray_icon = Some(icon);
+                        runtime_core::write_current_tray_instance_record(&rt.paths);
+                    }
                     Err(e) => {
                         app_core::append_runtime_log(
                             &rt.paths,
                             &format!("ERROR macOS tray init failed: {e}"),
                         );
-                        *control_flow = ControlFlow::Exit;
+                        *control_flow = ControlFlow::ExitWithCode(1);
                     }
                 }
             }
             Event::UserEvent(MacUserEvent::RefreshUi) => {
-                if let Some(ref tray) = tray_icon
+                if let Some(ref mut tray) = tray_icon
                     && !rt.shutting_down.load(Ordering::Acquire)
+                    && let Err(err) = tray.sync(&rt)
                 {
-                    sync_macos_tray(tray, &rt);
+                    app_core::append_runtime_log(&rt.paths, &format!("ERROR macOS tray refresh failed: {err}"));
                 }
             }
             Event::UserEvent(MacUserEvent::Menu(ev)) => {
                 let Some(action) = TrayAction::from_menu_id(ev.id.as_ref()) else {
                     return;
                 };
-                let snap = rt
-                    .snapshot
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let Some(tray) = tray_icon.as_ref() else { return; };
+                let snap = tray.displayed.clone();
                 let i18n = load_i18n_for(Some(&snap.cfg));
                 let is_zh = i18n.locale().starts_with("zh");
 
@@ -719,4 +804,21 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RefreshState;
+
+    #[test]
+    fn switch_during_tray_refresh_discards_old_snapshot_and_requests_one_resample() {
+        let mut refresh = RefreshState::default();
+        assert!(refresh.request(false));
+        assert!(!refresh.request(true));
+        assert!(!refresh.request(true));
+        assert!(!refresh.finish_sample());
+        assert!(!refresh.request(false));
+        assert!(refresh.finish_sample());
+        assert!(refresh.request(true));
+    }
 }

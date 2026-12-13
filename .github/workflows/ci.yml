@@ -37,6 +37,14 @@ jobs:
           test -f dist/ci-smoke/LICENSE
           test -f dist/ci-smoke.tar.gz
           ./dist/ci-smoke/bin/agdeck-tray --version
+          if [ "$RUNNER_OS" = macOS ]; then
+            app=dist/ci-smoke/AgDeck.app
+            test "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")" = true
+            test "$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")" = agdeck-tray
+            codesign --verify --deep --strict "$app"
+            "$app/Contents/MacOS/agdeck" --version
+            ./dist/ci-smoke/agdeck --version
+          fi
           rm -rf dist/ci-smoke dist/ci-smoke.tar.gz
       - name: Smoke-test agdeck-tray binary (Windows)
         if: runner.os == 'Windows'

@@ -82,11 +82,14 @@ Requires **Rust 1.92+** (Edition 2024) on Windows, macOS, or Linux (Linux tray u
 ./scripts/package-release.sh --universal --archive
 ```
 
-Once packaged, open **`dist/AgDeck/agdeck`** (or **`dist\AgDeck\agdeck.exe`** on Windows) as the single entry point (`bin/agdeck-tray` auto-starts and auto-replaces stale tray processes automatically; flat `target/release/` layout also remains supported for development):
+**macOS** users can double-click `dist/AgDeck/AgDeck.app` in Finder to start the menu bar icon without opening Terminal or showing a Dock icon. Click the icon and select **Open AgDeck Console**. macOS may ask for permission to control Terminal on first use. You can move the app on its own. Put it in its final location before enabling sign-in autostart in the console settings. The packaging script creates an ad hoc signature without Apple notarization.
+
+Run **`dist/AgDeck/agdeck`** (or **`dist\AgDeck\agdeck.exe`** on Windows) to open the console and automatically start the tray by default. On macOS, `agdeck` and `bin/agdeck-tray` are relative symlinks into the app bundle. Keep the directory structure intact to use those commands.
 
 ```text
 dist/AgDeck/
-├── agdeck(.exe)          # Single user entry point (auto-starts & auto-updates tray)
+├── AgDeck.app/           # macOS menu bar app containing both tray and console
+├── agdeck(.exe)          # Console (auto-starts & auto-updates tray)
 └── bin/
     ├── agdeck-tray(.exe) # Internal system tray & direct shortcut launcher helper
     └── ag-patcher(.exe)  # Standalone patcher CLI (optional)

@@ -22,7 +22,7 @@ usage() {
   cat <<'EOF'
 Usage: ./scripts/package-release.sh [OPTIONS]
 
-Build and stage the single-entry AgDeck bundle for macOS or Linux.
+Build and stage AgDeck for macOS (menu bar app and CLI) or Linux (CLI).
 
 Options:
   --skip-build            Reuse existing compiled binaries instead of running cargo build
@@ -288,6 +288,13 @@ fi
 echo "[2/3] Staging single-entry layout into ${OUT_DIR} ..."
 mkdir -p "${OUT_DIR}" "${BIN_DIR}"
 
+if [ "${PLATFORM}" = macos ]; then
+  APP_DIR="${OUT_DIR}/AgDeck.app"
+  mkdir -p "${APP_DIR}/Contents/MacOS"
+  DST_CLI="${APP_DIR}/Contents/MacOS/agdeck"
+  DST_TRAY="${APP_DIR}/Contents/MacOS/agdeck-tray"
+fi
+
 # Remove any legacy flat sibling binaries left over at top level of OUT_DIR.
 for legacy in agdeck-tray ag-patcher; do
   if [ -e "${OUT_DIR}/${legacy}" ]; then
@@ -309,6 +316,34 @@ else
   fi
 fi
 
+if [ "${PLATFORM}" = macos ]; then
+  APP_VERSION="$(awk -F '"' '/^\[workspace.package\]/{pkg=1} pkg && /^version = /{print $2; exit}' "${REPO_ROOT}/Cargo.toml")"
+  test -n "${APP_VERSION}"
+  cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.zyphrzero.agdeck</string>
+  <key>CFBundleName</key><string>AgDeck</string>
+  <key>CFBundleExecutable</key><string>agdeck-tray</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
+  <key>CFBundleVersion</key><string>${APP_VERSION}</string>
+  <key>LSUIElement</key><true/>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>AgDeck uses Terminal to open or focus its console when you request it.</string>
+</dict>
+</plist>
+EOF
+  plutil -lint "${APP_DIR}/Contents/Info.plist"
+  codesign --force --sign - "${DST_CLI}"
+  codesign --force --sign - "${APP_DIR}"
+  codesign --verify --deep --strict "${APP_DIR}"
+  ln -sfn AgDeck.app/Contents/MacOS/agdeck "${OUT_DIR}/agdeck"
+  ln -sfn ../AgDeck.app/Contents/MacOS/agdeck-tray "${BIN_DIR}/agdeck-tray"
+fi
+
 if [ "${INCLUDE_DOCS}" -eq 1 ]; then
   for doc in LICENSE README.md README_EN.md; do
     if [ -f "${REPO_ROOT}/${doc}" ]; then
@@ -326,7 +361,10 @@ if [ "${MAKE_ARCHIVE}" -eq 1 ]; then
 fi
 
 echo "[3/3] Done! Single-entry package ready:"
-echo "  Entry  : ${DST_CLI}"
+if [ "${PLATFORM}" = macos ]; then
+  echo "  App    : ${APP_DIR}"
+fi
+echo "  Entry  : ${OUT_DIR}/agdeck"
 echo "  Helper : ${DST_TRAY}"
 if [ -f "${DST_PATCHER}" ]; then
   echo "  Patcher: ${DST_PATCHER}"

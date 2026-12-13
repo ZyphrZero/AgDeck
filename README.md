@@ -82,11 +82,14 @@ AgDeck/
 ./scripts/package-release.sh --universal --archive
 ```
 
-打包完成后，日常只需运行顶层唯一入口 **`dist/AgDeck/agdeck`**（Windows 为 **`dist\AgDeck\agdeck.exe`**），`bin/agdeck-tray` 会自动随控制台启动并在版本更新时自动热替换，无需手动打开：
+**macOS** 可以在 Finder 双击 `dist/AgDeck/AgDeck.app`，直接在顶部菜单栏显示状态图标，不打开终端或占用 Dock。点击图标，选择「打开 AgDeck 控制台」。首次使用时 macOS 可能会请求控制「终端」的权限。应用包可独立移动，建议先放到固定位置，再从控制台的「托盘与设置」开启登录启动。构建脚本使用本地临时签名，未做 Apple 公证。
+
+也可以运行 **`dist/AgDeck/agdeck`**（Windows 为 **`dist\AgDeck\agdeck.exe`**）打开控制台，默认自动拉起托盘。macOS 的 `agdeck` 和 `bin/agdeck-tray` 是指向应用包内程序的相对符号链接，使用这些命令时请保留整个目录结构。
 
 ```text
 dist/AgDeck/
-├── agdeck(.exe)          # 唯一入口（启动控制台，自动拉起/更新系统托盘）
+├── AgDeck.app/           # macOS 菜单栏应用，内含控制台和托盘
+├── agdeck(.exe)          # 启动控制台，自动拉起/更新系统托盘
 └── bin/
     ├── agdeck-tray(.exe) # 内部后台系统托盘与快捷方式直启组件
     └── ag-patcher(.exe)  # 独立解限 CLI（可选）

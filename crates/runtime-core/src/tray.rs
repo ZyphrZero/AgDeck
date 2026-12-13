@@ -228,6 +228,12 @@ pub fn find_tray_exe_near(current_exe: &Path) -> Option<PathBuf> {
 
 /// Locate `agdeck-tray.exe` in `bin\` next to the current binary, sibling to it, or in `PATH`.
 pub fn find_tray_exe() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Ok(cur) = std::env::current_exe().and_then(std::fs::canonicalize)
+        && let Some(found) = find_tray_exe_near(&cur)
+    {
+        return Some(found);
+    }
     if let Ok(cur) = std::env::current_exe()
         && let Some(found) = find_tray_exe_near(&cur)
     {
@@ -270,6 +276,12 @@ pub fn find_cli_exe_near(current_exe: &Path) -> Option<PathBuf> {
 
 /// Locate `agdeck.exe` next to or above the current binary (for `bin\agdeck-tray.exe`), or in `PATH`.
 pub fn find_cli_exe() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    if let Ok(cur) = std::env::current_exe().and_then(std::fs::canonicalize)
+        && let Some(found) = find_cli_exe_near(&cur)
+    {
+        return Some(found);
+    }
     if let Ok(cur) = std::env::current_exe()
         && let Some(found) = find_cli_exe_near(&cur)
     {
@@ -314,10 +326,9 @@ pub fn is_same_exe_path(a: &Path, b: &Path) -> bool {
 #[cfg(not(windows))]
 fn system_time_to_filetime_100ns(st: SystemTime) -> Option<u64> {
     let dur = st.duration_since(UNIX_EPOCH).ok()?;
-    let ticks_since_unix = dur
-        .as_secs()
-        .checked_mul(10_000_000)?
-        .checked_add(u64::from(dur.subsec_nanos() / 100))?;
+    let ticks_since_unix = dur.as_secs().checked_mul(10_000_000)?;
+    #[cfg(not(target_os = "macos"))]
+    let ticks_since_unix = ticks_since_unix.checked_add(u64::from(dur.subsec_nanos() / 100))?;
     WINDOWS_EPOCH_DIFF_100NS.checked_add(ticks_since_unix)
 }
 
@@ -528,6 +539,20 @@ pub fn is_tray_running(paths: &AppPaths) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+pub fn macos_data_dir_override(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
+    let overridden = explicit.is_some()
+        || ["AGDECK_DATA_DIR", "XDG_DATA_HOME"]
+            .iter()
+            .any(|key| std::env::var(key).is_ok_and(|value| !value.trim().is_empty()));
+    if overridden {
+        return Ok(Some(std::path::absolute(
+            AppPaths::resolve(explicit)?.root(),
+        )?));
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "macos")]
 fn macos_launch_agent_path() -> Result<PathBuf> {
     Ok(app_core::paths::user_home_dir()?
         .join("Library")
@@ -679,8 +704,8 @@ pub fn set_tray_autostart(custom_data_dir: Option<&Path>, enable: bool) -> Resul
                     "agdeck-tray not found in bin/ or next to agdeck; keep bin/agdeck-tray with agdeck".into(),
                 )
             })?;
-            let mut args = vec![exe.to_string_lossy().into_owned()];
-            if let Some(dir) = custom_data_dir {
+            let mut args = vec![std::fs::canonicalize(exe)?.to_string_lossy().into_owned()];
+            if let Some(dir) = macos_data_dir_override(custom_data_dir)? {
                 args.push("--data-dir".into());
                 args.push(dir.to_string_lossy().into_owned());
             }
@@ -710,7 +735,7 @@ pub fn set_tray_autostart(custom_data_dir: Option<&Path>, enable: bool) -> Resul
             );
             app_core::paths::atomic_write_bytes(&plist_path, plist.as_bytes(), false)?;
         } else if plist_path.exists() {
-            let _ = std::fs::remove_file(&plist_path);
+            std::fs::remove_file(&plist_path)?;
         }
         Ok(())
     }
@@ -1093,13 +1118,49 @@ fn spawn_tray_process(
     if let Some(parent) = exe.parent().filter(|d| d.is_dir()) {
         cmd.current_dir(parent);
     }
-    cmd.stdin(Stdio::null())
+    let child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
         .map_err(|e| RuntimeError::Tray(format!("Failed to start {}: {e}", exe.display())))?;
+    #[cfg(target_os = "macos")]
+    wait_for_menu_bar(child, &AppPaths::resolve(custom_data_dir)?)?;
+    #[cfg(not(target_os = "macos"))]
+    drop(child);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn wait_for_menu_bar(mut child: std::process::Child, paths: &AppPaths) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let record = tray_instance_record_path(paths);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() && is_tray_running(paths) {
+                return Ok(());
+            }
+            return Err(RuntimeError::Tray(format!(
+                "Menu bar helper exited during startup ({status})"
+            )));
+        }
+        if let Ok(bytes) = std::fs::read(&record)
+            && let Ok(instance) = serde_json::from_slice::<TrayInstanceRecord>(&bytes)
+            && instance.pid == child.id()
+            && is_tray_running(paths)
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(RuntimeError::Tray(format!(
+                "Menu bar startup not confirmed within 5s. Check {}",
+                paths.runtime_log_file().display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// Ensure the resident system tray icon (`agdeck-tray`) is running and matches the current
@@ -1110,6 +1171,10 @@ pub fn ensure_tray_started(
     custom_data_dir: Option<&Path>,
     quiet_if_running: bool,
 ) -> Result<TrayStartOutcome> {
+    #[cfg(target_os = "macos")]
+    let data_dir = macos_data_dir_override(custom_data_dir)?;
+    #[cfg(target_os = "macos")]
+    let custom_data_dir = data_dir.as_deref();
     if is_tray_running(paths) {
         let Some(target_exe) = find_tray_exe() else {
             return Ok(TrayStartOutcome::AlreadyUpToDate);
