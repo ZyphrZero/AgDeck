@@ -5,11 +5,14 @@ use std::sync::OnceLock;
 pub const MANAGER_CLIENT_GATE_OLD: &[u8] = b"ineligible";
 pub const MANAGER_CLIENT_GATE_NEW: &[u8] = b"inexigible";
 pub const MANAGER_CLIENT_GATE_DESC: &str = "ineligible->inexigible";
+const MANAGER_AUTH_X64_SIG: &str = r"(?:\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60|\x80\x78\x08\x00\x74.\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60)";
+const MANAGER_AUTH_X64_PATCHED: &str = r"(?:\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60|\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60)";
 
 pub struct GateSet {
     pub manager_x64: BinaryGate,
     pub manager_arm64: BinaryGate,
     pub cli_x64: BinaryGate,
+    pub cli_x64_padded: BinaryGate,
     pub cli_x64_rcx: BinaryGate,
     pub cli_elig_err_x64: BinaryGate,
     pub cli_arm64: BinaryGate,
@@ -58,8 +61,8 @@ pub fn gates() -> &'static GateSet {
 
         GateSet {
             manager_x64: BinaryGate::new(
-                r"\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60",
-                r"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60",
+                MANAGER_AUTH_X64_SIG,
+                MANAGER_AUTH_X64_PATCHED,
                 b"\xc6\x40\x08\x01\x90\x90",
                 0,
                 "hasValidAuth=true (x64)",
@@ -83,6 +86,16 @@ pub fn gates() -> &'static GateSet {
                 b"\x48\x85\xc0\x90",
                 9,
                 "eligibility screen off (x64, rax)",
+                Some(b"\x80\x78\x08\x00"),
+                Some(BinaryArch::X64),
+                false,
+            ),
+            cli_x64_padded: BinaryGate::new(
+                r"\x48\x85\xc0\x0f\x84....\x80\x78\x08\x00\x0f\x1f\x40\x00\x0f\x85....\x48\x8b\x48\x50",
+                r"\x48\x85\xc0\x0f\x84....\x48\x85\xc0\x90\x0f\x1f\x40\x00\x0f\x85....\x48\x8b\x48\x50",
+                b"\x48\x85\xc0\x90",
+                9,
+                "eligibility screen off (x64, padded helper)",
                 Some(b"\x80\x78\x08\x00"),
                 Some(BinaryArch::X64),
                 false,
@@ -158,8 +171,8 @@ pub fn gates() -> &'static GateSet {
                 false,
             ),
             cli_embedded_auth_x64: BinaryGate::new(
-                r"\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60",
-                r"\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60",
+                MANAGER_AUTH_X64_SIG,
+                MANAGER_AUTH_X64_PATCHED,
                 b"\xc6\x40\x08\x01\x90\x90",
                 0,
                 "embedded server hasValidAuth=true (x64)",
@@ -245,6 +258,7 @@ pub fn cli_required_nodes() -> Vec<GateNode<'static>> {
     let g = gates();
     vec![
         GateNode::Single(&g.cli_x64),
+        GateNode::Single(&g.cli_x64_padded),
         GateNode::Single(&g.cli_x64_rcx),
         GateNode::Single(&g.cli_elig_err_x64),
         GateNode::Single(&g.cli_arm64),
@@ -260,6 +274,7 @@ pub fn cli_required_nodes_for_arch(arch: BinaryArch) -> Vec<GateNode<'static>> {
     match arch {
         BinaryArch::X64 => vec![
             GateNode::Single(&g.cli_x64),
+            GateNode::Single(&g.cli_x64_padded),
             GateNode::Single(&g.cli_x64_rcx),
             GateNode::Single(&g.cli_elig_err_x64),
         ],

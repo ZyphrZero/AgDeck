@@ -89,37 +89,73 @@ mod tests {
 
     #[test]
     fn manager_dual_gate_and_client_gate_roundtrip() {
-        let mut bin = Vec::new();
-        bin.extend_from_slice(&[0x90; 32]);
-        // MANAGER_GATE_X64 unpatched
-        bin.extend_from_slice(b"\x80\x78\x08\x00\x74\x3b\x48\x8b\x54\x24\x70\x48\x89\x50\x60");
-        bin.extend_from_slice(&[0x00; 32]);
-        bin.extend_from_slice(b"{\"ineligible\":true,\"ineligible_tiers\":[]}");
+        let manager_gates: [&[u8]; 2] = [
+            b"\x80\x78\x08\x00\x74\x3b\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
+            b"\x80\x78\x08\x00\x74\x2d\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
+        ];
 
-        let (elig, orch, _) = inspect_manager_bytes(&bin);
-        assert_eq!(elig, GateState::Unpatched);
-        assert_eq!(orch, GateState::NotApplicable);
+        for manager_gate in manager_gates {
+            let mut bin = Vec::new();
+            bin.extend_from_slice(&[0x90; 32]);
+            bin.extend_from_slice(manager_gate);
+            bin.extend_from_slice(&[0x00; 32]);
+            bin.extend_from_slice(b"{\"ineligible\":true,\"ineligible_tiers\":[]}");
 
-        let (patched, prev, applied) = transform_manager_eligibility(&bin, false).unwrap();
-        assert_eq!(prev, GateState::Unpatched);
-        assert_eq!(applied.len(), 2);
-        assert_eq!(patched.len(), bin.len());
+            let (elig, orch, _) = inspect_manager_bytes(&bin);
+            assert_eq!(elig, GateState::Unpatched);
+            assert_eq!(orch, GateState::NotApplicable);
 
-        let (elig2, _, _) = inspect_manager_bytes(&patched);
-        assert_eq!(elig2, GateState::Patched);
+            let (patched, prev, applied) = transform_manager_eligibility(&bin, false).unwrap();
+            assert_eq!(prev, GateState::Unpatched);
+            assert_eq!(applied.len(), 2);
+            assert_eq!(patched.len(), bin.len());
 
-        // Partial state detection (auth patched, one ineligible left)
-        let mut partial = patched.clone();
-        let pos = partial
-            .windows(10)
-            .position(|w| w == b"inexigible")
-            .unwrap();
-        partial[pos..pos + 10].copy_from_slice(b"ineligible");
-        assert_eq!(inspect_manager_bytes(&partial).0, GateState::Partial);
-        let (repaired, prev2, _) = transform_manager_eligibility(&partial, false).unwrap();
-        assert_eq!(prev2, GateState::Partial);
-        assert_eq!(inspect_manager_bytes(&repaired).0, GateState::Patched);
-        assert_eq!(apply_client_gate(&mut repaired.clone(), &[]), 0);
+            let (elig2, _, _) = inspect_manager_bytes(&patched);
+            assert_eq!(elig2, GateState::Patched);
+
+            let mut partial = patched.clone();
+            let pos = partial
+                .windows(10)
+                .position(|w| w == b"inexigible")
+                .unwrap();
+            partial[pos..pos + 10].copy_from_slice(b"ineligible");
+            assert_eq!(inspect_manager_bytes(&partial).0, GateState::Partial);
+            let (repaired, prev2, _) = transform_manager_eligibility(&partial, false).unwrap();
+            assert_eq!(prev2, GateState::Partial);
+            assert_eq!(inspect_manager_bytes(&repaired).0, GateState::Patched);
+            assert_eq!(apply_client_gate(&mut repaired.clone(), &[]), 0);
+        }
+    }
+
+    #[test]
+    fn cli_embedded_auth_accepts_disp32_manager_gate() {
+        let gate = &crate::gates::gates().cli_embedded_auth_x64;
+        let mut bin = vec![0x90; 32];
+        bin.extend_from_slice(
+            b"\x80\x78\x08\x00\x74\x2d\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
+        );
+
+        let unpatched = gate.resolve(&bin).unwrap();
+        assert_eq!(unpatched.state, GateState::Unpatched);
+        let offset = unpatched.offsets[0];
+        bin[offset..offset + unpatched.fix.len()].copy_from_slice(unpatched.fix);
+        assert_eq!(gate.resolve(&bin).unwrap().state, GateState::Patched);
+    }
+
+    #[test]
+    fn cli_x64_padded_helper_roundtrip() {
+        let gate = &crate::gates::gates().cli_x64_padded;
+        let mut bin = b"prefix".to_vec();
+        bin.extend_from_slice(
+            b"\x48\x85\xc0\x0f\x84\xbb\x01\x00\x00\x80\x78\x08\x00\x0f\x1f\x40\x00\x0f\x85\xad\x01\x00\x00\x48\x8b\x48\x50",
+        );
+        bin.extend_from_slice(b"suffix");
+
+        let unpatched = gate.resolve(&bin).unwrap();
+        assert_eq!(unpatched.state, GateState::Unpatched);
+        let offset = unpatched.offsets[0];
+        bin[offset..offset + unpatched.fix.len()].copy_from_slice(unpatched.fix);
+        assert_eq!(gate.resolve(&bin).unwrap().state, GateState::Patched);
     }
 
     #[test]
@@ -130,8 +166,15 @@ mod tests {
             b"\x48\x85\xc0\x0f\x84\x11\x22\x33\x44\x80\x78\x08\x00\x0f\x85\x55\x66\x77\x88",
         );
         bin.extend_from_slice(&[0x00; 16]);
+        // CLI_GATE_X64_PADDED
+        bin.extend_from_slice(
+            b"\x48\x85\xc0\x0f\x84\xbb\x01\x00\x00\x80\x78\x08\x00\x0f\x1f\x40\x00\x0f\x85\xad\x01\x00\x00\x48\x8b\x48\x50",
+        );
+        bin.extend_from_slice(&[0x00; 16]);
         // CLI_GATE_X64_RCX
-        bin.extend_from_slice(b"\x48\x85\xc9\x0f\x84\x01\x02\x03\x04\x80\x79\x08\x00\x0f\x85\x05\x06\x07\x08\x48\x89\xc8");
+        bin.extend_from_slice(
+            b"\x48\x85\xc0\x0f\x85\x62\x03\x00\x00\x48\x85\xc9\x0f\x84\xc7\x01\x00\x00\x80\x79\x08\x00\x0f\x85\xbd\x01\x00\x00\x48\x89\xc8\xe8\xfa\x6b\xfa\xff",
+        );
         bin.extend_from_slice(&[0x00; 16]);
         // Embedded ZIP main.js with Orchestrator role filter
         let js = concat!(
@@ -151,7 +194,7 @@ mod tests {
 
         // Apply eligibility only -> orchestrator remains untouched
         let (bin_elig, _, applied) = transform_agy_eligibility(&bin, false).unwrap();
-        assert_eq!(applied.len(), 2);
+        assert_eq!(applied.len(), 3);
         assert_eq!(
             inspect_agy_bytes(&bin_elig),
             (GateState::Patched, GateState::Unpatched)
