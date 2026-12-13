@@ -2395,11 +2395,11 @@ fn render_accounts(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
             p,
             st.i18n.text("action.launch.toggle_hot_switch"),
             if is_zh {
-                "关闭时：每次切号都会安全关闭客户端、完成 Keyring / ~/.gemini / state.vscdb / 设备指纹四端同步后再免 TUN 重启（最稳妥）。\n开启时：当目标账号出口未变且未开 IDE，采用防竞态热切（先写库 -> 杀 language_server -> 二次断言回写 -> 等待 15s 自动重建，失败则自动降级完整重启）。"
+                "开启时（默认）：当目标客户端（Antigravity APP 或 Antigravity IDE）正在运行且出口未变，采用防竞态无感热切（先写目标凭据 -> 校验落盘 -> 仅终止后代 language_server/agy 子进程 -> 二次断言回写 -> 100ms 敏捷轮询等待 15s 原地拉起，保留所有未保存编辑器/终端；超时自动降级完整重启）。\n关闭时：每次切号均安全关闭目标客户端并同步凭据后免 TUN 重启。"
             } else {
-                "OFF: cleanly restarts Antigravity after syncing Keyring, ~/.gemini, state.vscdb & device fingerprint.\nON: race-free hot-switch (write -> kill language_server -> re-assert -> wait 15s, auto-degrades to full restart on failure)."
+                "ON (default): race-free hot-switch for running Antigravity APP or IDE (write credentials -> verify flush -> kill descendant language_server/agy -> re-assert -> 100ms poll up to 15s, auto-degrades to clean restart on timeout).\nOFF: always cleanly closes and restarts the target client."
             },
-            "hot_switch_kill_ls_only (language_server.exe)",
+            "hot_switch_kill_ls_only (language_server / agy --hub)",
         ),
         Some(AccountsItem::AutoRefreshCycle) => plain_help_lines(
             p,

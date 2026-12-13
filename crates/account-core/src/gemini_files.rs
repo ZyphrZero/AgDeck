@@ -67,6 +67,20 @@ pub fn write_gemini_files(
     acc: &AccountRecord,
     home_override: Option<&Path>,
 ) -> Result<Vec<PathBuf>> {
+    write_gemini_files_scoped(acc, crate::vscdb::CredentialTargetScope::All, home_override)
+}
+
+/// Write `~/.gemini/*` credential files isolated by target scope (`Antigravity-Manager` `#3728` & `#4240`):
+/// - `Cli` (`agy`): writes **only** `~/.gemini/antigravity-cli/antigravity-oauth-token` so Classic APP / Hub
+///   shared files (`jetski-standalone-oauth-token`, `antigravity/antigravity-oauth-token`, `oauth_creds.json`,
+///   `google_accounts.json`) are never polluted by standalone `agy` CLI account switches.
+/// - `App` / `Ide`: writes Classic/Hub shared files **without** overwriting `~/.gemini/antigravity-cli/antigravity-oauth-token`.
+/// - `All`: writes both Classic/Hub shared files and `antigravity-cli/antigravity-oauth-token`.
+pub fn write_gemini_files_scoped(
+    acc: &AccountRecord,
+    scope: crate::vscdb::CredentialTargetScope,
+    home_override: Option<&Path>,
+) -> Result<Vec<PathBuf>> {
     let home = match home_override {
         Some(p) => p.to_path_buf(),
         None => user_home_dir()?,
@@ -74,6 +88,12 @@ pub fn write_gemini_files(
     let gemini_dir = home.join(".gemini");
     let agy_dir = gemini_dir.join("antigravity-cli");
     let payload = Zeroizing::new(build_keyring_payload(acc));
+
+    if scope.is_cli_only() {
+        let agy_token = agy_dir.join("antigravity-oauth-token");
+        atomic_write_bytes(&agy_token, payload.as_bytes(), true)?;
+        return Ok(vec![agy_token]);
+    }
 
     let mut written = Vec::with_capacity(5);
 
@@ -89,9 +109,11 @@ pub fn write_gemini_files(
         written.push(hub_token);
     }
 
-    let agy_token = agy_dir.join("antigravity-oauth-token");
-    atomic_write_bytes(&agy_token, payload.as_bytes(), true)?;
-    written.push(agy_token);
+    if scope == crate::vscdb::CredentialTargetScope::All {
+        let agy_token = agy_dir.join("antigravity-oauth-token");
+        atomic_write_bytes(&agy_token, payload.as_bytes(), true)?;
+        written.push(agy_token);
+    }
 
     let oauth_creds = gemini_dir.join("oauth_creds.json");
     let oauth_json = Zeroizing::new(build_oauth_creds_json(acc));
@@ -104,4 +126,54 @@ pub fn write_gemini_files(
     written.push(google_accounts);
 
     Ok(written)
+}
+
+/// Verify that expected `~/.gemini/*` credential files contain the target account's `refresh_token`
+/// before killing `language_server` during hot-switch (`Antigravity-Manager` `#4026`).
+/// If a concurrent writer or transient flush delay left stale contents, re-writes immediately.
+pub fn ensure_gemini_files_flushed(
+    acc: &AccountRecord,
+    scope: crate::vscdb::CredentialTargetScope,
+    home_override: Option<&Path>,
+) -> Result<()> {
+    let Some(expected_rt) = acc
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let home = match home_override {
+        Some(p) => p.to_path_buf(),
+        None => user_home_dir()?,
+    };
+    let gemini_dir = home.join(".gemini");
+    let check_paths: Vec<PathBuf> = if scope.is_cli_only() {
+        vec![gemini_dir.join("antigravity-cli/antigravity-oauth-token")]
+    } else {
+        vec![
+            gemini_dir.join("jetski-standalone-oauth-token"),
+            gemini_dir.join("oauth_creds.json"),
+        ]
+    };
+
+    let all_match = check_paths.iter().all(|p| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("token")
+                    .and_then(|t| t.get("refresh_token"))
+                    .or_else(|| v.get("refresh_token"))
+                    .and_then(|r| r.as_str())
+                    .map(|r| r.trim() == expected_rt)
+            })
+            .unwrap_or(false)
+    });
+
+    if !all_match {
+        let _ = write_gemini_files_scoped(acc, scope, Some(&home))?;
+    }
+    Ok(())
 }

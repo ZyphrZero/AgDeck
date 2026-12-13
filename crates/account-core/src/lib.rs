@@ -16,21 +16,30 @@ pub use device::{
     ensure_account_device_profile, ensure_machine_baseline_captured, generate_device_profile,
     load_device_baseline, read_storage_profile, restore_machine_baseline_to_disk,
     save_device_baseline_once, sync_all_existing_device_and_onboarding,
-    sync_app_storage_onboarding, write_storage_profile,
+    sync_app_storage_onboarding, sync_scoped_device_and_onboarding, write_storage_profile,
 };
 pub use error::{AccountError, Result};
-pub use gemini_files::write_gemini_files;
+pub use gemini_files::{
+    ensure_gemini_files_flushed, write_gemini_files, write_gemini_files_scoped,
+};
 pub use keyring::{
-    CRED_MAX_BLOB_BYTES, CredentialSummary, KEYRING_TARGET, KEYRING_USER, build_keyring_payload,
-    build_keyring_payload_bounded, capture_active_account, decode_credential_bytes,
-    parse_keyring_account, parse_keyring_account_with_fallback, read_active_email,
-    read_windows_credential, read_windows_credential_raw, summarize_credential,
-    write_windows_credential, write_windows_credential_raw,
+    CRED_MAX_BLOB_BYTES, CredentialSummary, GO_KEYRING_BASE64_PREFIX, KEYRING_SERVICE,
+    KEYRING_TARGET, KEYRING_USER, KeychainLookupOutcome, KeychainReadCoordinator,
+    MACOS_SECURITY_MAX_JSON_BYTES, build_keyring_payload, build_keyring_payload_bounded,
+    build_keyring_payload_for_os, capture_active_account, capture_active_account_with_roots,
+    classify_linux_secret_tool_failure, classify_macos_security_failure, decode_credential_bytes,
+    discover_local_oauth_states, encode_macos_go_keyring_secret, invalidate_system_keychain_cache,
+    oauth_state_to_account_record, parse_keyring_account, parse_keyring_account_with_fallback,
+    parse_oauth_state_json, read_active_email, read_active_email_for_scope,
+    read_system_keyring_only, read_windows_credential, read_windows_credential_raw,
+    read_windows_credential_raw_with_cache, resolve_go_keyring_service_account,
+    summarize_credential, write_windows_credential, write_windows_credential_raw,
 };
 pub use oauth::{
     BUILTIN_GCP_CLIENT_KEY, BUILTIN_PERSONAL_CLIENT_KEY, OAuthClientCreds, PreparedOAuthSession,
     RefreshTokenError, RefreshedToken, build_proxy_agent, builtin_oauth_client,
     ensure_fresh_token_via_proxy, extract_code_from_manual_input,
+    extract_refresh_tokens_from_input, hydrate_imported_oauth_state_via_proxy,
     import_account_from_refresh_token, open_browser_safe, redact_proxy_url,
     refresh_access_token_via_proxy, resolve_candidate_oauth_clients, resolve_custom_oauth_client,
     resolve_oauth_client, run_oauth_login_via_proxy,
@@ -46,8 +55,10 @@ pub use vault::{
     read_keyring_backup, read_keyring_backup_raw, save_vault,
 };
 pub use vscdb::{
-    discover_client_data_roots, discover_existing_state_dbs, inject_token_to_vscdb,
-    sync_all_existing_vscdb, write_service_machine_ids,
+    CredentialTargetScope, ImportedOAuthState, discover_client_data_roots,
+    discover_client_data_roots_scoped, discover_existing_state_dbs,
+    discover_existing_state_dbs_scoped, extract_oauth_state_from_vscdb, inject_token_to_vscdb,
+    sync_all_existing_vscdb, sync_scoped_vscdb, write_service_machine_ids,
 };
 
 #[derive(Debug, Clone)]
@@ -56,6 +67,7 @@ pub struct WriteCredentialsOptions {
     pub write_files: bool,
     pub write_vscdb: bool,
     pub write_device: bool,
+    pub target_scope: CredentialTargetScope,
 }
 
 impl Default for WriteCredentialsOptions {
@@ -65,6 +77,7 @@ impl Default for WriteCredentialsOptions {
             write_files: true,
             write_vscdb: true,
             write_device: true,
+            target_scope: CredentialTargetScope::All,
         }
     }
 }
@@ -124,11 +137,12 @@ pub fn apply_account_credentials_with_roots(
     };
 
     let mut keyring_written = false;
+    let is_cli_only = opts.target_scope.is_cli_only();
     if opts.write_keyring {
-        let (payload, trimmed_optional) = build_keyring_payload_bounded(acc);
+        let (payload, trimmed_optional) = build_keyring_payload_for_os(acc);
         if trimmed_optional {
             warnings.push(
-                "Trimmed optional fields (id_token / ephemeral access_token) from OS keyring entry to stay within 2560-byte limit."
+                "Trimmed optional fields (id_token / ephemeral access_token) from OS keyring entry to stay within platform keyring limit."
                     .into(),
             );
         }
@@ -136,6 +150,8 @@ pub fn apply_account_credentials_with_roots(
             Ok(()) => {
                 keyring_written = true;
             }
+            // `agy` CLI strictly requires system credential store confirmation (`Antigravity-Manager` #4240).
+            Err(err) if is_cli_only => return Err(err),
             Err(err) if !cfg!(windows) && (opts.write_files || opts.write_vscdb) => {
                 warnings.push(format!(
                     "OS keyring sync skipped ({err}); credentials will still be synchronized via ~/.gemini/* and state.vscdb."
@@ -145,7 +161,7 @@ pub fn apply_account_credentials_with_roots(
         }
     }
     let files_written = if opts.write_files {
-        match write_gemini_files(acc, None) {
+        match write_gemini_files_scoped(acc, opts.target_scope, None) {
             Ok(written) => written,
             Err(err) => {
                 // Roll back Keyring from the backup we just captured to avoid split-brain state.
@@ -162,19 +178,39 @@ pub fn apply_account_credentials_with_roots(
         Vec::new()
     };
 
+    // When switching `agy` CLI (`target_scope == Cli`), verify system Keyring readback immediately
+    // (`Antigravity-Manager` `verify_agy_credentials` parity).
+    if is_cli_only && opts.write_keyring {
+        let expected_rt = acc
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default();
+        let stored_rt = read_system_keyring_only(true)?
+            .map(|s| s.refresh_token)
+            .unwrap_or_default();
+        if expected_rt.is_empty() || expected_rt != stored_rt.trim() {
+            return Err(AccountError::Keyring(
+                "Stored agy credentials in OS Keyring do not match the selected account; switch was not confirmed."
+                    .into(),
+            ));
+        }
+    }
+
     let mut storage_written = Vec::new();
     let mut app_storage_written = Vec::new();
     let mut baseline_captured = false;
-    if opts.write_device {
-        let drep = sync_all_existing_device_and_onboarding(paths, acc, app_exe, ide_exe);
+    if opts.write_device && !is_cli_only {
+        let drep =
+            sync_scoped_device_and_onboarding(opts.target_scope, paths, acc, app_exe, ide_exe);
         storage_written = drep.storage_written;
         app_storage_written = drep.app_storage_written;
         baseline_captured = drep.baseline_captured;
         warnings.extend(drep.warnings);
     }
 
-    let vscdb_written = if opts.write_vscdb {
-        let (dbs, db_warns) = sync_all_existing_vscdb(acc, app_exe, ide_exe);
+    let vscdb_written = if opts.write_vscdb && !is_cli_only {
+        let (dbs, db_warns) = sync_scoped_vscdb(opts.target_scope, acc, app_exe, ide_exe);
         warnings.extend(db_warns);
         dbs
     } else {
@@ -423,5 +459,182 @@ mod tests {
         .unwrap();
         client_thread.join().unwrap();
         assert_eq!(code, "auth_code_999");
+    }
+
+    #[test]
+    fn macos_go_keyring_base64_coordinator_and_target_file_isolation() {
+        // 1. go-keyring service/account resolution & base64 envelope roundtrip + idempotency.
+        assert_eq!(
+            resolve_go_keyring_service_account("gemini:antigravity", "antigravity"),
+            ("gemini", "antigravity")
+        );
+        let raw_json = r#"{"token":{"access_token":"ya29.1","refresh_token":"1//rt_abc123456","expiry":"2030-01-01T00:00:00.000000Z"},"id_token_email":"mac@example.com"}"#;
+        let encoded = encode_macos_go_keyring_secret(raw_json.as_bytes());
+        assert!(encoded.starts_with(GO_KEYRING_BASE64_PREFIX));
+        // Lossless backup re-encode must be idempotent (never double-wrapped).
+        assert_eq!(encode_macos_go_keyring_secret(encoded.as_bytes()), encoded);
+        assert_eq!(decode_credential_bytes(encoded.as_bytes()), raw_json);
+        let parsed = parse_keyring_account(&encoded).unwrap();
+        assert_eq!(parsed.email, "mac@example.com");
+        assert_eq!(parsed.refresh_token.as_deref(), Some("1//rt_abc123456"));
+
+        // 2. KeychainReadCoordinator single-flight caching, sticky denial, and invalidation.
+        let coord = KeychainReadCoordinator::new(std::time::Duration::from_secs(60), None);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let r1 = coord.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            KeychainLookupOutcome::Denied("user canceled".into())
+        });
+        let r2 = coord.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            KeychainLookupOutcome::Found("should_not_run".into())
+        });
+        assert_eq!(r1, KeychainLookupOutcome::Denied("user canceled".into()));
+        assert_eq!(r2, r1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        coord.invalidate("gemini", "antigravity");
+        let r3 = coord.read_with("gemini", "antigravity", false, || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            KeychainLookupOutcome::Found("ok".into())
+        });
+        assert_eq!(r3, KeychainLookupOutcome::Found("ok".into()));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        assert_eq!(
+            classify_macos_security_failure(Some(44), "The specified item could not be found"),
+            KeychainLookupOutcome::NotFound
+        );
+        assert!(matches!(
+            classify_macos_security_failure(Some(128), "User canceled the operation."),
+            KeychainLookupOutcome::Denied(_)
+        ));
+        assert!(matches!(
+            classify_linux_secret_tool_failure(Some(1), "Cannot autolaunch D-Bus without X11"),
+            KeychainLookupOutcome::Denied(_)
+        ));
+
+        // 3. Target-scoped `~/.gemini/*` isolation (#3728 & #4240).
+        let tmp = TempDir::new().unwrap();
+        let make_acc = |email: &str, rt: &str| AccountRecord {
+            index: 1,
+            email: email.into(),
+            alias: None,
+            bound_exit_id: None,
+            refresh_token: Some(rt.into()),
+            access_token: "ya29.tok".into(),
+            expires_at_ms: 1_900_000_000_000,
+            id_token: None,
+            client_kind: OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
+            project_id: Some("proj-a".into()),
+            device_profile: None,
+            device_history: Vec::new(),
+            created_at: "2026-12-04T00:00:00Z".into(),
+            last_used_at: None,
+        };
+
+        let app_acc = make_acc("classic@example.com", "1//classic_refresh_token");
+        let cli_acc = make_acc("cli@example.com", "1//cli_refresh_token");
+
+        // App switch writes Classic shared files WITHOUT creating/clobbering antigravity-cli token.
+        write_gemini_files_scoped(&app_acc, CredentialTargetScope::App, Some(tmp.path())).unwrap();
+        assert!(
+            tmp.path()
+                .join(".gemini/jetski-standalone-oauth-token")
+                .is_file()
+        );
+        assert!(
+            !tmp.path()
+                .join(".gemini/antigravity-cli/antigravity-oauth-token")
+                .exists()
+        );
+
+        // Cli (`agy`) switch writes ONLY antigravity-cli token WITHOUT clobbering Classic shared files.
+        write_gemini_files_scoped(&cli_acc, CredentialTargetScope::Cli, Some(tmp.path())).unwrap();
+        let cli_raw = std::fs::read_to_string(
+            tmp.path()
+                .join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        )
+        .unwrap();
+        let classic_raw =
+            std::fs::read_to_string(tmp.path().join(".gemini/jetski-standalone-oauth-token"))
+                .unwrap();
+        assert_eq!(
+            parse_keyring_account(&cli_raw).unwrap().email,
+            "cli@example.com"
+        );
+        assert_eq!(
+            parse_keyring_account(&classic_raw).unwrap().email,
+            "classic@example.com"
+        );
+
+        // Subsequent App switch preserves standalone agy CLI token too.
+        let app_acc2 = make_acc("classic2@example.com", "1//classic2_refresh_token");
+        write_gemini_files_scoped(&app_acc2, CredentialTargetScope::App, Some(tmp.path())).unwrap();
+        let cli_raw_after = std::fs::read_to_string(
+            tmp.path()
+                .join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        )
+        .unwrap();
+        assert_eq!(
+            parse_keyring_account(&cli_raw_after).unwrap().email,
+            "cli@example.com"
+        );
+    }
+
+    #[test]
+    fn batch_refresh_token_extraction_and_vscdb_state_extraction_roundtrip() {
+        let json_input = r#"[
+            {"email":"a@example.com","refresh_token":"1//0gAAA_first_token_12345"},
+            {"token":{"refresh_token":"1//0gBBB_second_token_67890"}},
+            {"refresh_token":"1//0gAAA_first_token_12345"}
+        ]"#;
+        assert_eq!(
+            extract_refresh_tokens_from_input(json_input),
+            vec![
+                "1//0gAAA_first_token_12345".to_string(),
+                "1//0gBBB_second_token_67890".to_string(),
+            ]
+        );
+        let text_input = "acct1: 1//0gCCC_regex_token_11111\nacct2: 1//0gDDD_regex_token_22222";
+        assert_eq!(
+            extract_refresh_tokens_from_input(text_input),
+            vec![
+                "1//0gCCC_regex_token_11111".to_string(),
+                "1//0gDDD_regex_token_22222".to_string(),
+            ]
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("state.vscdb");
+        let acc = AccountRecord {
+            index: 1,
+            email: "ide-user@corp.example.com".into(),
+            alias: None,
+            bound_exit_id: None,
+            refresh_token: Some("1//0gEEE_vscdb_roundtrip_token".into()),
+            access_token: "ya29.vscdb-access".into(),
+            expires_at_ms: 1_900_000_000_000,
+            id_token: None,
+            client_kind: OAuthClientKind::Gcp,
+            oauth_client_key: Some("antigravity_gcp".into()),
+            is_gcp_tos: true,
+            project_id: Some("enterprise-proj-77".into()),
+            device_profile: None,
+            device_history: Vec::new(),
+            created_at: "2026-12-05T00:00:00Z".into(),
+            last_used_at: None,
+        };
+        inject_token_to_vscdb(&db, &acc).unwrap();
+        let extracted = extract_oauth_state_from_vscdb(&db).unwrap();
+        assert_eq!(extracted.refresh_token, "1//0gEEE_vscdb_roundtrip_token");
+        assert_eq!(
+            extracted.email.as_deref(),
+            Some("ide-user@corp.example.com")
+        );
+        assert_eq!(extracted.project_id.as_deref(), Some("enterprise-proj-77"));
+        assert!(extracted.is_gcp_tos);
     }
 }

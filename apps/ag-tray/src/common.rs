@@ -1039,8 +1039,10 @@ pub fn execute_background_action(
                     );
                 }
             };
+            let target = runtime_core::resolve_smart_switch_target(None, &cfg);
             let opts = SwitchOptions {
                 hot_kill_ls_only: cfg.targets.hot_switch_kill_ls_only,
+                target,
                 ..Default::default()
             };
             match switch_account_fail_closed(&paths, &mut cfg, &sec, &acc_email, &opts) {
@@ -1052,7 +1054,9 @@ pub fn execute_background_action(
                         .map(|q| format!("\n\n{}", q.detailed_text_summary(is_zh, now_ts)))
                         .or_else(|| r.quota_summary.as_deref().map(|s| format!("\n\n{s}")))
                         .unwrap_or_default();
-                    let mode_note = if r.hot_switched {
+                    let mode_note = if target == runtime_core::LaunchTarget::Cli {
+                        if is_zh { "（agy CLI）" } else { " (agy CLI)" }
+                    } else if r.hot_switched {
                         if is_zh {
                             "（无感热切）"
                         } else {
@@ -1061,17 +1065,7 @@ pub fn execute_background_action(
                     } else {
                         ""
                     };
-                    let msg = if cfg!(target_os = "macos") && is_zh {
-                        format!(
-                            "本地账号已更新为 {}。请在 Antigravity 确认登录账号。{q_tail}",
-                            r.email
-                        )
-                    } else if cfg!(target_os = "macos") {
-                        format!(
-                            "Local account updated to {}. Check the signed-in account in Antigravity.{q_tail}",
-                            r.email
-                        )
-                    } else if is_zh {
+                    let msg = if is_zh {
                         format!("已切换到账号 {}{mode_note}{q_tail}", r.email)
                     } else {
                         format!("Switched account to {}{mode_note}{q_tail}", r.email)

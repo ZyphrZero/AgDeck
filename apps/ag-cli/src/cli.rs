@@ -301,14 +301,18 @@ pub enum AccountCmd {
     List,
     /// Show currently active Windows Credential Manager summary (read-only)
     Show,
-    /// Capture currently signed-in Windows Credential Manager / ~/.gemini account into DPAPI vault
+    /// Capture signed-in local Antigravity account(s) (OS Keyring/Keychain, ~/.gemini/*, APP/IDE state.vscdb) into encrypted vault
     Capture {
         #[arg(long)]
         alias: Option<String>,
+        /// Offline capture only (skip online token hydration via proxy)
+        #[arg(long)]
+        offline: bool,
     },
-    /// Fail-Closed account switch (auto-switches bound exit, refreshes token & syncs Keyring/files/state.vscdb/device profile)
+    /// Fail-Closed account switch (omit query to round-robin next healthy account; supports --target auto|app|ide|cli)
     Switch {
-        query: String,
+        /// Account index, email, or alias (omit to auto-select next healthy account in vault)
+        query: Option<String>,
         #[arg(long)]
         no_keyring: bool,
         #[arg(long)]
@@ -328,7 +332,8 @@ pub enum AccountCmd {
         no_launch: bool,
         #[arg(long)]
         monitor: bool,
-        #[arg(long, default_value = "app")]
+        /// Target client: auto | app | ide | cli (agy)
+        #[arg(long, default_value = "auto")]
         target: String,
     },
     /// Browser OAuth login with token exchange strictly routed via local proxy mixed port

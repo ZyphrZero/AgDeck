@@ -459,6 +459,7 @@ pub fn launch_gui_target(
         None
     };
 
+    crate::process::ensure_antigravity_log_directories();
     let clean_env = build_clean_env(&plan.env_overrides, !plan.force_http1);
     spawn_gui_process(&plan, &clean_env, opts.monitor_window)?;
 

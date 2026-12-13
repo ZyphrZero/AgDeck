@@ -297,7 +297,7 @@ impl ProxyConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetsConfig {
     #[serde(default)]
     pub antigravity_app_exe: String,
@@ -311,8 +311,22 @@ pub struct TargetsConfig {
     pub antigravity_args: String,
     #[serde(default)]
     pub force_http1: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub hot_switch_kill_ls_only: bool,
+}
+
+impl Default for TargetsConfig {
+    fn default() -> Self {
+        Self {
+            antigravity_app_exe: String::new(),
+            antigravity_ide_exe: String::new(),
+            agy_exe: String::new(),
+            vscode_extension_js: String::new(),
+            antigravity_args: String::new(),
+            force_http1: false,
+            hot_switch_kill_ls_only: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

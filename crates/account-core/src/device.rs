@@ -1,5 +1,8 @@
 use crate::error::{AccountError, Result};
-use crate::vscdb::{discover_client_data_roots, write_service_machine_ids};
+use crate::vscdb::{
+    CredentialTargetScope, discover_client_data_roots, discover_client_data_roots_scoped,
+    write_service_machine_ids,
+};
 use app_core::paths::atomic_write_bytes;
 use app_core::{AccountRecord, AppPaths, DeviceProfile, DeviceProfileVersion};
 use serde_json::Value;
@@ -270,18 +273,36 @@ pub fn sync_all_existing_device_and_onboarding(
     app_exe: Option<&Path>,
     ide_exe: Option<&Path>,
 ) -> DeviceSyncReport {
+    sync_scoped_device_and_onboarding(CredentialTargetScope::All, paths, acc, app_exe, ide_exe)
+}
+
+/// Apply `acc.device_profile` (if present) and onboarding state to data roots matching `scope`.
+pub fn sync_scoped_device_and_onboarding(
+    scope: CredentialTargetScope,
+    paths: &AppPaths,
+    acc: &AccountRecord,
+    app_exe: Option<&Path>,
+    ide_exe: Option<&Path>,
+) -> DeviceSyncReport {
+    if scope.is_cli_only() {
+        return DeviceSyncReport::default();
+    }
     let mut rep = DeviceSyncReport {
         baseline_captured: ensure_machine_baseline_captured(paths, app_exe, ide_exe),
         ..Default::default()
     };
 
-    let roots = discover_client_data_roots(app_exe, ide_exe);
+    let roots = discover_client_data_roots_scoped(scope, app_exe, ide_exe);
     let is_gcp = acc.is_gcp_tos && !crate::protobuf::is_consumer_personal_email(&acc.email);
 
     for root in roots {
         if let Some(ref profile) = acc.device_profile {
-            let storage = root.join("User").join("globalStorage").join("storage.json");
-            if storage.is_file() || root.join("User").join("globalStorage").is_dir() {
+            let gs_dir = root.join("User").join("globalStorage");
+            if scope == CredentialTargetScope::Ide && !gs_dir.is_dir() {
+                let _ = fs::create_dir_all(&gs_dir);
+            }
+            let storage = gs_dir.join("storage.json");
+            if storage.is_file() || gs_dir.is_dir() {
                 match write_storage_profile(&storage, profile) {
                     Ok(()) => rep.storage_written.push(storage),
                     Err(e) => rep.warnings.push(format!(

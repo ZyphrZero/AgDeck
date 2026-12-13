@@ -17,7 +17,6 @@ use zeroize::Zeroizing;
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const USERINFO_URL: &str = "https://www.googleapis.com/oauth2/v2/userinfo";
-const CALLBACK_PORT: u16 = 53187;
 const CALLBACK_PATH: &str = "/oauth-callback";
 const MAX_OAUTH_TIMEOUT_SECS: u64 = 3600;
 const MAX_HTTP_REQ_BYTES: u64 = 16 * 1024;
@@ -341,8 +340,9 @@ fn generate_pkce_s256() -> (Zeroizing<String>, String) {
     (verifier, challenge)
 }
 
-/// Prepared interactive OAuth session supporting BOTH automatic local browser callback AND
-/// manual paste of a callback URL or bare authorization code.
+/// Prepared interactive OAuth session supporting BOTH automatic dual-stack local browser callback
+/// (`[::1]` + `127.0.0.1` on the same ephemeral port, matching `Antigravity-Manager`) AND manual
+/// paste of a callback URL, schemeless URL, query string, or bare (possibly URL-encoded) code.
 pub struct PreparedOAuthSession {
     pub kind: OAuthClientKind,
     pub creds: OAuthClientCreds,
@@ -350,15 +350,56 @@ pub struct PreparedOAuthSession {
     pub redirect_uri: String,
     pub state: String,
     code_verifier: Zeroizing<String>,
-    listener: TcpListener,
+    listeners: Vec<TcpListener>,
+}
+
+fn bind_dual_stack_loopback() -> Result<(Vec<TcpListener>, String)> {
+    let mut ipv4_listener: Option<TcpListener> = None;
+    let mut ipv6_listener: Option<TcpListener> = None;
+
+    let port: u16;
+    match TcpListener::bind("[::1]:0") {
+        Ok(l6) => {
+            port = l6.local_addr()?.port();
+            ipv6_listener = Some(l6);
+            if let Ok(l4) = TcpListener::bind(("127.0.0.1", port)) {
+                ipv4_listener = Some(l4);
+            }
+        }
+        Err(_) => {
+            let l4 = TcpListener::bind(("127.0.0.1", 0))?;
+            port = l4.local_addr()?.port();
+            ipv4_listener = Some(l4);
+            if let Ok(l6) = TcpListener::bind(format!("[::1]:{port}")) {
+                ipv6_listener = Some(l6);
+            }
+        }
+    }
+
+    let redirect_uri = match (ipv4_listener.is_some(), ipv6_listener.is_some()) {
+        (true, true) => format!("http://localhost:{port}{CALLBACK_PATH}"),
+        (true, false) => format!("http://127.0.0.1:{port}{CALLBACK_PATH}"),
+        (false, true) => format!("http://[::1]:{port}{CALLBACK_PATH}"),
+        (false, false) => {
+            return Err(AccountError::OAuth(
+                "Failed to bind local OAuth loopback callback listener".into(),
+            ));
+        }
+    };
+
+    let mut listeners = Vec::with_capacity(2);
+    if let Some(l4) = ipv4_listener {
+        listeners.push(l4);
+    }
+    if let Some(l6) = ipv6_listener {
+        listeners.push(l6);
+    }
+    Ok((listeners, redirect_uri))
 }
 
 impl PreparedOAuthSession {
     pub fn start(kind: OAuthClientKind, creds: OAuthClientCreds) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", CALLBACK_PORT))
-            .or_else(|_| TcpListener::bind(("127.0.0.1", 0)))?;
-        let actual_port = listener.local_addr()?.port();
-        let redirect_uri = format!("http://127.0.0.1:{actual_port}{CALLBACK_PATH}");
+        let (listeners, redirect_uri) = bind_dual_stack_loopback()?;
         let state = uuid::Uuid::new_v4().to_string();
         let (code_verifier, code_challenge) = generate_pkce_s256();
 
@@ -383,7 +424,7 @@ impl PreparedOAuthSession {
             redirect_uri,
             state,
             code_verifier,
-            listener,
+            listeners,
         })
     }
 
@@ -400,7 +441,7 @@ impl PreparedOAuthSession {
     ) -> Result<String> {
         let clamped_timeout = Duration::from_secs(timeout_secs.clamp(5, MAX_OAUTH_TIMEOUT_SECS));
         wait_for_oauth_callback_with_manual(
-            &self.listener,
+            &self.listeners,
             &self.state,
             clamped_timeout,
             manual_rx,
@@ -487,7 +528,9 @@ impl PreparedOAuthSession {
             .unwrap_or(3599)
             .max(0);
 
-        let email = fetch_userinfo_email(&agent, &access_token)?;
+        let email = fetch_userinfo_email_with_fallback(&agent, &access_token, id_token.as_deref())?;
+        let (project_id, _, _) =
+            crate::quota::resolve_project_and_tier_via_proxy(&access_token, proxy_url, "");
         let now_ms = chrono::Utc::now().timestamp_millis();
         let expires_at_ms = now_ms.saturating_add(expires_in.saturating_mul(1000));
         let is_gcp_tos =
@@ -505,7 +548,7 @@ impl PreparedOAuthSession {
             client_kind: self.kind,
             oauth_client_key: Some(self.creds.key.clone()),
             is_gcp_tos,
-            project_id: None,
+            project_id,
             device_profile: None,
             device_history: Vec::new(),
             created_at: chrono::Utc::now().to_rfc3339(),
@@ -514,7 +557,9 @@ impl PreparedOAuthSession {
     }
 }
 
-/// Extract authorization code from either a full callback URL or a bare code string.
+/// Extract authorization code from a full callback URL, schemeless loopback URL
+/// (`localhost:<port>/...`, `127.0.0.1:<port>/...`, `[::1]:<port>/...`), query string,
+/// or bare (possibly URL-encoded, e.g. `4%2F0A...`) authorization code.
 pub fn extract_code_from_manual_input(raw_input: &str, expected_state: &str) -> Result<String> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
@@ -523,32 +568,15 @@ pub fn extract_code_from_manual_input(raw_input: &str, expected_state: &str) -> 
         ));
     }
 
-    if trimmed.contains("://") || trimmed.starts_with('/') || trimmed.contains("code=") {
-        let candidate_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            trimmed.to_string()
-        } else if trimmed.starts_with('/') {
-            format!("http://127.0.0.1{trimmed}")
-        } else if trimmed.starts_with('?') {
-            format!("http://127.0.0.1{CALLBACK_PATH}{trimmed}")
-        } else {
-            format!("http://127.0.0.1{CALLBACK_PATH}?{trimmed}")
-        };
-        let parsed = Url::parse(&candidate_url)
-            .map_err(|e| AccountError::OAuth(format!("Invalid callback URL: {e}")))?;
-
+    let extract_from_url = |parsed: &Url| -> Result<Option<(String, Option<String>)>> {
         let mut code = None;
         let mut state = None;
         let mut err_param = None;
         for (k, v) in parsed.query_pairs() {
             match k.as_ref() {
-                "code" => {
-                    let s = v.trim();
-                    if !s.is_empty() {
-                        code = Some(s.to_string());
-                    }
-                }
-                "state" => state = Some(v.into_owned()),
-                "error" => err_param = Some(v.into_owned()),
+                "code" if !v.trim().is_empty() => code = Some(v.trim().to_string()),
+                "state" if !v.trim().is_empty() => state = Some(v.trim().to_string()),
+                "error" if !v.trim().is_empty() => err_param = Some(v.trim().to_string()),
                 _ => {}
             }
         }
@@ -563,32 +591,115 @@ pub fn extract_code_from_manual_input(raw_input: &str, expected_state: &str) -> 
         if let Some(err) = err_param {
             return Err(AccountError::OAuth(format!("Google returned error: {err}")));
         }
-        return code.ok_or_else(|| {
-            AccountError::OAuth("Callback URL is missing the `code` query parameter".into())
-        });
+        Ok(code.map(|c| (c, state)))
+    };
+
+    // 1. Standard URL starting with http:// or https://
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = Url::parse(trimmed)
+            .map_err(|e| AccountError::OAuth(format!("Invalid callback URL: {e}")))?;
+        if let Some((code, _)) = extract_from_url(&parsed)? {
+            return Ok(code);
+        }
+        return Err(AccountError::OAuth(
+            "Callback URL is missing the `code` query parameter".into(),
+        ));
     }
 
-    // Bare authorization code pasted directly.
+    // 2. Schemeless loopback URL or query fragment containing code=/error=
+    if trimmed.starts_with("localhost:")
+        || trimmed.starts_with("127.0.0.1:")
+        || trimmed.starts_with("[::1]:")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('?')
+        || trimmed.contains("://")
+        || trimmed.contains("code=")
+        || trimmed.contains("error=")
+    {
+        let candidate_url = if trimmed.starts_with('/') || trimmed.starts_with('?') {
+            format!("http://localhost{trimmed}")
+        } else if trimmed.contains("://") {
+            trimmed.to_string()
+        } else if trimmed.starts_with("localhost")
+            || trimmed.starts_with("127.0.0.1")
+            || trimmed.starts_with("[::1]")
+        {
+            format!("http://{trimmed}")
+        } else {
+            format!("http://localhost/?{}", trimmed.trim_start_matches('&'))
+        };
+        let parsed = Url::parse(&candidate_url)
+            .map_err(|e| AccountError::OAuth(format!("Invalid callback URL: {e}")))?;
+        if let Some((code, _)) = extract_from_url(&parsed)? {
+            return Ok(code);
+        }
+        return Err(AccountError::OAuth(
+            "Callback URL is missing the `code` query parameter".into(),
+        ));
+    }
+
+    // 3. Bare authorization code (possibly URL-encoded like "4%2F0A...")
     if trimmed.chars().any(char::is_whitespace) {
         return Err(AccountError::OAuth(
             "Invalid authorization code (contains whitespace)".into(),
         ));
     }
-    Ok(trimmed.to_string())
+    let dummy_url = Url::parse(&format!("http://localhost/?code={trimmed}"))
+        .map_err(|_| AccountError::OAuth("Invalid authorization code format".into()))?;
+    let decoded = dummy_url
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| AccountError::OAuth("Authorization code cannot be empty".into()))?;
+    Ok(decoded)
 }
 
-fn fetch_userinfo_email(agent: &ureq::Agent, access_token: &str) -> Result<String> {
-    let mut response = agent
-        .get(USERINFO_URL)
-        .header("Authorization", &format!("Bearer {access_token}"))
-        .call()
-        .map_err(|error| AccountError::OAuth(format!("Userinfo request failed: {error}")))?;
-    let status = response.status().as_u16();
-    let body = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| AccountError::OAuth(format!("Reading userinfo failed: {error}")))?;
-    parse_userinfo_email(status, &body)
+fn fetch_userinfo_email_with_fallback(
+    agent: &ureq::Agent,
+    access_token: &str,
+    id_token: Option<&str>,
+) -> Result<String> {
+    let mut last_err = None;
+    for attempt in 1..=3usize {
+        if attempt > 1 {
+            std::thread::sleep(Duration::from_millis((attempt as u64 - 1) * 400));
+        }
+        match agent
+            .get(USERINFO_URL)
+            .header("User-Agent", OAUTH_USER_AGENT)
+            .header("Authorization", &format!("Bearer {access_token}"))
+            .call()
+        {
+            Ok(mut response) => {
+                let status = response.status().as_u16();
+                let body = response.body_mut().read_to_string().map_err(|error| {
+                    AccountError::OAuth(format!("Reading userinfo failed: {error}"))
+                })?;
+                match parse_userinfo_email(status, &body) {
+                    Ok(email) => return Ok(email),
+                    Err(err) if status == 429 || status >= 500 => {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            Err(error) => {
+                last_err = Some(AccountError::OAuth(format!(
+                    "Userinfo request failed: {error}"
+                )));
+                continue;
+            }
+        }
+    }
+    if let Some(jwt_email) = id_token.and_then(crate::keyring::decode_id_token_email) {
+        return Ok(jwt_email);
+    }
+    Err(last_err.unwrap_or_else(|| AccountError::OAuth("Userinfo request failed".into())))
 }
 
 fn parse_userinfo_email(status: u16, body: &str) -> Result<String> {
@@ -666,10 +777,11 @@ pub fn refresh_access_token_via_proxy(
     for client_cfg in &candidates {
         let mut last_status: Option<u16> = None;
         let mut last_body = String::new();
+        let mut last_transport_err: Option<String> = None;
 
-        for retry in 0..2 {
+        for retry in 0..3usize {
             if retry > 0 {
-                std::thread::sleep(Duration::from_millis(500));
+                std::thread::sleep(Duration::from_millis(retry as u64 * 500));
             }
             let send_res = agent
                 .post(TOKEN_URL)
@@ -683,6 +795,7 @@ pub fn refresh_access_token_via_proxy(
 
             match send_res {
                 Ok(mut resp) => {
+                    last_transport_err = None;
                     let status = resp.status().as_u16();
                     let body = Zeroizing::new(resp.body_mut().read_to_string().unwrap_or_default());
                     if status == 200 {
@@ -720,17 +833,26 @@ pub fn refresh_access_token_via_proxy(
                     last_status = Some(status);
                     last_body = body.to_string();
                     let lower = last_body.to_ascii_lowercase();
-                    if lower.contains("invalid_grant") && retry == 0 {
+                    // Confirmation retry on transient `invalid_grant`, plus 3x retry on 429 / 5xx.
+                    if (lower.contains("invalid_grant") && retry == 0)
+                        || ((status == 429 || status >= 500) && retry < 2)
+                    {
                         continue;
                     }
                     break;
                 }
                 Err(e) => {
-                    return Err(RefreshTokenError::Network(format!(
-                        "Refresh request via {safe_proxy} failed: {e}"
-                    )));
+                    last_transport_err =
+                        Some(format!("Refresh request via {safe_proxy} failed: {e}"));
+                    if retry < 2 {
+                        continue;
+                    }
                 }
             }
+        }
+
+        if let Some(net_err) = last_transport_err {
+            return Err(RefreshTokenError::Network(net_err));
         }
 
         let lower = last_body.to_ascii_lowercase();
@@ -809,6 +931,78 @@ pub fn ensure_fresh_token_via_proxy(
     Ok(true)
 }
 
+/// Extract one or more refresh tokens from flexible user input (`Antigravity-Manager` parity):
+/// - JSON object / array (`[{"refresh_token":"1//..."}, ...]`, `{"token":{"refresh_token":"..."}}`, etc.)
+/// - Arbitrary text containing one or more Google OAuth `1//[A-Za-z0-9_-]+` tokens
+/// - Single or multi-line / comma-delimited bare refresh tokens
+pub fn extract_refresh_tokens_from_input(raw_input: &str) -> Vec<String> {
+    let trimmed = raw_input.trim().trim_start_matches('\u{FEFF}');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    fn push_unique(out: &mut Vec<String>, tok: &str) {
+        let clean = tok.trim().trim_matches(['"', '\'', ',', ';']).trim();
+        if !clean.is_empty() && !out.iter().any(|existing| existing == clean) {
+            out.push(clean.to_string());
+        }
+    }
+
+    fn collect_from_json(val: &serde_json::Value, out: &mut Vec<String>) {
+        match val {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        push_unique(out, s);
+                    } else {
+                        collect_from_json(item, out);
+                    }
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for key in ["refresh_token", "refreshToken"] {
+                    if let Some(s) = map.get(key).and_then(|v| v.as_str()) {
+                        push_unique(out, s);
+                    }
+                }
+                for child in map.values() {
+                    if child.is_object() || child.is_array() {
+                        collect_from_json(child, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+    {
+        collect_from_json(&parsed, &mut out);
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    if let Ok(re) = regex::Regex::new(r"1//[A-Za-z0-9_\-]{10,}") {
+        for m in re.find_iter(trimmed) {
+            push_unique(&mut out, m.as_str());
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    for part in trimmed.split(['\r', '\n', ',', ';']) {
+        let token = part.trim();
+        if !token.is_empty() && !token.chars().any(char::is_whitespace) {
+            push_unique(&mut out, token);
+        }
+    }
+    out
+}
+
 /// Import an account directly from a raw `refresh_token` strictly via `proxy_url`.
 pub fn import_account_from_refresh_token(
     refresh_token: &str,
@@ -824,7 +1018,13 @@ pub fn import_account_from_refresh_token(
         .map_err(|e| AccountError::OAuth(e.to_string()))?;
 
     let agent = build_proxy_agent(proxy_url, 20)?;
-    let email = fetch_userinfo_email(&agent, &refreshed.access_token)?;
+    let email = fetch_userinfo_email_with_fallback(
+        &agent,
+        &refreshed.access_token,
+        refreshed.id_token.as_deref(),
+    )?;
+    let (project_id, _, _) =
+        crate::quota::resolve_project_and_tier_via_proxy(&refreshed.access_token, proxy_url, "");
     let now_ms = chrono::Utc::now().timestamp_millis();
     let expires_at_ms = now_ms.saturating_add(refreshed.expires_in.saturating_mul(1000));
     let is_gcp_tos =
@@ -842,11 +1042,76 @@ pub fn import_account_from_refresh_token(
         client_kind: refreshed.client_kind,
         oauth_client_key: Some(refreshed.oauth_client_key),
         is_gcp_tos,
-        project_id: None,
+        project_id,
         device_profile: None,
         device_history: Vec::new(),
         created_at: chrono::Utc::now().to_rfc3339(),
         last_used_at: None,
+    })
+}
+
+/// Hydrate an [`ImportedOAuthState`] (discovered from Keyring, `~/.gemini/*`, or `state.vscdb`)
+/// into a verified [`AccountRecord`] strictly via `proxy_url`.
+pub fn hydrate_imported_oauth_state_via_proxy(
+    state: &crate::vscdb::ImportedOAuthState,
+    secrets: &SecretStore,
+    proxy_url: &str,
+    hub_ua_override: &str,
+) -> Result<AccountRecord> {
+    let rt = state.refresh_token.trim();
+    if rt.is_empty() {
+        return Err(AccountError::OAuth(format!(
+            "Discovered credential from {} has empty refresh_token",
+            state.source
+        )));
+    }
+    let preferred_kind = if state.is_gcp_tos {
+        OAuthClientKind::Gcp
+    } else {
+        OAuthClientKind::Personal
+    };
+    let refreshed = refresh_access_token_via_proxy(rt, preferred_kind, None, secrets, proxy_url)
+        .map_err(|e| AccountError::OAuth(format!("{} ({})", e, state.source)))?;
+
+    let agent = build_proxy_agent(proxy_url, 20)?;
+    let email = match fetch_userinfo_email_with_fallback(
+        &agent,
+        &refreshed.access_token,
+        refreshed.id_token.as_deref(),
+    ) {
+        Ok(em) => em,
+        Err(err) => state.email.clone().ok_or(err)?,
+    };
+    let project_id = state.project_id.clone().or_else(|| {
+        crate::quota::resolve_project_and_tier_via_proxy(
+            &refreshed.access_token,
+            proxy_url,
+            hub_ua_override,
+        )
+        .0
+    });
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let expires_at_ms = now_ms.saturating_add(refreshed.expires_in.saturating_mul(1000));
+    let is_gcp_tos = (state.is_gcp_tos || refreshed.client_kind.is_gcp_tos())
+        && !crate::protobuf::is_consumer_personal_email(&email);
+
+    Ok(AccountRecord {
+        index: 0,
+        email,
+        alias: None,
+        bound_exit_id: None,
+        refresh_token: Some(rt.to_string()),
+        access_token: refreshed.access_token,
+        expires_at_ms,
+        id_token: refreshed.id_token.or_else(|| state.id_token.clone()),
+        client_kind: refreshed.client_kind,
+        oauth_client_key: Some(refreshed.oauth_client_key),
+        is_gcp_tos,
+        project_id,
+        device_profile: None,
+        device_history: Vec::new(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+        last_used_at: Some(chrono::Utc::now().to_rfc3339()),
     })
 }
 
@@ -905,17 +1170,137 @@ pub(crate) fn wait_for_oauth_callback(
     expected_state: &str,
     timeout: Duration,
 ) -> Result<String> {
-    wait_for_oauth_callback_with_manual(listener, expected_state, timeout, None, None)
+    wait_for_oauth_callback_with_manual(
+        std::slice::from_ref(listener),
+        expected_state,
+        timeout,
+        None,
+        None,
+    )
+}
+
+fn handle_oauth_callback_stream(
+    mut stream: std::net::TcpStream,
+    expected_state: &str,
+) -> Result<Option<String>> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
+    let request_line = {
+        let limited = (&stream).take(MAX_HTTP_REQ_BYTES);
+        let mut reader = BufReader::new(limited);
+        let mut line = String::new();
+        if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
+            // Speculative browser TCP preconnect or empty probe; keep listening.
+            return Ok(None);
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+        for _ in 0..64 {
+            let mut hdr = String::new();
+            match reader.read_line(&mut hdr) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                Ok(_) => {}
+            }
+        }
+        line
+    };
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    if method != "GET" {
+        finish_http_response(
+            &mut stream,
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return Ok(None);
+    }
+    let Some(parsed) = parse_request_target(raw_target) else {
+        finish_http_response(
+            &mut stream,
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return Ok(None);
+    };
+    if parsed.path() != CALLBACK_PATH {
+        finish_http_response(
+            &mut stream,
+            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
+        );
+        return Ok(None);
+    }
+    let mut code = None;
+    let mut recv_state = None;
+    let mut err_param = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "code" => {
+                let val = v.trim();
+                if !val.is_empty() {
+                    code = Some(val.to_string());
+                }
+            }
+            "state" => recv_state = Some(v.into_owned()),
+            "error" => err_param = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    let send_html = |s: &mut std::net::TcpStream, status: &str, title: &str, msg: &str| {
+        let safe_title = html_escape(title);
+        let safe_msg = html_escape(msg);
+        let html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>{safe_title}</title>\
+             <body style=\"font-family:system-ui,sans-serif;text-align:center;padding:60px\">\
+             <h2>{safe_title}</h2><p>{safe_msg}</p>\
+             <script>setTimeout(()=>window.close(),1500)</script></body>"
+        );
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+            html.len()
+        );
+        finish_http_response(s, resp.as_bytes());
+    };
+
+    if recv_state.as_deref() != Some(expected_state) {
+        send_html(
+            &mut stream,
+            "400 Bad Request",
+            "Invalid OAuth State",
+            "Ignoring stale or unauthorized callback request.",
+        );
+        return Ok(None);
+    }
+    if let Some(err) = err_param {
+        send_html(&mut stream, "400 Bad Request", "Authorization Failed", &err);
+        return Err(AccountError::OAuth(format!("Google returned error: {err}")));
+    }
+    if let Some(c) = code {
+        send_html(
+            &mut stream,
+            "200 OK",
+            "Authorization Complete",
+            "You may close this tab and return to AgDeck.",
+        );
+        return Ok(Some(c));
+    }
+    send_html(
+        &mut stream,
+        "400 Bad Request",
+        "Authorization Failed",
+        "Missing code parameter",
+    );
+    Ok(None)
 }
 
 pub(crate) fn wait_for_oauth_callback_with_manual(
-    listener: &TcpListener,
+    listeners: &[TcpListener],
     expected_state: &str,
     timeout: Duration,
     manual_rx: Option<&Receiver<String>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<String> {
-    listener.set_nonblocking(true)?;
+    for listener in listeners {
+        listener.set_nonblocking(true)?;
+    }
     let deadline = Instant::now()
         .checked_add(timeout)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(MAX_OAUTH_TIMEOUT_SECS));
@@ -935,123 +1320,81 @@ pub(crate) fn wait_for_oauth_callback_with_manual(
                 "Timed out waiting for browser OAuth callback".into(),
             ));
         }
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(350)));
-                let request_line = {
-                    let limited = (&stream).take(MAX_HTTP_REQ_BYTES);
-                    let mut reader = BufReader::new(limited);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-                        continue;
-                    }
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
-                    for _ in 0..64 {
-                        let mut hdr = String::new();
-                        match reader.read_line(&mut hdr) {
-                            Ok(0) | Err(_) => break,
-                            Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
-                            Ok(_) => {}
-                        }
-                    }
-                    line
-                };
-                let mut parts = request_line.split_whitespace();
-                let method = parts.next().unwrap_or("");
-                let raw_target = parts.next().unwrap_or("/");
-                if method != "GET" {
-                    finish_http_response(
-                        &mut stream,
-                        b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                    continue;
-                }
-                let Some(parsed) = parse_request_target(raw_target) else {
-                    finish_http_response(
-                        &mut stream,
-                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                    continue;
-                };
-                if parsed.path() != CALLBACK_PATH {
-                    finish_http_response(
-                        &mut stream,
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found",
-                    );
-                    continue;
-                }
-                let mut code = None;
-                let mut recv_state = None;
-                let mut err_param = None;
-                for (k, v) in parsed.query_pairs() {
-                    match k.as_ref() {
-                        "code" => {
-                            let val = v.trim();
-                            if !val.is_empty() {
-                                code = Some(val.to_string());
-                            }
-                        }
-                        "state" => recv_state = Some(v.into_owned()),
-                        "error" => err_param = Some(v.into_owned()),
-                        _ => {}
+        let mut accepted_any = false;
+        for listener in listeners {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    accepted_any = true;
+                    if let Some(code) = handle_oauth_callback_stream(stream, expected_state)? {
+                        return Ok(code);
                     }
                 }
-                let send_html = |s: &mut std::net::TcpStream,
-                                 status: &str,
-                                 title: &str,
-                                 msg: &str| {
-                    let safe_title = html_escape(title);
-                    let safe_msg = html_escape(msg);
-                    let html = format!(
-                        "<!doctype html><meta charset=\"utf-8\"><title>{safe_title}</title>\
-                         <body style=\"font-family:system-ui,sans-serif;text-align:center;padding:60px\">\
-                         <h2>{safe_title}</h2><p>{safe_msg}</p>\
-                         <script>setTimeout(()=>window.close(),1500)</script></body>"
-                    );
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
-                        html.len()
-                    );
-                    finish_http_response(s, resp.as_bytes());
-                };
-
-                if recv_state.as_deref() != Some(expected_state) {
-                    send_html(
-                        &mut stream,
-                        "400 Bad Request",
-                        "Invalid OAuth State",
-                        "Ignoring stale or unauthorized callback request.",
-                    );
-                    continue;
-                }
-                if let Some(err) = err_param {
-                    send_html(&mut stream, "400 Bad Request", "Authorization Failed", &err);
-                    return Err(AccountError::OAuth(format!("Google returned error: {err}")));
-                }
-                if let Some(c) = code {
-                    send_html(
-                        &mut stream,
-                        "200 OK",
-                        "Authorization Complete",
-                        "You may close this tab and return to AgDeck.",
-                    );
-                    return Ok(c);
-                }
-                send_html(
-                    &mut stream,
-                    "400 Bad Request",
-                    "Authorization Failed",
-                    "Missing code parameter",
-                );
-                return Err(AccountError::OAuth(
-                    "Callback missing code parameter".into(),
-                ));
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(AccountError::Io(e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(60));
-            }
-            Err(e) => return Err(AccountError::Io(e)),
         }
+        if !accepted_any {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+#[cfg(test)]
+mod manual_input_tests {
+    use super::*;
+
+    #[test]
+    fn manual_oauth_input_handles_urls_schemeless_queries_and_encoded_codes() {
+        assert_eq!(
+            extract_code_from_manual_input(
+                "http://localhost:53187/oauth-callback?code=4%2F0Aabc123&state=st1",
+                "st1"
+            )
+            .unwrap(),
+            "4/0Aabc123"
+        );
+        assert_eq!(
+            extract_code_from_manual_input(
+                "localhost:53187/oauth-callback?code=4%2F0Axyz&state=st2",
+                "st2"
+            )
+            .unwrap(),
+            "4/0Axyz"
+        );
+        assert_eq!(
+            extract_code_from_manual_input(
+                "127.0.0.1:41234/oauth-callback?code=my_code&state=st3",
+                "st3"
+            )
+            .unwrap(),
+            "my_code"
+        );
+        assert_eq!(
+            extract_code_from_manual_input("[::1]:41234/oauth-callback?code=v6_code", "st4")
+                .unwrap(),
+            "v6_code"
+        );
+        assert_eq!(
+            extract_code_from_manual_input("?code=q_code&state=st5", "st5").unwrap(),
+            "q_code"
+        );
+        assert_eq!(
+            extract_code_from_manual_input("4%2F0Aencoded_bare_code", "unused").unwrap(),
+            "4/0Aencoded_bare_code"
+        );
+        assert!(
+            extract_code_from_manual_input(
+                "http://localhost:53187/oauth-callback?code=abc&state=wrong",
+                "expected"
+            )
+            .is_err()
+        );
+        assert!(
+            extract_code_from_manual_input(
+                "http://localhost:53187/oauth-callback?error=access_denied&state=st1",
+                "st1"
+            )
+            .is_err()
+        );
     }
 }

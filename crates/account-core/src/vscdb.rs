@@ -17,32 +17,98 @@ const IDE_DATA_FOLDERS: &[&str] = &[
     "antigravity_ide",
 ];
 
+/// Client scope for credential/DB/device isolation (`Antigravity-Manager` parity:
+/// `App` = Classic Antigravity 2.x, `Ide` = Antigravity IDE, `Cli` = `agy` CLI isolated,
+/// `All` = sync across all local targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CredentialTargetScope {
+    #[default]
+    All,
+    App,
+    Ide,
+    Cli,
+}
+
+impl CredentialTargetScope {
+    pub fn includes_app(self) -> bool {
+        matches!(self, Self::All | Self::App)
+    }
+
+    pub fn includes_ide(self) -> bool {
+        matches!(self, Self::All | Self::Ide)
+    }
+
+    pub fn is_cli_only(self) -> bool {
+        matches!(self, Self::Cli)
+    }
+}
+
+/// OAuth state recovered from a local SQLite `state.vscdb`, Keyring, or CLI/ACP credential file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportedOAuthState {
+    pub source: String,
+    pub refresh_token: String,
+    pub access_token: Option<String>,
+    pub expires_at_ms: Option<i64>,
+    pub id_token: Option<String>,
+    pub email: Option<String>,
+    pub is_gcp_tos: bool,
+    pub project_id: Option<String>,
+}
+
 /// Return all candidate user-data roots for both Antigravity APP and Antigravity IDE
 /// (including portable `data/user-data` layouts next to the given executables).
 pub fn discover_client_data_roots(app_exe: Option<&Path>, ide_exe: Option<&Path>) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    for exe in [app_exe, ide_exe].into_iter().flatten() {
-        if let Some(parent) = exe.parent() {
-            candidates.push(parent.join("data").join("user-data"));
-        }
+    discover_client_data_roots_scoped(CredentialTargetScope::All, app_exe, ide_exe)
+}
+
+/// Return existing user-data roots filtered by [`CredentialTargetScope`].
+pub fn discover_client_data_roots_scoped(
+    scope: CredentialTargetScope,
+    app_exe: Option<&Path>,
+    ide_exe: Option<&Path>,
+) -> Vec<PathBuf> {
+    if scope.is_cli_only() {
+        return Vec::new();
     }
+    let mut candidates = Vec::new();
+    if scope.includes_app()
+        && let Some(exe) = app_exe
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.join("data").join("user-data"));
+    }
+    if scope.includes_ide()
+        && let Some(exe) = ide_exe
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.join("data").join("user-data"));
+    }
+
+    let push_folders = |base: &Path, out: &mut Vec<PathBuf>| {
+        if scope.includes_app() {
+            for folder in APP_DATA_FOLDERS {
+                out.push(base.join(folder));
+            }
+        }
+        if scope.includes_ide() {
+            for folder in IDE_DATA_FOLDERS {
+                out.push(base.join(folder));
+            }
+        }
+    };
 
     #[cfg(windows)]
     if let Ok(appdata) = std::env::var("APPDATA")
         && !appdata.trim().is_empty()
     {
-        let base = PathBuf::from(appdata);
-        for folder in APP_DATA_FOLDERS.iter().chain(IDE_DATA_FOLDERS.iter()) {
-            candidates.push(base.join(folder));
-        }
+        push_folders(Path::new(&appdata), &mut candidates);
     }
 
     #[cfg(target_os = "macos")]
     if let Ok(home) = app_core::paths::user_home_dir() {
         let base = home.join("Library").join("Application Support");
-        for folder in APP_DATA_FOLDERS.iter().chain(IDE_DATA_FOLDERS.iter()) {
-            candidates.push(base.join(folder));
-        }
+        push_folders(&base, &mut candidates);
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -52,9 +118,7 @@ pub fn discover_client_data_roots(app_exe: Option<&Path>, ide_exe: Option<&Path>
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home.join(".config"));
-        for folder in APP_DATA_FOLDERS.iter().chain(IDE_DATA_FOLDERS.iter()) {
-            candidates.push(base.join(folder));
-        }
+        push_folders(&base, &mut candidates);
     }
 
     let mut seen = HashSet::new();
@@ -87,11 +151,225 @@ fn normalize_path_key(p: &Path) -> String {
 
 /// Find all existing `User/globalStorage/state.vscdb` files across installed APP and IDE profiles.
 pub fn discover_existing_state_dbs(app_exe: Option<&Path>, ide_exe: Option<&Path>) -> Vec<PathBuf> {
-    discover_client_data_roots(app_exe, ide_exe)
+    discover_existing_state_dbs_scoped(CredentialTargetScope::All, app_exe, ide_exe)
+}
+
+/// Find existing `User/globalStorage/state.vscdb` files filtered by [`CredentialTargetScope`].
+pub fn discover_existing_state_dbs_scoped(
+    scope: CredentialTargetScope,
+    app_exe: Option<&Path>,
+    ide_exe: Option<&Path>,
+) -> Vec<PathBuf> {
+    discover_client_data_roots_scoped(scope, app_exe, ide_exe)
         .into_iter()
         .map(|root| root.join("User").join("globalStorage").join("state.vscdb"))
         .filter(|p| p.is_file())
         .collect()
+}
+
+fn extract_enterprise_project_id_from_conn(conn: &Connection) -> Option<String> {
+    let entry_b64: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = ?",
+            ["antigravityUnifiedStateSync.enterprisePreferences"],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let (sentinel_key, payload) = protobuf::decode_unified_state_entry(&entry_b64).ok()?;
+    if sentinel_key != "enterpriseGcpProjectId" {
+        return None;
+    }
+    let project_bytes = protobuf::find_field(&payload, 3).ok()??;
+    let project_id = String::from_utf8(project_bytes).ok()?;
+    let trimmed = project_id.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn extract_email_from_conn(conn: &Connection) -> Option<String> {
+    for key in [
+        "agy.onboarding.lastLoginUsername",
+        "jetski.onboarding.lastLoginUsername",
+    ] {
+        if let Ok(val) = conn.query_row("SELECT value FROM ItemTable WHERE key = ?", [key], |row| {
+            row.get::<_, String>(0)
+        }) {
+            let trimmed = val.trim();
+            if trimmed.contains('@') {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Ok(raw_json) = conn.query_row(
+        "SELECT value FROM ItemTable WHERE key = ?",
+        ["cloudcode.userState"],
+        |row| row.get::<_, String>(0),
+    ) && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json)
+        && let Some(em) = val
+            .get("user")
+            .and_then(|u| u.get("email"))
+            .and_then(|e| e.as_str())
+            .map(str::trim)
+            .filter(|s| s.contains('@'))
+    {
+        return Some(em.to_string());
+    }
+    if let Ok(us_b64) = conn.query_row(
+        "SELECT value FROM ItemTable WHERE key = ?",
+        ["antigravityUnifiedStateSync.userStatus"],
+        |row| row.get::<_, String>(0),
+    ) && let Ok((sentinel, payload)) = protobuf::decode_unified_state_entry(&us_b64)
+        && sentinel == "userStatusSentinelKey"
+    {
+        for field_no in [7u32, 3u32] {
+            if let Ok(Some(bytes)) = protobuf::find_field(&payload, field_no)
+                && let Ok(s) = String::from_utf8(bytes)
+            {
+                let trimmed = s.trim();
+                if trimmed.contains('@') {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extract OAuth refresh/access token state from a local `state.vscdb` SQLite database,
+/// supporting both `antigravityUnifiedStateSync.oauthToken` (`>= 1.16.5` / `2.x`) and legacy
+/// `jetskiStateSync.agentManagerInitState` (`< 1.16.5`).
+pub fn extract_oauth_state_from_vscdb(db_path: &Path) -> Result<ImportedOAuthState> {
+    if !db_path.is_file() {
+        return Err(AccountError::Db(format!(
+            "state.vscdb not found: {}",
+            db_path.display()
+        )));
+    }
+    let conn = Connection::open(db_path)
+        .map_err(|e| AccountError::Db(format!("Failed to open {}: {e}", db_path.display())))?;
+    let _ = conn.busy_timeout(Duration::from_millis(1500));
+
+    let project_id = extract_enterprise_project_id_from_conn(&conn);
+    let db_email = extract_email_from_conn(&conn);
+    let source = format!("vscdb:{}", db_path.display());
+
+    // 1. Modern unified state sync (`antigravityUnifiedStateSync.oauthToken`).
+    if let Ok(Some(outer_b64)) = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = ?",
+            ["antigravityUnifiedStateSync.oauthToken"],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        && let Ok((sentinel_key, oauth_info_blob)) =
+            protobuf::decode_unified_state_entry_with_target(
+                &outer_b64,
+                Some("oauthTokenInfoSentinelKey"),
+            )
+        && sentinel_key == "oauthTokenInfoSentinelKey"
+    {
+        let refresh_bytes = protobuf::find_field(&oauth_info_blob, 3)
+            .map_err(AccountError::Db)?
+            .ok_or_else(|| {
+                AccountError::Db(
+                    "Refresh token missing in oauthTokenInfoSentinelKey (field 3)".into(),
+                )
+            })?;
+        let refresh_token = String::from_utf8(refresh_bytes)
+            .map_err(|_| AccountError::Db("Refresh token in state.vscdb is not UTF-8".into()))?;
+        let trimmed_rt = refresh_token.trim().to_string();
+        if trimmed_rt.is_empty() {
+            return Err(AccountError::Db(
+                "Empty refresh_token in state.vscdb".into(),
+            ));
+        }
+        let access_token = protobuf::find_field(&oauth_info_blob, 1)
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let expires_at_ms = protobuf::find_field(&oauth_info_blob, 4)
+            .ok()
+            .flatten()
+            .and_then(|ts| protobuf::find_varint_field(&ts, 1).ok().flatten())
+            .map(|secs| (secs as i64).saturating_mul(1000));
+        let id_token = protobuf::find_field(&oauth_info_blob, 5)
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let id_email = id_token
+            .as_deref()
+            .and_then(crate::keyring::decode_id_token_email);
+        let email = id_email.or(db_email);
+        let raw_gcp = protobuf::find_varint_field(&oauth_info_blob, 6)
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+            != 0;
+        let is_gcp_tos = raw_gcp
+            && email
+                .as_deref()
+                .is_none_or(|em| !protobuf::is_consumer_personal_email(em));
+        return Ok(ImportedOAuthState {
+            source,
+            refresh_token: trimmed_rt,
+            access_token,
+            expires_at_ms,
+            id_token,
+            email,
+            is_gcp_tos,
+            project_id,
+        });
+    }
+
+    // 2. Legacy format (`jetskiStateSync.agentManagerInitState`, field 6 -> field 3).
+    let legacy_b64: String = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = ?",
+            ["jetskiStateSync.agentManagerInitState"],
+            |row| row.get(0),
+        )
+        .map_err(|_| {
+            AccountError::Db(format!(
+                "No OAuth token state found in {}",
+                db_path.display()
+            ))
+        })?;
+    let blob = general_purpose::STANDARD
+        .decode(legacy_b64.trim())
+        .map_err(|e| AccountError::Db(format!("Legacy Base64 decode failed: {e}")))?;
+    let oauth_data = protobuf::find_field(&blob, 6)
+        .map_err(AccountError::Db)?
+        .ok_or_else(|| AccountError::Db("Legacy OAuth field 6 not found".into()))?;
+    let refresh_bytes = protobuf::find_field(&oauth_data, 3)
+        .map_err(AccountError::Db)?
+        .ok_or_else(|| AccountError::Db("Legacy refresh_token field 3 not found".into()))?;
+    let refresh_token = String::from_utf8(refresh_bytes)
+        .map_err(|_| AccountError::Db("Legacy refresh_token is not UTF-8".into()))?;
+    let trimmed_rt = refresh_token.trim().to_string();
+    if trimmed_rt.is_empty() {
+        return Err(AccountError::Db("Empty legacy refresh_token".into()));
+    }
+    let legacy_email = protobuf::find_field(&blob, 2)
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.contains('@'))
+        .or(db_email);
+
+    Ok(ImportedOAuthState {
+        source,
+        refresh_token: trimmed_rt,
+        access_token: None,
+        expires_at_ms: None,
+        id_token: None,
+        email: legacy_email,
+        is_gcp_tos: false,
+        project_id,
+    })
 }
 
 fn resolve_effective_gcp_tos(acc: &AccountRecord) -> bool {
@@ -335,9 +613,36 @@ pub fn sync_all_existing_vscdb(
     app_exe: Option<&Path>,
     ide_exe: Option<&Path>,
 ) -> (Vec<PathBuf>, Vec<String>) {
+    sync_scoped_vscdb(CredentialTargetScope::All, acc, app_exe, ide_exe)
+}
+
+/// Synchronize account credentials to `state.vscdb` files within `scope`.
+/// When `scope == CredentialTargetScope::Ide`, initializes `User/globalStorage/state.vscdb` inside
+/// existing IDE data roots even if IDE has not created `state.vscdb` yet (preventing first-launch onboarding).
+pub fn sync_scoped_vscdb(
+    scope: CredentialTargetScope,
+    acc: &AccountRecord,
+    app_exe: Option<&Path>,
+    ide_exe: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<String>) {
+    if scope.is_cli_only() {
+        return (Vec::new(), Vec::new());
+    }
     let mut updated = Vec::new();
     let mut warnings = Vec::new();
-    for db_path in discover_existing_state_dbs(app_exe, ide_exe) {
+
+    let mut target_dbs = discover_existing_state_dbs_scoped(scope, app_exe, ide_exe);
+    if scope == CredentialTargetScope::Ide && target_dbs.is_empty() {
+        for root in discover_client_data_roots_scoped(CredentialTargetScope::Ide, app_exe, ide_exe)
+        {
+            let gs_dir = root.join("User").join("globalStorage");
+            if fs::create_dir_all(&gs_dir).is_ok() {
+                target_dbs.push(gs_dir.join("state.vscdb"));
+            }
+        }
+    }
+
+    for db_path in target_dbs {
         match inject_token_to_vscdb(&db_path, acc) {
             Ok(()) => updated.push(db_path),
             Err(e) => warnings.push(format!(

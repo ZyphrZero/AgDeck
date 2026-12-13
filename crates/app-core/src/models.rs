@@ -141,6 +141,14 @@ pub struct AccountStore {
     pub next_index: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_account_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_app_account_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_ide_account_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_cli_account_id: Option<u32>,
     #[serde(default)]
     pub accounts: Vec<AccountRecord>,
 }
@@ -159,6 +167,10 @@ impl Default for AccountStore {
             version: 1,
             next_index: 1,
             current_account_id: None,
+            current_target: None,
+            current_app_account_id: None,
+            current_ide_account_id: None,
+            current_cli_account_id: None,
             accounts: Vec::new(),
         }
     }
@@ -170,6 +182,19 @@ impl AccountStore {
         self.accounts.iter().find(|account| account.index == index)
     }
 
+    pub fn current_account_for_target(&self, target: &str) -> Option<&AccountRecord> {
+        let id_opt = match target.trim().to_ascii_lowercase().as_str() {
+            "app" | "desktop" | "classic" | "antigravity" => {
+                self.current_app_account_id.or(self.current_account_id)
+            }
+            "ide" | "antigravity-ide" => self.current_ide_account_id.or(self.current_account_id),
+            "cli" | "agy" => self.current_cli_account_id.or(self.current_account_id),
+            _ => self.current_account_id,
+        };
+        let index = id_opt?;
+        self.accounts.iter().find(|account| account.index == index)
+    }
+
     pub fn set_current_account_id(&mut self, index: u32) -> Result<(), String> {
         if !self.accounts.iter().any(|account| account.index == index) {
             return Err(format!("Account not found: #{index}"));
@@ -178,10 +203,47 @@ impl AccountStore {
         Ok(())
     }
 
+    pub fn set_current_account_for_target(
+        &mut self,
+        index: u32,
+        target: &str,
+    ) -> Result<(), String> {
+        if !self.accounts.iter().any(|account| account.index == index) {
+            return Err(format!("Account not found: #{index}"));
+        }
+        self.current_account_id = Some(index);
+        let norm = match target.trim().to_ascii_lowercase().as_str() {
+            "ide" | "antigravity-ide" => {
+                self.current_ide_account_id = Some(index);
+                "ide"
+            }
+            "cli" | "agy" => {
+                self.current_cli_account_id = Some(index);
+                "cli"
+            }
+            _ => {
+                self.current_app_account_id = Some(index);
+                "app"
+            }
+        };
+        self.current_target = Some(norm.to_string());
+        Ok(())
+    }
+
     pub fn remove_account(&mut self, index: u32) {
         self.accounts.retain(|account| account.index != index);
+        let fallback = self.accounts.first().map(|account| account.index);
         if self.current_account_id == Some(index) {
-            self.current_account_id = self.accounts.first().map(|account| account.index);
+            self.current_account_id = fallback;
+        }
+        if self.current_app_account_id == Some(index) {
+            self.current_app_account_id = None;
+        }
+        if self.current_ide_account_id == Some(index) {
+            self.current_ide_account_id = None;
+        }
+        if self.current_cli_account_id == Some(index) {
+            self.current_cli_account_id = None;
         }
     }
 
@@ -399,6 +461,14 @@ pub struct AccountStorePublicView {
     pub version: u32,
     pub next_index: u32,
     pub current_account_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_app_account_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_ide_account_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_cli_account_id: Option<u32>,
     pub accounts: Vec<AccountPublicView>,
 }
 
@@ -408,6 +478,10 @@ impl AccountStorePublicView {
             version: store.version,
             next_index: store.next_index,
             current_account_id: store.current_account_id,
+            current_target: store.current_target.clone(),
+            current_app_account_id: store.current_app_account_id,
+            current_ide_account_id: store.current_ide_account_id,
+            current_cli_account_id: store.current_cli_account_id,
             accounts: store
                 .accounts
                 .iter()

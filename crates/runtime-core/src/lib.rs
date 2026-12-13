@@ -10,6 +10,7 @@ pub mod shortcut;
 pub mod tray;
 pub mod uac_bridge;
 pub mod updater;
+pub mod wsl_sync;
 
 pub use discovery::{find_agy_cli_exe, find_antigravity_app_exe, find_antigravity_ide_exe};
 pub use error::{Result, RuntimeError};
@@ -23,15 +24,19 @@ pub use oauth_discovery::{
     ensure_oauth_clients_available, extract_oauth_clients_from_bytes,
 };
 pub use orchestrator::{
-    RestoreBackupReport, SwitchOptions, SwitchReport, restore_keyring_backup_safe,
-    switch_account_fail_closed,
+    LocalImportReport, RestoreBackupReport, SwitchOptions, SwitchReport,
+    capture_or_import_local_accounts, resolve_smart_switch_target, restore_keyring_backup_safe,
+    select_next_switchable_account, switch_account_fail_closed,
 };
 pub use powertools::{
     PowertoolsStatus, inspect_powertools_proxy, is_powertools_installed, sync_powertools_proxy,
 };
 pub use process::{
-    force_kill_image, is_antigravity_app_running, is_antigravity_ide_running,
-    stop_antigravity_graceful, wait_for_language_server_respawn_excluding,
+    ProcSnapshotEntry, cleanup_suspended_agy_in_parent_shell, ensure_antigravity_log_directories,
+    find_standalone_agy_cli_pids, find_target_language_server_pids, force_kill_image,
+    is_antigravity_app_running, is_antigravity_ide_running, language_server_pids_from_roots,
+    snapshot_process_tree, stop_antigravity_graceful, wait_for_language_server_respawn_excluding,
+    wait_for_target_language_server_respawn_excluding,
 };
 pub use quota_service::{
     AccountProxyRoute, BanProbeReport, BatchQuotaRefreshReport, build_socks5_proxy_url,
@@ -329,6 +334,121 @@ mod tests {
         assert_eq!(
             cmd,
             r#""C:\Program Files\AgDeck\agdeck.exe" --data-dir "C:\My Data\AgDeck""#
+        );
+    }
+
+    #[test]
+    fn process_tree_descendant_ls_isolation_and_wsl_helpers() {
+        use std::path::{Path, PathBuf};
+
+        let snap = vec![
+            ProcSnapshotEntry {
+                pid: 100,
+                ppid: 1,
+                is_stopped: false,
+                name_lower: "antigravity".into(),
+                exe_path: Some(PathBuf::from(
+                    "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+                )),
+                args_lower: "/applications/antigravity.app/contents/macos/antigravity".into(),
+            },
+            ProcSnapshotEntry {
+                pid: 101,
+                ppid: 100,
+                is_stopped: false,
+                name_lower: "antigravity helper (renderer)".into(),
+                exe_path: Some(PathBuf::from(
+                    "/Applications/Antigravity.app/Contents/Frameworks/Antigravity Helper (Renderer).app/Contents/MacOS/Antigravity Helper (Renderer)",
+                )),
+                args_lower: "--type=renderer".into(),
+            },
+            ProcSnapshotEntry {
+                pid: 102,
+                ppid: 100,
+                is_stopped: false,
+                name_lower: "language_server_macos_arm".into(),
+                exe_path: Some(PathBuf::from(
+                    "/Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm",
+                )),
+                args_lower: "language_server_macos_arm".into(),
+            },
+            ProcSnapshotEntry {
+                pid: 200,
+                ppid: 1,
+                is_stopped: false,
+                name_lower: "antigravity".into(),
+                exe_path: Some(PathBuf::from(
+                    "/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity",
+                )),
+                args_lower: "/applications/antigravity ide.app/contents/macos/antigravity".into(),
+            },
+            ProcSnapshotEntry {
+                pid: 201,
+                ppid: 200,
+                is_stopped: false,
+                name_lower: "antigravity helper (extension)".into(),
+                exe_path: Some(PathBuf::from(
+                    "/Applications/Antigravity IDE.app/Contents/Frameworks/Antigravity Helper.app/Contents/MacOS/Antigravity Helper",
+                )),
+                args_lower: "--type=utility".into(),
+            },
+            // IDE 2.6+/2.9+ spawns external `~/.gemini/bin/agy --hub` under extension host child (PID 201)!
+            ProcSnapshotEntry {
+                pid: 202,
+                ppid: 201,
+                is_stopped: false,
+                name_lower: "agy".into(),
+                exe_path: Some(PathBuf::from("/Users/alice/.gemini/bin/agy")),
+                args_lower: "/users/alice/.gemini/bin/agy --hub".into(),
+            },
+        ];
+
+        let app_roots = process::find_app_gui_pids_in_snapshot(
+            &snap,
+            Some(Path::new(
+                "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            )),
+        );
+        let ide_roots = process::find_ide_pids_in_snapshot(
+            &snap,
+            Some(Path::new(
+                "/Applications/Antigravity IDE.app/Contents/MacOS/Antigravity",
+            )),
+        );
+        assert_eq!(app_roots, vec![100]);
+        assert_eq!(ide_roots, vec![200]);
+
+        // APP hot-switch finds ONLY PID 102 (`language_server_macos_arm`), never IDE's `agy` (PID 202)!
+        assert_eq!(
+            language_server_pids_from_roots(&snap, &app_roots),
+            vec![102]
+        );
+        // IDE hot-switch walks 200 -> 201 -> 202 (`~/.gemini/bin/agy --hub`), never APP's PID 102!
+        assert_eq!(
+            language_server_pids_from_roots(&snap, &ide_roots),
+            vec![202]
+        );
+
+        // WSL helper unit checks
+        assert_eq!(
+            wsl_sync::extract_wsl_distro(r"\\wsl.localhost\Ubuntu-24.04\home\alice\.gemini"),
+            Some("Ubuntu-24.04".into())
+        );
+        let sample_utf16: Vec<u8> = "\u{feff}Ubuntu\r\nDebian\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert!(wsl_sync::parse_running_wsl_output(&sample_utf16, "ubuntu"));
+        assert!(!wsl_sync::parse_running_wsl_output(&sample_utf16, "Arch"));
+        let homes = vec![
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice"),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\bob"),
+            PathBuf::from(r"\\wsl.localhost\Debian\home\carol"),
+        ];
+        // Partial failure in Ubuntu skips Ubuntu reload while keeping Debian (#4240).
+        assert_eq!(
+            wsl_sync::resolve_reload_signal_distros(&homes, &[true, false, true]),
+            vec!["Debian".to_string()]
         );
     }
 

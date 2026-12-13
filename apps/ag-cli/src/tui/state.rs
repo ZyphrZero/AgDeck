@@ -1384,6 +1384,12 @@ impl TuiState {
                         accent: BtnTone::Normal,
                     },
                     ActionButtonSpec {
+                        shortcut: Some("Y"),
+                        label: if is_zh { "切换agy" } else { "Switch agy" }.into(),
+                        cmd_id: "account.switch_cli".into(),
+                        accent: BtnTone::Normal,
+                    },
+                    ActionButtonSpec {
                         shortcut: Some("X"),
                         label: if is_zh {
                             "离线切号"

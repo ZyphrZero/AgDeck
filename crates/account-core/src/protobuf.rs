@@ -74,6 +74,151 @@ pub fn encode_varint_field(field_num: u32, value: u64) -> Vec<u8> {
     f
 }
 
+/// Find the first length-delimited (`wire_type == 2`) field matching `target_field`.
+pub fn find_field(data: &[u8], target_field: u32) -> Result<Option<Vec<u8>>, String> {
+    let mut offset = 0;
+    while offset < data.len() {
+        let Ok((tag, new_offset)) = read_varint(data, offset) else {
+            break;
+        };
+        let wire_type = (tag & 7) as u8;
+        let field_num = (tag >> 3) as u32;
+        if field_num == target_field && wire_type == 2 {
+            let (length, content_offset) = read_varint(data, new_offset)?;
+            let end_offset = content_offset.saturating_add(length as usize);
+            if end_offset > data.len() {
+                return Err("protobuf field exceeds buffer length".to_string());
+            }
+            return Ok(Some(data[content_offset..end_offset].to_vec()));
+        }
+        offset = skip_field(data, new_offset, wire_type)?;
+    }
+    Ok(None)
+}
+
+/// Find all length-delimited (`wire_type == 2`) fields matching `target_field`.
+pub fn find_all_fields(data: &[u8], target_field: u32) -> Result<Vec<Vec<u8>>, String> {
+    let mut results = Vec::new();
+    let mut offset = 0;
+    while offset < data.len() {
+        let Ok((tag, new_offset)) = read_varint(data, offset) else {
+            break;
+        };
+        let wire_type = (tag & 7) as u8;
+        let field_num = (tag >> 3) as u32;
+        if field_num == target_field && wire_type == 2 {
+            let (length, content_offset) = read_varint(data, new_offset)?;
+            let end_offset = content_offset.saturating_add(length as usize);
+            if end_offset <= data.len() {
+                results.push(data[content_offset..end_offset].to_vec());
+            }
+            offset = end_offset;
+        } else {
+            offset = skip_field(data, new_offset, wire_type)?;
+        }
+    }
+    Ok(results)
+}
+
+/// Find the first varint (`wire_type == 0`) field matching `target_field`.
+pub fn find_varint_field(data: &[u8], target_field: u32) -> Result<Option<u64>, String> {
+    let mut offset = 0;
+    while offset < data.len() {
+        let (tag, new_offset) = read_varint(data, offset)?;
+        let wire_type = (tag & 7) as u8;
+        let field_num = (tag >> 3) as u32;
+        if field_num == target_field && wire_type == 0 {
+            let (value, _) = read_varint(data, new_offset)?;
+            return Ok(Some(value));
+        }
+        offset = skip_field(data, new_offset, wire_type)?;
+    }
+    Ok(None)
+}
+
+fn decode_legacy_base64_payload_if_needed(payload: Vec<u8>) -> Vec<u8> {
+    let looks_like_legacy_base64 = payload.len().is_multiple_of(4)
+        && !payload.is_empty()
+        && payload
+            .iter()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'+' | b'/' | b'='));
+    if !looks_like_legacy_base64 {
+        return payload;
+    }
+    match general_purpose::STANDARD.decode(&payload) {
+        Ok(decoded) if !decoded.is_empty() => decoded,
+        _ => payload,
+    }
+}
+
+fn decode_topic_row_payload_with_target(
+    topic_blob: &[u8],
+    preferred_key: Option<&str>,
+) -> Result<(String, Vec<u8>), String> {
+    let data_entries = find_all_fields(topic_blob, 1)?;
+    if data_entries.is_empty() {
+        return Err("Topic data entry not found".to_string());
+    }
+    let mut first_valid = None;
+    for data_entry in data_entries {
+        let Some(sentinel_key_bytes) = find_field(&data_entry, 1)? else {
+            continue;
+        };
+        let Ok(sentinel_key) = String::from_utf8(sentinel_key_bytes) else {
+            continue;
+        };
+        let Some(row_blob) = find_field(&data_entry, 2)? else {
+            continue;
+        };
+        let Some(encoded_payload_bytes) = find_field(&row_blob, 1)? else {
+            continue;
+        };
+        let Ok(encoded_payload) = String::from_utf8(encoded_payload_bytes) else {
+            continue;
+        };
+        let payload = general_purpose::STANDARD
+            .decode(&encoded_payload)
+            .unwrap_or_else(|_| encoded_payload.into_bytes());
+        if preferred_key == Some(sentinel_key.as_str()) {
+            return Ok((sentinel_key, payload));
+        }
+        if first_valid.is_none() {
+            first_valid = Some((sentinel_key, payload));
+        }
+    }
+    first_valid.ok_or_else(|| "No valid topic row payload decoded".to_string())
+}
+
+fn decode_legacy_unified_state_entry(outer_blob: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let inner_blob = find_field(outer_blob, 1)?.ok_or("Outer Field 1 not found".to_string())?;
+    let sentinel_key = String::from_utf8(
+        find_field(&inner_blob, 1)?.ok_or("Inner Field 1 not found".to_string())?,
+    )
+    .map_err(|_| "Sentinel key is not UTF-8".to_string())?;
+    let payload = find_field(&inner_blob, 2)?.ok_or("Inner Field 2 not found".to_string())?;
+    Ok((
+        sentinel_key,
+        decode_legacy_base64_payload_if_needed(payload),
+    ))
+}
+
+/// Decode a unified-state base64 `Topic` entry, returning `(sentinel_key, payload)`.
+pub fn decode_unified_state_entry(outer_b64: &str) -> Result<(String, Vec<u8>), String> {
+    decode_unified_state_entry_with_target(outer_b64, None)
+}
+
+/// Decode a unified-state base64 `Topic` entry, preferring `preferred_key` if present.
+pub fn decode_unified_state_entry_with_target(
+    outer_b64: &str,
+    preferred_key: Option<&str>,
+) -> Result<(String, Vec<u8>), String> {
+    let outer_blob = general_purpose::STANDARD
+        .decode(outer_b64.trim())
+        .map_err(|e| format!("Outer Base64 decoding failed: {e}"))?;
+    decode_topic_row_payload_with_target(&outer_blob, preferred_key)
+        .or_else(|_| decode_legacy_unified_state_entry(&outer_blob))
+}
+
 /// Determine whether an email belongs to a well-known consumer email provider whose GCP TOS flag must be false.
 pub fn is_consumer_personal_email(email: &str) -> bool {
     let lower = email.trim().to_ascii_lowercase();

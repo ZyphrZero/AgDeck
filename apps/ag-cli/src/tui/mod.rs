@@ -1983,6 +1983,9 @@ fn handle_key(
             KeyCode::Char('w') | KeyCode::Char('W') => {
                 dispatch_command(st, "account.copy_action_url", tx, poll_inflight)
             }
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                dispatch_command(st, "account.switch_cli", tx, poll_inflight)
+            }
             KeyCode::Char('x') | KeyCode::Char('X') => {
                 dispatch_command(st, "account.switch_offline", tx, poll_inflight)
             }
@@ -2436,15 +2439,25 @@ fn submit_oauth_wait_manual(st: &mut TuiState) {
         return;
     }
     if let Some(tx_m) = st.oauth_manual_tx.take() {
-        let _ = tx_m.send(raw);
+        let sent = tx_m.send(raw).is_ok();
         wait.submitting = true;
         wait.error = None;
         st.overlay = Overlay::OAuthLoginWait(wait);
-        st.status_banner = if st.is_zh() {
-            "已提交回调授权码，正在经本地代理换取令牌...".into()
+        st.status_banner = if sent {
+            if st.is_zh() {
+                "已提交回调授权码，正在经本地代理换取令牌...".into()
+            } else {
+                "Submitted authorization code; exchanging token via proxy...".into()
+            }
+        } else if st.is_zh() {
+            "浏览器回调已自动捕获，正在经本地代理完成登录...".into()
         } else {
-            "Submitted authorization code; exchanging token via proxy...".into()
+            "Browser callback already captured; completing token exchange...".into()
         };
+    } else if st.busy {
+        wait.submitting = true;
+        wait.error = None;
+        st.overlay = Overlay::OAuthLoginWait(wait);
     }
 }
 
@@ -2926,26 +2939,53 @@ fn submit_input_modal(
                         );
                     }
                     let proxy_url = format!("http://127.0.0.1:{verified_port}");
-                    let banner = match account_core::import_account_from_refresh_token(
-                        &rt,
-                        OAuthClientKind::Personal,
-                        &sec_snapshot,
-                        &proxy_url,
-                    ) {
-                        Ok(rec) => (|| -> Result<String> {
-                            let saved = {
-                                let _lock = app_core::acquire_process_lock(&paths)?;
-                                let mut store = account_core::load_vault(&paths)?;
-                                let saved = store.upsert_and_get(rec).clone();
-                                account_core::save_vault(&paths, &store)?;
-                                saved
-                            };
-                            logs.push(format!(
-                                "[OK] Imported #{} ({}, {}) into DPAPI vault",
-                                saved.index,
-                                saved.email,
-                                saved.client_kind.as_str()
-                            ));
+                    let tokens = account_core::extract_refresh_tokens_from_input(&rt);
+                    let banner = if tokens.is_empty() {
+                        let msg = if is_zh {
+                            "[ERR] 未识别到有效的 Refresh Token".to_string()
+                        } else {
+                            "[ERR] No valid refresh_token found in input".to_string()
+                        };
+                        logs.push(msg.clone());
+                        msg
+                    } else {
+                        let mut imported = Vec::new();
+                        let mut errs = Vec::new();
+                        for tok in &tokens {
+                            match account_core::import_account_from_refresh_token(
+                                tok,
+                                OAuthClientKind::Personal,
+                                &sec_snapshot,
+                                &proxy_url,
+                            ) {
+                                Ok(rec) => match (|| -> Result<app_core::AccountRecord> {
+                                    let _lock = app_core::acquire_process_lock(&paths)?;
+                                    let mut store = account_core::load_vault(&paths)?;
+                                    let saved = store.upsert_and_get(rec).clone();
+                                    account_core::save_vault(&paths, &store)?;
+                                    Ok(saved)
+                                })() {
+                                    Ok(saved) => {
+                                        logs.push(format!(
+                                            "[OK] Imported #{} ({}, {}) into encrypted vault",
+                                            saved.index,
+                                            saved.email,
+                                            saved.client_kind.as_str()
+                                        ));
+                                        imported.push(saved);
+                                    }
+                                    Err(e) => errs.push(format!("Vault save failed: {e}")),
+                                },
+                                Err(e) => errs.push(e.to_string()),
+                            }
+                        }
+                        for e in &errs {
+                            logs.push(format!("[WARN] {e}"));
+                        }
+                        if imported.is_empty() {
+                            format!("[ERR] {}", errs.join("; "))
+                        } else if imported.len() == 1 {
+                            let saved = &imported[0];
                             let q_note = initial_quota_note(
                                 refresh_single_account_quota(
                                     &paths,
@@ -2956,19 +2996,31 @@ fn submit_input_modal(
                                 &mut logs,
                                 is_zh,
                             );
-                            Ok(if is_zh {
+                            if is_zh {
                                 format!("[OK] 已导入账号 {}{q_note}", saved.email)
                             } else {
                                 format!("[OK] Imported account {}{q_note}", saved.email)
-                            })
-                        })()
-                        .unwrap_or_else(|e| {
-                            logs.push(format!("[ERR] Vault save failed: {e}"));
-                            format!("[ERR] {e}")
-                        }),
-                        Err(e) => {
-                            logs.push(format!("[ERR] {e}"));
-                            format!("[ERR] {e}")
+                            }
+                        } else {
+                            let _ = refresh_all_accounts_quota(
+                                &paths,
+                                &cfg_snapshot,
+                                &sec_snapshot,
+                                true,
+                            );
+                            if is_zh {
+                                format!(
+                                    "[OK] 已批量导入 {}/{} 个账号并刷新额度",
+                                    imported.len(),
+                                    tokens.len()
+                                )
+                            } else {
+                                format!(
+                                    "[OK] Batch imported {}/{} accounts",
+                                    imported.len(),
+                                    tokens.len()
+                                )
+                            }
                         }
                     };
                     BgMessage::TaskDone {
@@ -4306,49 +4358,78 @@ fn execute_confirmed_command(
                     }
                 }
                 "account.capture" => (|| -> Result<String> {
-                    let saved = {
-                        let _lock = app_core::acquire_process_lock(&paths)?;
-                        let rec = account_core::capture_active_account()?;
-                        let mut store = account_core::load_vault(&paths)?;
-                        let saved = store.upsert_and_get(rec).clone();
-                        account_core::save_vault(&paths, &store)?;
-                        saved
-                    };
-                    logs.push(format!(
-                        "[OK] Captured active account #{} ({})",
-                        saved.index, saved.email
-                    ));
-                    if saved.refresh_token.is_none() {
+                    let rep = runtime_core::capture_or_import_local_accounts(
+                        &paths,
+                        &cfg_snapshot,
+                        &sec_snapshot,
+                        None,
+                        None,
+                        false,
+                    )?;
+                    logs.extend(rep.logs);
+                    let primary = &rep.imported[0];
+                    if primary.refresh_token.is_none() {
                         logs.push(
                             "[WARN] 捕获的账号缺少 refresh_token，切号前请先重新 OAuth 登录".into(),
                         );
                     }
-                    let q_note = initial_quota_note(
-                        refresh_single_account_quota(
+                    if rep.imported.len() > 1 {
+                        let _ = refresh_all_accounts_quota(
                             &paths,
                             &cfg_snapshot,
                             &sec_snapshot,
-                            &saved.email,
-                        ),
-                        &mut logs,
-                        is_zh,
-                    );
-                    Ok(format!("[OK] 已捕获账号 {} 入库{q_note}", saved.email))
+                            true,
+                        );
+                        Ok(if is_zh {
+                            format!(
+                                "[OK] 已从本机 Keyring / ~/.gemini / state.vscdb 批量捕获 {} 个账号入库",
+                                rep.imported.len()
+                            )
+                        } else {
+                            format!(
+                                "[OK] Captured {} local accounts into vault",
+                                rep.imported.len()
+                            )
+                        })
+                    } else {
+                        let q_note = initial_quota_note(
+                            refresh_single_account_quota(
+                                &paths,
+                                &cfg_snapshot,
+                                &sec_snapshot,
+                                &primary.email,
+                            ),
+                            &mut logs,
+                            is_zh,
+                        );
+                        Ok(if is_zh {
+                            format!("[OK] 已捕获账号 {} 入库{q_note}", primary.email)
+                        } else {
+                            format!("[OK] Captured {} into vault{q_note}", primary.email)
+                        })
+                    }
                 })()
                 .unwrap_or_else(|e| {
                     logs.push(format!("[ERR] {e}"));
                     format!("[ERR] {e}")
                 }),
-                "account.switch" | "account.switch_offline" => {
+                "account.switch" | "account.switch_offline" | "account.switch_cli" => {
                     let offline = cmd_owned == "account.switch_offline";
+                    let cli_only = cmd_owned == "account.switch_cli";
                     if let Some(q) = selected_account_query {
                         (|| -> Result<String> {
                             let _lock = app_core::acquire_process_lock(&paths)?;
                             let mut cfg = AppConfig::load_or_default(&paths)?;
                             let sec = SecretStore::load_or_default(&paths)?;
+                            let target = if cli_only {
+                                LaunchTarget::Cli
+                            } else {
+                                runtime_core::resolve_smart_switch_target(None, &cfg)
+                            };
                             let opts = SwitchOptions {
                                 offline,
                                 hot_kill_ls_only: cfg.targets.hot_switch_kill_ls_only,
+                                target,
                                 ..Default::default()
                             };
                             let r = switch_account_fail_closed(&paths, &mut cfg, &sec, &q, &opts)?;
@@ -4358,24 +4439,41 @@ fn execute_confirmed_command(
                                 .as_deref()
                                 .map(|s| format!(" ({s})"))
                                 .unwrap_or_default();
-                            Ok(if cfg!(target_os = "macos") {
+                            let mode_note = if cli_only {
                                 if is_zh {
-                                    format!("[OK] 本地账号已更新为 {}，请在 Antigravity 确认登录账号{q_note}", r.email)
+                                    "（仅 agy CLI）"
                                 } else {
-                                    format!("[OK] Local account updated to {}. Check the signed-in account in Antigravity.{q_note}", r.email)
+                                    " (agy CLI only)"
                                 }
-                            } else if offline {
-                                format!("[OK] 已离线切换到账号 {}{q_note}", r.email)
+                            } else if r.hot_switched {
+                                if is_zh {
+                                    "（无感热切）"
+                                } else {
+                                    " (hot-switch)"
+                                }
                             } else {
-                                format!("[OK] 已切换到账号 {}{q_note}", r.email)
+                                ""
+                            };
+                            Ok(if offline {
+                                if is_zh {
+                                    format!("[OK] 已离线切换到账号 {}{mode_note}{q_note}", r.email)
+                                } else {
+                                    format!("[OK] Switched offline to {}{mode_note}{q_note}", r.email)
+                                }
+                            } else if is_zh {
+                                format!("[OK] 已切换到账号 {}{mode_note}{q_note}", r.email)
+                            } else {
+                                format!("[OK] Switched to {}{mode_note}{q_note}", r.email)
                             })
                         })()
                         .unwrap_or_else(|e| {
                             logs.push(format!("[ERR] {e}"));
                             format!("[ERR] {e}")
                         })
-                    } else {
+                    } else if is_zh {
                         "[ERR] 请先选中一个已保存账号".into()
+                    } else {
+                        "[ERR] Select a saved account first".into()
                     }
                 }
                 "account.refresh_quota" => {

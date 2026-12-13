@@ -1213,32 +1213,49 @@ fn main() -> Result<()> {
                     None => println!("No credential stored at {}", account_core::KEYRING_TARGET),
                 })?;
             }
-            AccountCmd::Capture { alias } => {
-                let saved = {
-                    let _lock = app_core::acquire_process_lock(&paths)?;
-                    let mut rec = account_core::capture_active_account()?;
-                    if let Some(a) = alias.filter(|s| !s.trim().is_empty()) {
-                        rec.alias = Some(a.trim().to_string());
-                    }
-                    let mut store = account_core::load_vault(&paths)?;
-                    let saved = store.upsert_and_get(rec).clone();
-                    account_core::save_vault(&paths, &store)?;
-                    saved
-                };
-                let missing_refresh = saved.refresh_token.is_none();
-                let quota_snap =
-                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email);
-                append_runtime_log(
+            AccountCmd::Capture { alias, offline } => {
+                let rep = runtime_core::capture_or_import_local_accounts(
                     &paths,
-                    &format!("account capture -> #{} {}", saved.index, saved.email),
-                );
-                let view = AccountPublicView::from_record(&saved);
-                emit(&view, cli.json, |v| {
-                    println!(
-                        "[OK] Captured active account #{} {} into DPAPI vault",
-                        v.index, v.email
+                    &config,
+                    &secrets,
+                    None,
+                    alias.as_deref(),
+                    offline,
+                )?;
+                let primary = rep.imported[0].clone();
+                let missing_refresh = primary.refresh_token.is_none();
+                let quota_snap = if offline {
+                    Err(runtime_core::RuntimeError::NotFound("offline".into()))
+                } else {
+                    refresh_single_account_quota(&paths, &config, &secrets, &primary.email)
+                };
+                for acc in &rep.imported {
+                    append_runtime_log(
+                        &paths,
+                        &format!("account capture -> #{} {}", acc.index, acc.email),
                     );
-                    print_initial_quota(&quota_snap);
+                }
+                let view = AccountPublicView::from_record(&primary);
+                emit(&view, cli.json, |v| {
+                    for line in &rep.logs {
+                        println!("  {line}");
+                    }
+                    if rep.imported.len() > 1 {
+                        println!(
+                            "[OK] Imported {} local accounts into encrypted vault (primary: #{} {})",
+                            rep.imported.len(),
+                            v.index,
+                            v.email
+                        );
+                    } else {
+                        println!(
+                            "[OK] Captured active account #{} {} into encrypted vault",
+                            v.index, v.email
+                        );
+                    }
+                    if !offline {
+                        print_initial_quota(&quota_snap);
+                    }
                     if missing_refresh {
                         eprintln!(
                             "[WARN] Captured entry has no refresh_token; offline switching requires OAuth re-login."
@@ -1258,10 +1275,11 @@ fn main() -> Result<()> {
                 monitor,
                 target,
             } => {
-                let lt = if no_launch {
-                    LaunchTarget::parse(&target).context("Invalid launch target")?
+                let lt = if target.trim().is_empty() || target.trim().eq_ignore_ascii_case("auto") {
+                    runtime_core::resolve_smart_switch_target(None, &config)
                 } else {
-                    parse_gui_target(&target)?
+                    LaunchTarget::parse(&target)
+                        .context("Invalid switch target (expected auto | app | ide | cli)")?
                 };
                 let opts = SwitchOptions {
                     write_keyring: !no_keyring,
@@ -1274,28 +1292,37 @@ fn main() -> Result<()> {
                     monitor_window: monitor,
                     target: lt,
                 };
-                let rep = switch_account_fail_closed(&paths, &mut config, &secrets, &query, &opts)?;
+                let q_str = query.unwrap_or_default();
+                let rep = switch_account_fail_closed(&paths, &mut config, &secrets, &q_str, &opts)?;
                 append_runtime_log(
                     &paths,
-                    &format!("account switch -> #{} {}", rep.account_index, rep.email),
+                    &format!(
+                        "account switch ({}) -> #{} {}",
+                        lt.as_str(),
+                        rep.account_index,
+                        rep.email
+                    ),
                 );
                 emit(&rep, cli.json, |r| {
                     for l in &r.logs {
                         println!("  {l}");
                     }
+                    let mode_tag = if lt == LaunchTarget::Cli {
+                        " [agy CLI]"
+                    } else if r.hot_switched {
+                        " [hot-switch]"
+                    } else {
+                        ""
+                    };
                     let note = r
                         .quota_summary
                         .as_ref()
                         .map(|summary| format!("  ({summary})"))
                         .unwrap_or_default();
-                    if cfg!(target_os = "macos") {
-                        println!(
-                            "[OK] Local account updated to #{} {}{note}. Check the signed-in account in Antigravity.",
-                            r.account_index, r.email
-                        );
-                    } else {
-                        println!("[OK] Switched to #{} {}{note}", r.account_index, r.email);
-                    }
+                    println!(
+                        "[OK] Switched to #{} {}{mode_tag}{note}",
+                        r.account_index, r.email
+                    );
                 })?;
             }
             AccountCmd::Login {
@@ -1411,35 +1438,86 @@ fn main() -> Result<()> {
                     &mut secrets,
                     Some(kind),
                 );
-                let mut rec = account_core::import_account_from_refresh_token(
-                    &raw_rt, kind, &secrets, &proxy_url,
-                )?;
-                if let Some(a) = alias.filter(|s| !s.trim().is_empty()) {
-                    rec.alias = Some(a.trim().to_string());
+                let tokens = account_core::extract_refresh_tokens_from_input(&raw_rt);
+                if tokens.is_empty() {
+                    bail!("No valid refresh_token found in input");
                 }
-                let saved = {
-                    let _lock = app_core::acquire_process_lock(&paths)?;
-                    let mut store = account_core::load_vault(&paths)?;
-                    let saved = store.upsert_and_get(rec).clone();
-                    account_core::save_vault(&paths, &store)?;
-                    saved
-                };
-                let quota_snap =
-                    refresh_single_account_quota(&paths, &config, &secrets, &saved.email);
-                append_runtime_log(
-                    &paths,
-                    &format!("account import-token -> #{} {}", saved.index, saved.email),
-                );
-                let view = AccountPublicView::from_record(&saved);
-                emit(&view, cli.json, |r| {
-                    println!(
-                        "[OK] Imported account #{} {} ({}) into encrypted local vault",
-                        r.index,
-                        r.email,
-                        r.client_kind.as_str()
+
+                let mut imported_records = Vec::new();
+                let mut import_errors = Vec::new();
+                let single_alias = (tokens.len() == 1)
+                    .then(|| alias.filter(|s| !s.trim().is_empty()))
+                    .flatten();
+
+                for token in &tokens {
+                    match account_core::import_account_from_refresh_token(
+                        token, kind, &secrets, &proxy_url,
+                    ) {
+                        Ok(mut rec) => {
+                            if let Some(ref a) = single_alias {
+                                rec.alias = Some(a.trim().to_string());
+                            }
+                            let saved = {
+                                let _lock = app_core::acquire_process_lock(&paths)?;
+                                let mut store = account_core::load_vault(&paths)?;
+                                let saved = store.upsert_and_get(rec).clone();
+                                account_core::save_vault(&paths, &store)?;
+                                saved
+                            };
+                            append_runtime_log(
+                                &paths,
+                                &format!(
+                                    "account import-token -> #{} {}",
+                                    saved.index, saved.email
+                                ),
+                            );
+                            imported_records.push(saved);
+                        }
+                        Err(e) => import_errors.push(e.to_string()),
+                    }
+                }
+
+                if imported_records.is_empty() {
+                    bail!(
+                        "Failed to import refresh_token(s): {}",
+                        import_errors.join("; ")
                     );
-                    print_initial_quota(&quota_snap);
-                })?;
+                }
+
+                if imported_records.len() == 1 && tokens.len() == 1 {
+                    let saved = &imported_records[0];
+                    let quota_snap =
+                        refresh_single_account_quota(&paths, &config, &secrets, &saved.email);
+                    let view = AccountPublicView::from_record(saved);
+                    emit(&view, cli.json, |r| {
+                        println!(
+                            "[OK] Imported account #{} {} ({}) into encrypted local vault",
+                            r.index,
+                            r.email,
+                            r.client_kind.as_str()
+                        );
+                        print_initial_quota(&quota_snap);
+                    })?;
+                } else {
+                    let views: Vec<AccountPublicView> = imported_records
+                        .iter()
+                        .map(AccountPublicView::from_record)
+                        .collect();
+                    let _ = refresh_all_accounts_quota(&paths, &config, &secrets, true);
+                    emit(&views, cli.json, |vs| {
+                        println!(
+                            "[OK] Batch imported {}/{} account(s) into encrypted local vault:",
+                            vs.len(),
+                            tokens.len()
+                        );
+                        for v in vs {
+                            println!("  #{} {} ({})", v.index, v.email, v.client_kind.as_str());
+                        }
+                        for err in &import_errors {
+                            eprintln!("  [WARN] Skipped token: {err}");
+                        }
+                    })?;
+                }
             }
             AccountCmd::Quota {
                 query,
