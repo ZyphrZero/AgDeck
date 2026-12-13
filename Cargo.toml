@@ -31,6 +31,9 @@ fs2 = "0.4"
 ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
 libc = "0.2"
 memchr = "2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSImage", "NSMenu", "NSMenuItem"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
 ratatui = "0.30"
 regex = "1"
 ring = "0.17"

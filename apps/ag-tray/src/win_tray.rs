@@ -1,17 +1,15 @@
 use crate::common::{
-    INLINE_ACCOUNT_LIMIT, INLINE_BARS_ACCOUNT_LIMIT, MAX_MENU_ITEMS, QuotaRowSummary,
-    REFRESH_INTERVAL_MS, TrayAction, TrayHealth, TrayOutcome, TrayRecordCleanup, TraySnapshot,
-    ask_yes_no, build_quota_rows, build_status_header, build_tooltip_text,
-    execute_background_action, format_account_header_label_raw, format_account_menu_label_raw,
-    format_quota_status_line, load_i18n_for, open_console_tui, present_outcome,
-    render_status_icon_rgba, run_background_update_check_once, sample_tray_snapshot,
-    should_run_auto_quota_refresh, should_run_auto_update_check, show_error, show_info, to_wide,
-    truncate_chars,
+    QuotaRowSummary, REFRESH_INTERVAL_MS, TrayAction, TrayHealth, TrayOutcome, TrayRecordCleanup,
+    TraySnapshot, ask_yes_no, build_tooltip_text, execute_background_action, load_i18n_for,
+    open_console_tui, present_outcome, render_status_icon_rgba, run_background_update_check_once,
+    sample_tray_snapshot, should_run_auto_quota_refresh, should_run_auto_update_check, show_error,
+    show_info, to_wide,
 };
-use app_core::{AccountQuotaSnapshot, AppConfig, AppPaths, ProxyMode, SecretStore};
+use crate::menu::{MenuRow, build_menu};
+use app_core::{AppConfig, AppPaths, SecretStore};
 use runtime_core::{
-    CURRENT_VERSION, TRAY_WINDOW_CLASS, acquire_tray_single_instance, open_release_page,
-    refresh_all_accounts_quota, tray_window_title,
+    TRAY_WINDOW_CLASS, acquire_tray_single_instance, open_release_page, refresh_all_accounts_quota,
+    tray_window_title,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -36,10 +34,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU,
-    ICONINFO, IDI_APPLICATION, InsertMenuItemW, KillTimer, LoadIconW, MENUITEMINFOW, MF_GRAYED,
-    MF_POPUP, MF_SEPARATOR, MF_STRING, MFS_DISABLED, MFT_OWNERDRAW, MIIM_DATA, MIIM_FTYPE, MIIM_ID,
-    MIIM_STATE, MSG, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, SetForegroundWindow, SetTimer,
+    ICONINFO, IDI_APPLICATION, InsertMenuItemW, KillTimer, LoadIconW, MENUITEMINFOW, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MFS_DISABLED, MFT_OWNERDRAW, MIIM_DATA,
+    MIIM_FTYPE, MIIM_ID, MIIM_STATE, MSG, NONCLIENTMETRICSW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SPI_GETNONCLIENTMETRICS, SetForegroundWindow, SetTimer,
     SystemParametersInfoW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
     TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_DRAWITEM, WM_LBUTTONDBLCLK, WM_MEASUREITEM,
     WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
@@ -50,19 +48,6 @@ const WM_TRAY_REFRESH: u32 = WM_APP + 2;
 const TRAY_ID: u32 = 1;
 const TIMER_REFRESH_ID: usize = 1;
 
-const CMD_OPEN_TUI: usize = 1001;
-const CMD_EXIT_ENABLE: usize = 1002;
-const CMD_EXIT_DISABLE: usize = 1003;
-const CMD_LAUNCH_APP: usize = 1004;
-const CMD_LAUNCH_IDE: usize = 1005;
-const CMD_EXIT_TAKEOVER: usize = 1006;
-const CMD_REFRESH_QUOTAS: usize = 1007;
-const CMD_TOGGLE_PROXY_MODE: usize = 1008;
-const CMD_UPDATE_OPEN: usize = 1009;
-const CMD_UPDATE_CHECK: usize = 1010;
-const CMD_QUIT: usize = 1099;
-const CMD_EXIT_BASE: usize = 2000;
-const CMD_ACCOUNT_BASE: usize = 3000;
 const CMD_QUOTA_ROW_BASE: usize = 4000;
 
 thread_local! {
@@ -93,7 +78,7 @@ unsafe fn window_dpi(hwnd: HWND) -> i32 {
 
 unsafe fn measure_quota_row(hwnd: HWND, mis: &mut MEASUREITEMSTRUCT) {
     let dpi = unsafe { window_dpi(hwnd) };
-    mis.itemWidth = scale_px(476, dpi) as u32;
+    mis.itemWidth = scale_px(406, dpi) as u32;
     mis.itemHeight = scale_px(24, dpi) as u32;
 }
 
@@ -143,7 +128,7 @@ unsafe fn draw_quota_row(dis: &DRAWITEMSTRUCT, row: &QuotaRowSummary) {
     let pad_right = scale_px(12, dpi);
     let reset_w = scale_px(76, dpi);
     let pct_w = scale_px(42, dpi);
-    let bar_w = scale_px(96, dpi);
+    let bar_w = scale_px(76, dpi);
     let gap = scale_px(8, dpi);
 
     let reset_right = (rc.right - pad_right).max(rc.left + pad_left);
@@ -173,7 +158,7 @@ unsafe fn draw_quota_row(dis: &DRAWITEMSTRUCT, row: &QuotaRowSummary) {
     }
 
     if bar_right > bar_left + scale_px(12, dpi) {
-        let bar_h = scale_px(10, dpi).max(6);
+        let bar_h = scale_px(7, dpi).max(5);
         let bar_top = rc.top + ((rc.bottom - rc.top) - bar_h) / 2;
         let bar_bottom = bar_top + bar_h;
         let radius = bar_h;
@@ -198,7 +183,7 @@ unsafe fn draw_quota_row(dis: &DRAWITEMSTRUCT, row: &QuotaRowSummary) {
         } else if pct < 50 {
             (gdi_rgb(217, 119, 6), gdi_rgb(180, 83, 9))
         } else {
-            (gdi_rgb(34, 160, 86), gdi_rgb(21, 128, 61))
+            (gdi_rgb(15, 180, 129), gdi_rgb(6, 113, 83))
         };
 
         if pct > 0 {
@@ -342,9 +327,10 @@ fn create_status_icon(health: TrayHealth) -> (HICON, bool) {
     let size = width as i32;
     let mut bgra = Vec::with_capacity(rgba.len());
     for px in rgba.as_chunks::<4>().0 {
-        bgra.push(px[2]);
-        bgra.push(px[1]);
-        bgra.push(px[0]);
+        let premultiply = |channel: u8| ((channel as u16 * px[3] as u16 + 127) / 255) as u8;
+        bgra.push(premultiply(px[2]));
+        bgra.push(premultiply(px[1]));
+        bgra.push(premultiply(px[0]));
         bgra.push(px[3]);
     }
     let mask_bits = vec![0u8; ((width * height) / 8) as usize];
@@ -401,59 +387,76 @@ fn create_status_icon(health: TrayHealth) -> (HICON, bool) {
     }
 }
 
-unsafe fn append_quota_bars_for_snapshot(
-    menu: HMENU,
-    snap: &AccountQuotaSnapshot,
-    is_zh: bool,
-    now_ts: i64,
-) {
-    if let Some(line) = format_quota_status_line(snap, is_zh) {
-        unsafe {
-            AppendMenuW(
-                menu,
-                MF_STRING | MF_GRAYED,
-                0,
-                to_wide(&escape_menu_label(&line)).as_ptr(),
-            );
-        }
-        if snap.is_abnormal() {
-            return;
-        }
-    }
-
-    let rows = build_quota_rows(snap, is_zh, now_ts);
-    if rows.is_empty() {
-        let empty_msg = if is_zh {
-            "    暂无双窗额度缓存"
-        } else {
-            "    No dual-window quota cached"
-        };
-        unsafe {
-            AppendMenuW(
-                menu,
-                MF_STRING | MF_GRAYED,
-                0,
-                to_wide(&escape_menu_label(empty_msg)).as_ptr(),
-            );
-        }
-        return;
+unsafe fn create_popup(
+    rows: Vec<MenuRow>,
+    actions: &mut Vec<TrayAction>,
+) -> std::io::Result<HMENU> {
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return Err(std::io::Error::last_os_error());
     }
     for row in rows {
-        let idx = MENU_QUOTA_ROWS.with(|slot| {
-            let mut vec = slot.borrow_mut();
-            let id = vec.len();
-            vec.push(row);
-            id
-        });
-        unsafe {
-            let mut mii: MENUITEMINFOW = std::mem::zeroed();
-            mii.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
-            mii.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_DATA;
-            mii.fType = MFT_OWNERDRAW;
-            mii.fState = MFS_DISABLED;
-            mii.wID = (CMD_QUOTA_ROW_BASE + idx) as u32;
-            mii.dwItemData = idx;
-            InsertMenuItemW(menu, u32::MAX, 1, &mii);
+        if let Err(error) = unsafe { append_menu_row(menu, row, actions) } {
+            unsafe { DestroyMenu(menu) };
+            return Err(error);
+        }
+    }
+    Ok(menu)
+}
+
+unsafe fn append_menu_row(
+    menu: HMENU,
+    row: MenuRow,
+    actions: &mut Vec<TrayAction>,
+) -> std::io::Result<()> {
+    let append = |flags, id, label: &str| {
+        let ok =
+            unsafe { AppendMenuW(menu, flags, id, to_wide(&escape_menu_label(label)).as_ptr()) };
+        if ok == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    };
+    match row {
+        MenuRow::Separator => append(MF_SEPARATOR, 0, ""),
+        MenuRow::Header(label) | MenuRow::Note(label) => append(MF_STRING | MF_GRAYED, 0, &label),
+        MenuRow::Action(action, label) | MenuRow::Choice(action, label, false) => {
+            actions.push(action);
+            append(MF_STRING, actions.len(), &label)
+        }
+        MenuRow::Choice(action, label, true) => {
+            actions.push(action);
+            append(MF_STRING | MF_CHECKED, actions.len(), &label)
+        }
+        MenuRow::Submenu(_, label, choices) => {
+            if choices.is_empty() {
+                return append(MF_STRING | MF_GRAYED, 0, &label);
+            }
+            let submenu = unsafe { create_popup(choices, actions)? };
+            if let Err(error) = append(MF_POPUP, submenu as usize, &label) {
+                unsafe { DestroyMenu(submenu) };
+                return Err(error);
+            }
+            Ok(())
+        }
+        MenuRow::Quota(quota) => {
+            let index = MENU_QUOTA_ROWS.with(|slot| {
+                let mut rows = slot.borrow_mut();
+                rows.push(quota);
+                rows.len() - 1
+            });
+            let mut item: MENUITEMINFOW = unsafe { std::mem::zeroed() };
+            item.cbSize = std::mem::size_of::<MENUITEMINFOW>() as u32;
+            item.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_DATA;
+            item.fType = MFT_OWNERDRAW;
+            item.fState = MFS_DISABLED;
+            item.wID = (CMD_QUOTA_ROW_BASE + index) as u32;
+            item.dwItemData = index;
+            if unsafe { InsertMenuItemW(menu, u32::MAX, 1, &item) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         }
     }
 }
@@ -872,328 +875,21 @@ fn show_context_menu(hwnd: HWND) {
     let snap = rt
         .snapshot
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|err| err.into_inner())
         .clone();
-    let i18n = load_i18n_for(Some(&snap.cfg));
-    let is_zh = i18n.locale().starts_with("zh");
     let busy = rt.action_busy.load(Ordering::Acquire);
-    let empty_label = escape_menu_label(&format!("({})", i18n.text("common.empty")));
-
+    let rows = build_menu(&snap, busy, chrono::Utc::now().timestamp());
+    let mut actions = Vec::new();
     unsafe {
         MENU_QUOTA_ROWS.with(|slot| slot.borrow_mut().clear());
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-
-        let is_direct = snap.cfg.proxy.mode == ProxyMode::DirectLocal;
-        let status_hdr = escape_menu_label(&build_status_header(&snap, &i18n, busy));
-        AppendMenuW(
-            menu,
-            MF_STRING | MF_GRAYED,
-            0,
-            to_wide(&status_hdr).as_ptr(),
-        );
-        if snap.patch_alerts > 0 {
-            let alert_line = escape_menu_label(&i18n.format(
-                "status.patch_alert",
-                &[("count", &snap.patch_alerts.to_string())],
-            ));
-            AppendMenuW(
-                menu,
-                MF_STRING | MF_GRAYED,
-                0,
-                to_wide(&format!("! {alert_line}")).as_ptr(),
-            );
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-
-        if is_direct {
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_TOGGLE_PROXY_MODE,
-                to_wide(&escape_menu_label(i18n.text("tray.switch_to_fail_closed"))).as_ptr(),
-            );
-        } else {
-            if snap.proxy.is_external_ssh_only_occupier() {
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    CMD_EXIT_TAKEOVER,
-                    to_wide(&escape_menu_label(i18n.text("action.exit.takeover"))).as_ptr(),
-                );
-            } else {
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    CMD_EXIT_ENABLE,
-                    to_wide(&escape_menu_label(i18n.text("tray.exit_enable"))).as_ptr(),
-                );
+        let menu = match create_popup(rows, &mut actions) {
+            Ok(menu) => menu,
+            Err(error) => {
+                MENU_QUOTA_ROWS.with(|slot| slot.borrow_mut().clear());
+                show_error("AgDeck", &error.to_string());
+                return;
             }
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_EXIT_DISABLE,
-                to_wide(&escape_menu_label(i18n.text("tray.exit_disable"))).as_ptr(),
-            );
-
-            let exit_sub = CreatePopupMenu();
-            if !exit_sub.is_null() {
-                if snap.cfg.exits.is_empty() {
-                    AppendMenuW(
-                        exit_sub,
-                        MF_STRING | MF_GRAYED,
-                        0,
-                        to_wide(&empty_label).as_ptr(),
-                    );
-                } else {
-                    for (i, e) in snap.cfg.exits.iter().take(MAX_MENU_ITEMS).enumerate() {
-                        let active =
-                            snap.cfg.proxy.active_exit_id.as_deref() == Some(e.id.as_str());
-                        let label = escape_menu_label(&format!(
-                            "{}{} ({})",
-                            if active { "● " } else { "   " },
-                            e.name,
-                            e.mode.as_str()
-                        ));
-                        AppendMenuW(
-                            exit_sub,
-                            MF_STRING,
-                            CMD_EXIT_BASE + i,
-                            to_wide(&label).as_ptr(),
-                        );
-                    }
-                    if snap.cfg.exits.len() > MAX_MENU_ITEMS {
-                        let extra = snap.cfg.exits.len() - MAX_MENU_ITEMS;
-                        let more = if is_zh {
-                            format!("（还有 {extra} 个出口 — 请打开控制台管理）")
-                        } else {
-                            format!("(+{extra} more — open Console)")
-                        };
-                        AppendMenuW(exit_sub, MF_STRING | MF_GRAYED, 0, to_wide(&more).as_ptr());
-                    }
-                }
-                AppendMenuW(
-                    menu,
-                    MF_POPUP,
-                    exit_sub as usize,
-                    to_wide(&escape_menu_label(i18n.text("tray.switch_exit"))).as_ptr(),
-                );
-            }
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_TOGGLE_PROXY_MODE,
-                to_wide(&escape_menu_label(i18n.text("tray.switch_to_direct"))).as_ptr(),
-            );
-        }
-
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let ag_hdr = escape_menu_label(if is_zh {
-            "── Antigravity 专属 ──"
-        } else {
-            "── Antigravity Zone ──"
-        });
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&ag_hdr).as_ptr());
-
-        let now_ts = chrono::Utc::now().timestamp();
-        let acc_count = snap.accounts.accounts.len();
-        let active_in_vault = snap
-            .accounts
-            .accounts
-            .iter()
-            .any(|a| snap.active_email.eq_ignore_ascii_case(&a.email));
-
-        if (!active_in_vault || acc_count > INLINE_ACCOUNT_LIMIT)
-            && snap.active_email != "-"
-            && !snap.active_email.trim().is_empty()
-        {
-            let tier_str = snap
-                .quotas
-                .get(&snap.active_email)
-                .and_then(|q| q.tier_badge())
-                .map(|t| format!("  [{t}]"))
-                .unwrap_or_default();
-            let hdr = escape_menu_label(&format!(
-                "★ {}{}",
-                truncate_chars(&snap.active_email, 28),
-                tier_str
-            ));
-            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, to_wide(&hdr).as_ptr());
-            if let Some(active_q) = snap.quotas.get(&snap.active_email) {
-                append_quota_bars_for_snapshot(menu, active_q, is_zh, now_ts);
-            } else {
-                let no_q = if is_zh {
-                    "    暂无额度缓存（点击下方刷新全部账号额度）"
-                } else {
-                    "    No cached quota (click Refresh All below)"
-                };
-                AppendMenuW(
-                    menu,
-                    MF_STRING | MF_GRAYED,
-                    0,
-                    to_wide(&escape_menu_label(no_q)).as_ptr(),
-                );
-            }
-        }
-
-        if acc_count > 0 && acc_count <= INLINE_ACCOUNT_LIMIT {
-            for (i, a) in snap.accounts.accounts.iter().enumerate() {
-                let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
-                let show_bars = acc_count <= INLINE_BARS_ACCOUNT_LIMIT || is_cur;
-                if show_bars {
-                    let label = escape_menu_label(&format_account_header_label_raw(
-                        a,
-                        is_cur,
-                        &snap.quotas,
-                    ));
-                    AppendMenuW(
-                        menu,
-                        MF_STRING,
-                        CMD_ACCOUNT_BASE + i,
-                        to_wide(&label).as_ptr(),
-                    );
-                    if let Some(q) = snap.quotas.get(&a.email) {
-                        append_quota_bars_for_snapshot(menu, q, is_zh, now_ts);
-                    } else {
-                        let no_q = if is_zh {
-                            "    暂无额度缓存（点击下方刷新全部账号额度）"
-                        } else {
-                            "    No cached quota (click Refresh All below)"
-                        };
-                        AppendMenuW(
-                            menu,
-                            MF_STRING | MF_GRAYED,
-                            0,
-                            to_wide(&escape_menu_label(no_q)).as_ptr(),
-                        );
-                    }
-                } else {
-                    let label = escape_menu_label(&format_account_menu_label_raw(
-                        a,
-                        is_cur,
-                        &snap.quotas,
-                        is_zh,
-                        now_ts,
-                    ));
-                    AppendMenuW(
-                        menu,
-                        MF_STRING,
-                        CMD_ACCOUNT_BASE + i,
-                        to_wide(&label).as_ptr(),
-                    );
-                }
-            }
-        } else {
-            let acc_sub = CreatePopupMenu();
-            if !acc_sub.is_null() {
-                if snap.accounts.accounts.is_empty() {
-                    AppendMenuW(
-                        acc_sub,
-                        MF_STRING | MF_GRAYED,
-                        0,
-                        to_wide(&empty_label).as_ptr(),
-                    );
-                } else {
-                    for (i, a) in snap
-                        .accounts
-                        .accounts
-                        .iter()
-                        .take(MAX_MENU_ITEMS)
-                        .enumerate()
-                    {
-                        let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
-                        let label = escape_menu_label(&format_account_menu_label_raw(
-                            a,
-                            is_cur,
-                            &snap.quotas,
-                            is_zh,
-                            now_ts,
-                        ));
-                        AppendMenuW(
-                            acc_sub,
-                            MF_STRING,
-                            CMD_ACCOUNT_BASE + i,
-                            to_wide(&label).as_ptr(),
-                        );
-                    }
-                    if snap.accounts.accounts.len() > MAX_MENU_ITEMS {
-                        let extra = snap.accounts.accounts.len() - MAX_MENU_ITEMS;
-                        let more = if is_zh {
-                            format!("（还有 {extra} 个账号 — 请打开控制台管理）")
-                        } else {
-                            format!("(+{extra} more — open Console)")
-                        };
-                        AppendMenuW(acc_sub, MF_STRING | MF_GRAYED, 0, to_wide(&more).as_ptr());
-                    }
-                }
-                AppendMenuW(
-                    menu,
-                    MF_POPUP,
-                    acc_sub as usize,
-                    to_wide(&escape_menu_label(i18n.text("tray.switch_account"))).as_ptr(),
-                );
-            }
-        }
-
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_REFRESH_QUOTAS,
-            to_wide(&escape_menu_label(i18n.text("tray.refresh_quotas"))).as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_LAUNCH_APP,
-            to_wide(&escape_menu_label(i18n.text("tray.launch_app"))).as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_LAUNCH_IDE,
-            to_wide(&escape_menu_label(i18n.text("tray.launch_ide"))).as_ptr(),
-        );
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        if let Some(tag) = snap
-            .update_info
-            .as_ref()
-            .filter(|u| u.has_available_update())
-            .and_then(|u| u.display_latest_label())
-        {
-            let upd_lbl = if is_zh {
-                format!("★ 发现新版本 {tag}（打开下载页）")
-            } else {
-                format!("★ New Release {tag} (Open Download Page)")
-            };
-            AppendMenuW(
-                menu,
-                MF_STRING,
-                CMD_UPDATE_OPEN,
-                to_wide(&escape_menu_label(&upd_lbl)).as_ptr(),
-            );
-        }
-        let check_upd_lbl = format!("{} (v{CURRENT_VERSION})", i18n.text("tray.check_updates"));
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_UPDATE_CHECK,
-            to_wide(&escape_menu_label(&check_upd_lbl)).as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_OPEN_TUI,
-            to_wide(&escape_menu_label(i18n.text("tray.open_tui"))).as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            CMD_QUIT,
-            to_wide(&escape_menu_label(i18n.text("tray.quit"))).as_ptr(),
-        );
-
+        };
         let mut pt = POINT { x: 0, y: 0 };
         GetCursorPos(&mut pt);
         SetForegroundWindow(hwnd);
@@ -1210,33 +906,9 @@ fn show_context_menu(hwnd: HWND) {
         DestroyMenu(menu);
         MENU_QUOTA_ROWS.with(|slot| slot.borrow_mut().clear());
 
-        if let Some(action) = decode_win_cmd(cmd) {
+        if let Some(&action) = cmd.checked_sub(1).and_then(|index| actions.get(index)) {
             handle_tray_action(hwnd, action, rt, snap);
         }
-    }
-}
-
-fn decode_win_cmd(cmd: usize) -> Option<TrayAction> {
-    match cmd {
-        0 => None,
-        CMD_OPEN_TUI => Some(TrayAction::OpenTui),
-        CMD_EXIT_ENABLE => Some(TrayAction::ExitEnable),
-        CMD_EXIT_DISABLE => Some(TrayAction::ExitDisable),
-        CMD_EXIT_TAKEOVER => Some(TrayAction::ExitTakeover),
-        CMD_TOGGLE_PROXY_MODE => Some(TrayAction::ToggleProxyMode),
-        CMD_REFRESH_QUOTAS => Some(TrayAction::RefreshQuotas),
-        CMD_LAUNCH_APP => Some(TrayAction::LaunchApp),
-        CMD_LAUNCH_IDE => Some(TrayAction::LaunchIde),
-        CMD_UPDATE_OPEN => Some(TrayAction::UpdateOpen),
-        CMD_UPDATE_CHECK => Some(TrayAction::UpdateCheck),
-        CMD_QUIT => Some(TrayAction::Quit),
-        c if (CMD_EXIT_BASE..CMD_ACCOUNT_BASE).contains(&c) => {
-            Some(TrayAction::SelectExit(c - CMD_EXIT_BASE))
-        }
-        c if (CMD_ACCOUNT_BASE..CMD_QUOTA_ROW_BASE).contains(&c) => {
-            Some(TrayAction::SelectAccount(c - CMD_ACCOUNT_BASE))
-        }
-        _ => None,
     }
 }
 

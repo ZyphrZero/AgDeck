@@ -1,6 +1,6 @@
 use app_core::{
-    AccountQuotaSnapshot, AccountRecord, AccountStore, AppConfig, AppPaths, I18n, ProxyMode,
-    QuotaAccountStatus, QuotaCacheFile, SecretStore,
+    AccountQuotaSnapshot, AccountStore, AppConfig, AppPaths, I18n, ProxyMode, QuotaAccountStatus,
+    QuotaCacheFile, SecretStore,
 };
 use patcher_core::{PatchCache, TargetKind};
 use proxy_core::{ExitLinkState, ProxyLiveSnapshot, RouteState};
@@ -11,9 +11,6 @@ use runtime_core::{
 use std::path::{Path, PathBuf};
 
 pub const REFRESH_INTERVAL_MS: u32 = 5_000;
-pub const MAX_MENU_ITEMS: usize = 32;
-pub const INLINE_ACCOUNT_LIMIT: usize = 8;
-pub const INLINE_BARS_ACCOUNT_LIMIT: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayHealth {
@@ -212,62 +209,55 @@ pub fn sample_tray_snapshot(paths: &AppPaths, include_patches: bool) -> TraySnap
     }
 }
 
-/// Render AgDeck's crisp 32x32 RGBA status badge (colored status ring + dark badge core + white "A").
+/// Folded A above a status-colored deck, sampled at 4× for small menu-bar sizes.
 pub fn render_status_icon_rgba(health: TrayHealth) -> (Vec<u8>, u32, u32) {
-    type Rgb = (u8, u8, u8);
-    let (ring_rgb, core_rgb, glyph_rgb): (Rgb, Rgb, Rgb) = match health {
-        TrayHealth::Green => ((0x22, 0xC5, 0x5E), (0x0F, 0x17, 0x2A), (0xF8, 0xFA, 0xFC)),
-        TrayHealth::Yellow => ((0xF5, 0x9E, 0x0B), (0x1C, 0x19, 0x17), (0xFF, 0xFB, 0xEB)),
-        TrayHealth::Gray => ((0x94, 0xA3, 0xB8), (0x1E, 0x29, 0x3B), (0xE2, 0xE8, 0xF0)),
-    };
-
     const SIZE: u32 = 32;
-    let mut pixels = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let cx = 15.5f32;
-    let cy = 15.5f32;
-
-    let seg_dist = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
-        let vx = bx - ax;
-        let vy = by - ay;
-        let len_sq = vx * vx + vy * vy;
-        let t = if len_sq > 0.0 {
-            (((px - ax) * vx + (py - ay) * vy) / len_sq).clamp(0.0, 1.0)
+    const SAMPLES: u32 = 4;
+    const AREA: u32 = SAMPLES * SAMPLES;
+    let deck = match health {
+        TrayHealth::Green => [48, 224, 160],
+        TrayHealth::Yellow => [255, 184, 51],
+        TrayHealth::Gray => [151, 166, 190],
+    };
+    let sample = |px: f32, py: f32| -> Option<[u32; 3]> {
+        let offset = (px - 16.0).abs();
+        let corner_x = (offset - 7.0).max(0.0);
+        let corner_y = ((py - 16.0).abs() - 7.0).max(0.0);
+        if corner_x * corner_x + corner_y * corner_y > 64.0 {
+            return None;
+        }
+        if py >= 24.0 || (py >= 17.0 && offset <= (py - 17.0) * 0.6) {
+            Some(deck)
+        } else if (5.0..22.0).contains(&py)
+            && offset <= 2.0 + (py - 5.0) * 0.55
+            && offset >= (py - 12.0) * 0.55
+        {
+            Some([248, 252, 255])
         } else {
-            0.0
-        };
-        let proj_x = ax + t * vx;
-        let proj_y = ay + t * vy;
-        ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+            let light = (24.0 - py) as u32;
+            Some([12 + light, 19 + light, 38 + light])
+        }
     };
 
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let fx = x as f32;
-            let fy = y as f32;
-            let dx = fx - cx;
-            let dy = fy - cy;
-            let dist = (dx * dx + dy * dy).sqrt();
-
-            let d_left = seg_dist(fx, fy, 15.5, 7.5, 9.5, 23.0);
-            let d_right = seg_dist(fx, fy, 15.5, 7.5, 21.5, 23.0);
-            let d_bar = seg_dist(fx, fy, 11.6, 18.0, 19.4, 18.0);
-            let in_letter = d_left.min(d_right).min(d_bar) <= 1.65;
-
-            let (r, g, b, a) = if dist > 15.2 {
-                (0, 0, 0, 0)
-            } else if dist >= 11.4 {
-                (ring_rgb.0, ring_rgb.1, ring_rgb.2, 255u8)
-            } else if in_letter {
-                (glyph_rgb.0, glyph_rgb.1, glyph_rgb.2, 255u8)
-            } else {
-                (core_rgb.0, core_rgb.1, core_rgb.2, 255u8)
-            };
-
-            let idx = ((y * SIZE + x) * 4) as usize;
-            pixels[idx] = r;
-            pixels[idx + 1] = g;
-            pixels[idx + 2] = b;
-            pixels[idx + 3] = a;
+    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for row in 0..SIZE {
+        for col in 0..SIZE {
+            let mut rgb = [0; 3];
+            let mut covered = 0;
+            for sy in 0..SAMPLES {
+                for sx in 0..SAMPLES {
+                    let px = col as f32 + (sx as f32 + 0.5) / SAMPLES as f32;
+                    let py = row as f32 + (sy as f32 + 0.5) / SAMPLES as f32;
+                    if let Some(color) = sample(px, py) {
+                        for (sum, channel) in rgb.iter_mut().zip(color) {
+                            *sum += channel;
+                        }
+                        covered += 1;
+                    }
+                }
+            }
+            pixels.extend(rgb.map(|sum| (sum / covered.max(1)) as u8));
+            pixels.push(((covered * 255 + AREA / 2) / AREA) as u8);
         }
     }
 
@@ -396,49 +386,6 @@ pub fn build_tooltip_text(snap: &TraySnapshot) -> String {
     append_tooltip_update_notice(lines.join("\n"), snap, is_zh)
 }
 
-pub fn build_status_header(snap: &TraySnapshot, i18n: &I18n, busy: bool) -> String {
-    let is_zh = i18n.locale().starts_with("zh");
-    let busy_suffix = if busy {
-        format!(" [{}]", i18n.text("common.loading"))
-    } else {
-        String::new()
-    };
-    if snap.cfg.proxy.mode == ProxyMode::DirectLocal {
-        let mp = snap.proxy.client.mixed_port;
-        let state_lbl = if snap.proxy.mixed_port_open {
-            if is_zh { "监听中" } else { "Online" }
-        } else if is_zh {
-            "未监听"
-        } else {
-            "Offline"
-        };
-        format!(
-            "AgDeck | {}:{} ({}) | {}{}",
-            if is_zh { "本地直连" } else { "Direct" },
-            mp,
-            state_lbl,
-            snap.active_email,
-            busy_suffix
-        )
-    } else {
-        let exit_name = snap
-            .proxy
-            .active_exit
-            .as_ref()
-            .map(|e| e.name.as_str())
-            .unwrap_or_else(|| i18n.text("common.none"));
-        let route_text = if snap.proxy.client.route_state == RouteState::On {
-            i18n.text("common.locked")
-        } else {
-            i18n.text("common.unlocked")
-        };
-        format!(
-            "AgDeck | {} | {} | {}{}",
-            exit_name, route_text, snap.active_email, busy_suffix
-        )
-    }
-}
-
 pub fn build_quota_rows(
     snap: &AccountQuotaSnapshot,
     is_zh: bool,
@@ -448,15 +395,7 @@ pub fn build_quota_rows(
     for pool in snap.pool_window_summaries(now_ts, is_zh) {
         if let Some(pct) = pool.pct_5h {
             rows.push(QuotaRowSummary {
-                label: format!(
-                    "{} · {}",
-                    pool.pool_name,
-                    if is_zh {
-                        "5小时剩余额度"
-                    } else {
-                        "5-Hour Remaining"
-                    }
-                ),
+                label: format!("{}  ·  5h", pool.pool_name),
                 percentage: pct,
                 reset_text: pool.reset_5h.unwrap_or_default(),
                 tripped: false,
@@ -464,15 +403,7 @@ pub fn build_quota_rows(
         }
         if let Some(pct) = pool.pct_weekly {
             rows.push(QuotaRowSummary {
-                label: format!(
-                    "{} · {}",
-                    pool.pool_name,
-                    if is_zh {
-                        "周剩余额度"
-                    } else {
-                        "Weekly Remaining"
-                    }
-                ),
+                label: format!("{}  ·  7d", pool.pool_name),
                 percentage: pct,
                 reset_text: if pool.weekly_tripped {
                     if is_zh {
@@ -508,124 +439,60 @@ pub fn format_quota_status_line(snap: &AccountQuotaSnapshot, is_zh: bool) -> Opt
         QuotaAccountStatus::Healthy => None,
         QuotaAccountStatus::TransientError { .. } => Some(
             if is_zh {
-                "    ⚠ 额度刷新失败"
+                "额度刷新失败"
             } else {
-                "    ⚠ Quota refresh failed"
+                "Quota refresh failed"
             }
             .into(),
         ),
         QuotaAccountStatus::Banned { code, .. } => Some(format!(
-            "    🚫 {} ({code})",
+            "{} ({code})",
             if is_zh {
                 "账号已封禁"
             } else {
                 "Account Banned"
             }
         )),
-        QuotaAccountStatus::ValidationBlocked { .. } => Some(format!(
-            "    ⚠ {}",
+        QuotaAccountStatus::ValidationBlocked { .. } => Some(
             if is_zh {
                 "需完成 Google 验证"
             } else {
                 "Verification Required"
             }
-        )),
-        QuotaAccountStatus::Forbidden { .. } => Some(format!(
-            "    🚫 {}",
+            .into(),
+        ),
+        QuotaAccountStatus::Forbidden { .. } => Some(
             if is_zh {
                 "账号无权限 (403)"
             } else {
                 "Forbidden (403)"
             }
-        )),
-        QuotaAccountStatus::TokenInvalid { .. } => Some(format!(
-            "    ✖ {}",
+            .into(),
+        ),
+        QuotaAccountStatus::TokenInvalid { .. } => Some(
             if is_zh {
                 "登录已失效，请重新登录"
             } else {
                 "Token revoked — re-login"
             }
-        )),
-        QuotaAccountStatus::SkippedInactiveExit { exit_name, .. } => Some(format!(
-            "    ⏸ {}",
-            if is_zh {
-                format!("绑定 SSH 出口「{exit_name}」未连接（历史缓存）")
-            } else {
-                format!("Bound SSH exit '{exit_name}' inactive (cached)")
-            }
-        )),
+            .into(),
+        ),
+        QuotaAccountStatus::SkippedInactiveExit { exit_name, .. } => Some(if is_zh {
+            format!("绑定 SSH 出口「{exit_name}」未连接（历史缓存）")
+        } else {
+            format!("Bound SSH exit '{exit_name}' inactive (cached)")
+        }),
     }
 }
 
-/// Format a crisp Unicode progress-bar line for macOS / Linux native menus.
-#[cfg_attr(windows, allow(dead_code))]
-pub fn format_quota_text_bar_row(row: &QuotaRowSummary) -> String {
+#[cfg(any(not(windows), test))]
+pub fn format_quota_text(row: &QuotaRowSummary) -> String {
     let pct = row.percentage.clamp(0, 100);
-    let filled = ((pct + 6) / 12).clamp(0, 8) as usize;
-    let empty = 8usize.saturating_sub(filled);
-    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty));
-    let dot = if row.tripped || pct < 15 {
-        "🔴"
-    } else if pct < 50 {
-        "🟡"
-    } else {
-        "🟢"
-    };
-    if row.reset_text.is_empty() {
-        format!("    {dot} {}  [{bar}] {:>3}%", row.label, pct)
-    } else {
-        format!(
-            "    {dot} {}  [{bar}] {:>3}%  ({})",
-            row.label, pct, row.reset_text
-        )
+    let mut text = format!("{}   {pct}%", row.label);
+    if !row.reset_text.is_empty() {
+        text.push_str(&format!("  ·  {}", row.reset_text));
     }
-}
-
-pub fn format_account_header_label_raw(
-    a: &AccountRecord,
-    is_cur: bool,
-    quotas: &QuotaCacheFile,
-) -> String {
-    let email_part = truncate_chars(&a.email, 28);
-    let tier_part = quotas
-        .get(&a.email)
-        .and_then(|q| q.tier_badge())
-        .map(|t| format!("  [{t}]"))
-        .unwrap_or_default();
-    format!(
-        "{}#{} {}{}",
-        if is_cur { "★ " } else { "   " },
-        a.index,
-        email_part,
-        tier_part
-    )
-}
-
-pub fn format_account_menu_label_raw(
-    a: &AccountRecord,
-    is_cur: bool,
-    quotas: &QuotaCacheFile,
-    is_zh: bool,
-    now_ts: i64,
-) -> String {
-    let email_part = truncate_chars(&a.email, 26);
-    let q_part = match quotas.get(&a.email) {
-        Some(q) => q.dual_window_summary(is_zh, now_ts),
-        None => {
-            if is_zh {
-                "[未拉取额度]".into()
-            } else {
-                "[No Quota]".into()
-            }
-        }
-    };
-    format!(
-        "{}#{} {}  {}",
-        if is_cur { "★ " } else { "   " },
-        a.index,
-        email_part,
-        q_part
-    )
+    text
 }
 
 pub fn should_run_auto_quota_refresh(snap: &TraySnapshot) -> bool {
@@ -1535,14 +1402,19 @@ mod tests {
 
     #[test]
     fn tray_icon_rgba_renders_32x32_non_empty_pixels_for_all_health_states() {
+        let mut decks = Vec::new();
         for health in [TrayHealth::Green, TrayHealth::Yellow, TrayHealth::Gray] {
             let (rgba, w, h) = render_status_icon_rgba(health);
             assert_eq!((w, h), (32, 32));
             assert_eq!(rgba.len(), 32 * 32 * 4);
-            // Corner pixel must be transparent, center ring/glyph must be opaque.
             assert_eq!(rgba[3], 0);
-            let center_idx = ((16 * 32 + 16) * 4) as usize;
-            assert_eq!(rgba[center_idx + 3], 255);
+            let pixels = rgba.as_chunks::<4>().0;
+            assert!(pixels.iter().any(|pixel| (1..255).contains(&pixel[3])));
+            assert_eq!(pixels[8 * 32 + 16], [248, 252, 255, 255]);
+            let deck = pixels[26 * 32 + 16];
+            assert_eq!(deck[3], 255);
+            assert!(!decks.contains(&deck));
+            decks.push(deck);
         }
     }
 
@@ -1571,24 +1443,24 @@ mod tests {
     }
 
     #[test]
-    fn quota_text_bar_formatting_handles_normal_and_tripped_rows() {
+    fn quota_text_handles_normal_and_tripped_rows() {
         let ok_row = QuotaRowSummary {
-            label: "Gemini · 5小时剩余额度".into(),
+            label: "Gemini  ·  5h".into(),
             percentage: 75,
             reset_text: "2h10m".into(),
             tripped: false,
         };
-        let ok_line = format_quota_text_bar_row(&ok_row);
+        let ok_line = format_quota_text(&ok_row);
         assert!(ok_line.contains("75%"));
         assert!(ok_line.contains("2h10m"));
 
         let tripped_row = QuotaRowSummary {
-            label: "Claude · Weekly Remaining".into(),
+            label: "Claude  ·  7d".into(),
             percentage: 0,
             reset_text: "CAP".into(),
             tripped: true,
         };
-        let tripped_line = format_quota_text_bar_row(&tripped_row);
+        let tripped_line = format_quota_text(&tripped_row);
         assert!(tripped_line.contains("0%"));
         assert!(tripped_line.contains("CAP"));
     }

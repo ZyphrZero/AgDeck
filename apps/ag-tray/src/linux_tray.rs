@@ -1,20 +1,17 @@
 use crate::common::{
-    INLINE_ACCOUNT_LIMIT, INLINE_BARS_ACCOUNT_LIMIT, MAX_MENU_ITEMS, REFRESH_INTERVAL_MS,
-    TrayAction, TrayHealth, TrayOutcome, TrayRecordCleanup, TraySnapshot, ask_yes_no,
-    build_quota_rows, build_status_header, build_tooltip_text, execute_background_action,
-    format_account_header_label_raw, format_account_menu_label_raw, format_quota_status_line,
-    format_quota_text_bar_row, load_i18n_for, open_console_tui, present_outcome,
-    render_status_icon_rgba, run_background_update_check_once, sample_tray_snapshot,
-    should_run_auto_quota_refresh, should_run_auto_update_check, show_error, show_info,
-    truncate_chars, unix_signals,
+    REFRESH_INTERVAL_MS, TrayAction, TrayHealth, TrayOutcome, TrayRecordCleanup, TraySnapshot,
+    ask_yes_no, build_tooltip_text, execute_background_action, format_quota_text, load_i18n_for,
+    open_console_tui, present_outcome, render_status_icon_rgba, run_background_update_check_once,
+    sample_tray_snapshot, should_run_auto_quota_refresh, should_run_auto_update_check, show_error,
+    show_info, unix_signals,
 };
-use app_core::{AccountQuotaSnapshot, AppConfig, AppPaths, ProxyMode, SecretStore};
+use crate::menu::{MenuRow, Selector, build_menu};
+use app_core::{AppConfig, AppPaths, SecretStore};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{StandardItem, SubMenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 use runtime_core::{
-    CURRENT_VERSION, acquire_tray_single_instance, open_release_page, refresh_all_accounts_quota,
-    tray_instance_hash,
+    acquire_tray_single_instance, open_release_page, refresh_all_accounts_quota, tray_instance_hash,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -85,52 +82,69 @@ struct AgDeckLinuxTray {
     icons: [Icon; 3],
 }
 
-fn push_quota_items(
-    items: &mut Vec<MenuItem<AgDeckLinuxTray>>,
-    snap: &AccountQuotaSnapshot,
-    is_zh: bool,
-    now_ts: i64,
-) {
-    if let Some(line) = format_quota_status_line(snap, is_zh) {
-        items.push(
-            StandardItem {
-                label: line,
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-        );
-        if snap.is_abnormal() {
-            return;
+fn linux_menu_item(row: MenuRow) -> MenuItem<AgDeckLinuxTray> {
+    let escape = |label: &str| label.replace('_', "__");
+    let (label, action, icon) = match row {
+        MenuRow::Separator => return MenuItem::Separator,
+        MenuRow::Header(label) => (label, None, ""),
+        MenuRow::Note(label) => (label, None, "dialog-information"),
+        MenuRow::Quota(quota) => {
+            let pct = quota.percentage.clamp(0, 100);
+            let filled = ((pct * 6 + 50) / 100) as usize;
+            let bar = format!("{}{}", "●".repeat(filled), "○".repeat(6 - filled));
+            (format!("{bar}   {}", format_quota_text(&quota)), None, "")
         }
-    }
-    let rows = build_quota_rows(snap, is_zh, now_ts);
-    if rows.is_empty() {
-        let empty_msg = if is_zh {
-            "    暂无双窗额度缓存"
-        } else {
-            "    No dual-window quota cached"
-        };
-        items.push(
-            StandardItem {
-                label: empty_msg.into(),
-                enabled: false,
+        MenuRow::Submenu(selector, label, choices) => {
+            return SubMenu {
+                label: escape(&label),
+                icon_name: match selector {
+                    Selector::Account => "system-users",
+                    Selector::Exit => "network-wired",
+                }
+                .into(),
+                enabled: !choices.is_empty(),
+                submenu: choices.into_iter().map(linux_menu_item).collect(),
                 ..Default::default()
             }
-            .into(),
-        );
-        return;
-    }
-    for row in rows {
-        items.push(
-            StandardItem {
-                label: format_quota_text_bar_row(&row),
-                enabled: false,
-                ..Default::default()
+            .into();
+        }
+        MenuRow::Choice(action, label, selected) => {
+            let label = if selected {
+                format!("✓  {label}")
+            } else {
+                label
+            };
+            (label, Some(action), "")
+        }
+        MenuRow::Action(action, label) => {
+            let icon = match action {
+                TrayAction::OpenTui => "utilities-terminal",
+                TrayAction::LaunchApp => "applications-other",
+                TrayAction::LaunchIde => "applications-development",
+                TrayAction::RefreshQuotas => "view-refresh",
+                TrayAction::ExitEnable | TrayAction::ExitTakeover => "network-connect",
+                TrayAction::ExitDisable => "network-disconnect",
+                TrayAction::ToggleProxyMode => "network-transmit-receive",
+                TrayAction::UpdateOpen => "document-open",
+                TrayAction::UpdateCheck => "system-software-update",
+                TrayAction::Quit => "application-exit",
+                TrayAction::SelectAccount(_) | TrayAction::SelectExit(_) => "",
+            };
+            (label, Some(action), icon)
+        }
+    };
+    StandardItem {
+        label: escape(&label),
+        enabled: action.is_some(),
+        icon_name: icon.into(),
+        activate: Box::new(move |tray: &mut AgDeckLinuxTray| {
+            if let Some(action) = action {
+                dispatch_action(Arc::clone(&tray.rt), action);
             }
-            .into(),
-        );
+        }),
+        ..Default::default()
     }
+    .into()
 }
 
 fn dispatch_action(rt: Arc<LinuxTrayRuntime>, action: TrayAction) {
@@ -397,401 +411,10 @@ impl Tray for AgDeckLinuxTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let snap = &self.snap;
-        let i18n = load_i18n_for(Some(&snap.cfg));
-        let is_zh = i18n.locale().starts_with("zh");
-        let empty_label = format!("({})", i18n.text("common.empty"));
-        let mut items: Vec<MenuItem<Self>> = Vec::new();
-
-        let is_direct = snap.cfg.proxy.mode == ProxyMode::DirectLocal;
-        items.push(
-            StandardItem {
-                label: build_status_header(snap, &i18n, self.busy),
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-        );
-        if snap.patch_alerts > 0 {
-            let alert_line = i18n.format(
-                "status.patch_alert",
-                &[("count", &snap.patch_alerts.to_string())],
-            );
-            items.push(
-                StandardItem {
-                    label: format!("! {alert_line}"),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        items.push(MenuItem::Separator);
-
-        if is_direct {
-            items.push(
-                StandardItem {
-                    label: i18n.text("tray.switch_to_fail_closed").into(),
-                    activate: Box::new(|this: &mut Self| {
-                        dispatch_action(Arc::clone(&this.rt), TrayAction::ToggleProxyMode);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        } else {
-            if snap.proxy.is_external_ssh_only_occupier() {
-                items.push(
-                    StandardItem {
-                        label: i18n.text("action.exit.takeover").into(),
-                        activate: Box::new(|this: &mut Self| {
-                            dispatch_action(Arc::clone(&this.rt), TrayAction::ExitTakeover);
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            } else {
-                items.push(
-                    StandardItem {
-                        label: i18n.text("tray.exit_enable").into(),
-                        activate: Box::new(|this: &mut Self| {
-                            dispatch_action(Arc::clone(&this.rt), TrayAction::ExitEnable);
-                        }),
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            }
-            items.push(
-                StandardItem {
-                    label: i18n.text("tray.exit_disable").into(),
-                    activate: Box::new(|this: &mut Self| {
-                        dispatch_action(Arc::clone(&this.rt), TrayAction::ExitDisable);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-
-            let mut exit_sub = Vec::new();
-            if snap.cfg.exits.is_empty() {
-                exit_sub.push(
-                    StandardItem {
-                        label: empty_label.clone(),
-                        enabled: false,
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            } else {
-                for (i, e) in snap.cfg.exits.iter().take(MAX_MENU_ITEMS).enumerate() {
-                    let active = snap.cfg.proxy.active_exit_id.as_deref() == Some(e.id.as_str());
-                    let label = format!(
-                        "{}{} ({})",
-                        if active { "● " } else { "   " },
-                        e.name,
-                        e.mode.as_str()
-                    );
-                    exit_sub.push(
-                        StandardItem {
-                            label,
-                            activate: Box::new(move |this: &mut Self| {
-                                dispatch_action(Arc::clone(&this.rt), TrayAction::SelectExit(i));
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                    );
-                }
-                if snap.cfg.exits.len() > MAX_MENU_ITEMS {
-                    let extra = snap.cfg.exits.len() - MAX_MENU_ITEMS;
-                    let more = if is_zh {
-                        format!("（还有 {extra} 个出口 — 请打开控制台管理）")
-                    } else {
-                        format!("(+{extra} more — open Console)")
-                    };
-                    exit_sub.push(
-                        StandardItem {
-                            label: more,
-                            enabled: false,
-                            ..Default::default()
-                        }
-                        .into(),
-                    );
-                }
-            }
-            items.push(
-                SubMenu {
-                    label: i18n.text("tray.switch_exit").into(),
-                    submenu: exit_sub,
-                    ..Default::default()
-                }
-                .into(),
-            );
-            items.push(
-                StandardItem {
-                    label: i18n.text("tray.switch_to_direct").into(),
-                    activate: Box::new(|this: &mut Self| {
-                        dispatch_action(Arc::clone(&this.rt), TrayAction::ToggleProxyMode);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-
-        items.push(MenuItem::Separator);
-        items.push(
-            StandardItem {
-                label: if is_zh {
-                    "── Antigravity 专属 ──".into()
-                } else {
-                    "── Antigravity Zone ──".into()
-                },
-                enabled: false,
-                ..Default::default()
-            }
-            .into(),
-        );
-
-        let now_ts = chrono::Utc::now().timestamp();
-        let acc_count = snap.accounts.accounts.len();
-        let active_in_vault = snap
-            .accounts
-            .accounts
-            .iter()
-            .any(|a| snap.active_email.eq_ignore_ascii_case(&a.email));
-
-        if (!active_in_vault || acc_count > INLINE_ACCOUNT_LIMIT)
-            && snap.active_email != "-"
-            && !snap.active_email.trim().is_empty()
-        {
-            let tier_str = snap
-                .quotas
-                .get(&snap.active_email)
-                .and_then(|q| q.tier_badge())
-                .map(|t| format!("  [{t}]"))
-                .unwrap_or_default();
-            items.push(
-                StandardItem {
-                    label: format!("★ {}{}", truncate_chars(&snap.active_email, 28), tier_str),
-                    enabled: false,
-                    ..Default::default()
-                }
-                .into(),
-            );
-            if let Some(active_q) = snap.quotas.get(&snap.active_email) {
-                push_quota_items(&mut items, active_q, is_zh, now_ts);
-            } else {
-                items.push(
-                    StandardItem {
-                        label: if is_zh {
-                            "    暂无额度缓存（点击下方刷新全部账号额度）".into()
-                        } else {
-                            "    No cached quota (click Refresh All below)".into()
-                        },
-                        enabled: false,
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            }
-        }
-
-        if acc_count > 0 && acc_count <= INLINE_ACCOUNT_LIMIT {
-            for (i, a) in snap.accounts.accounts.iter().enumerate() {
-                let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
-                let show_bars = acc_count <= INLINE_BARS_ACCOUNT_LIMIT || is_cur;
-                if show_bars {
-                    let label = format_account_header_label_raw(a, is_cur, &snap.quotas);
-                    items.push(
-                        StandardItem {
-                            label,
-                            activate: Box::new(move |this: &mut Self| {
-                                dispatch_action(Arc::clone(&this.rt), TrayAction::SelectAccount(i));
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                    );
-                    if let Some(q) = snap.quotas.get(&a.email) {
-                        push_quota_items(&mut items, q, is_zh, now_ts);
-                    } else {
-                        items.push(
-                            StandardItem {
-                                label: if is_zh {
-                                    "    暂无额度缓存（点击下方刷新全部账号额度）".into()
-                                } else {
-                                    "    No cached quota (click Refresh All below)".into()
-                                },
-                                enabled: false,
-                                ..Default::default()
-                            }
-                            .into(),
-                        );
-                    }
-                } else {
-                    let label =
-                        format_account_menu_label_raw(a, is_cur, &snap.quotas, is_zh, now_ts);
-                    items.push(
-                        StandardItem {
-                            label,
-                            activate: Box::new(move |this: &mut Self| {
-                                dispatch_action(Arc::clone(&this.rt), TrayAction::SelectAccount(i));
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                    );
-                }
-            }
-        } else {
-            let mut acc_sub = Vec::new();
-            if snap.accounts.accounts.is_empty() {
-                acc_sub.push(
-                    StandardItem {
-                        label: empty_label,
-                        enabled: false,
-                        ..Default::default()
-                    }
-                    .into(),
-                );
-            } else {
-                for (i, a) in snap
-                    .accounts
-                    .accounts
-                    .iter()
-                    .take(MAX_MENU_ITEMS)
-                    .enumerate()
-                {
-                    let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
-                    let label =
-                        format_account_menu_label_raw(a, is_cur, &snap.quotas, is_zh, now_ts);
-                    acc_sub.push(
-                        StandardItem {
-                            label,
-                            activate: Box::new(move |this: &mut Self| {
-                                dispatch_action(Arc::clone(&this.rt), TrayAction::SelectAccount(i));
-                            }),
-                            ..Default::default()
-                        }
-                        .into(),
-                    );
-                }
-                if snap.accounts.accounts.len() > MAX_MENU_ITEMS {
-                    let extra = snap.accounts.accounts.len() - MAX_MENU_ITEMS;
-                    let more = if is_zh {
-                        format!("（还有 {extra} 个账号 — 请打开控制台管理）")
-                    } else {
-                        format!("(+{extra} more — open Console)")
-                    };
-                    acc_sub.push(
-                        StandardItem {
-                            label: more,
-                            enabled: false,
-                            ..Default::default()
-                        }
-                        .into(),
-                    );
-                }
-            }
-            items.push(
-                SubMenu {
-                    label: i18n.text("tray.switch_account").into(),
-                    submenu: acc_sub,
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-
-        items.push(
-            StandardItem {
-                label: i18n.text("tray.refresh_quotas").into(),
-                activate: Box::new(|this: &mut Self| {
-                    dispatch_action(Arc::clone(&this.rt), TrayAction::RefreshQuotas);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            StandardItem {
-                label: i18n.text("tray.launch_app").into(),
-                activate: Box::new(|this: &mut Self| {
-                    dispatch_action(Arc::clone(&this.rt), TrayAction::LaunchApp);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            StandardItem {
-                label: i18n.text("tray.launch_ide").into(),
-                activate: Box::new(|this: &mut Self| {
-                    dispatch_action(Arc::clone(&this.rt), TrayAction::LaunchIde);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(MenuItem::Separator);
-
-        if let Some(tag) = snap
-            .update_info
-            .as_ref()
-            .filter(|u| u.has_available_update())
-            .and_then(|u| u.display_latest_label())
-        {
-            let upd_lbl = if is_zh {
-                format!("★ 发现新版本 {tag}（打开下载页）")
-            } else {
-                format!("★ New Release {tag} (Open Download Page)")
-            };
-            items.push(
-                StandardItem {
-                    label: upd_lbl,
-                    activate: Box::new(|this: &mut Self| {
-                        dispatch_action(Arc::clone(&this.rt), TrayAction::UpdateOpen);
-                    }),
-                    ..Default::default()
-                }
-                .into(),
-            );
-        }
-        items.push(
-            StandardItem {
-                label: format!("{} (v{CURRENT_VERSION})", i18n.text("tray.check_updates")),
-                activate: Box::new(|this: &mut Self| {
-                    dispatch_action(Arc::clone(&this.rt), TrayAction::UpdateCheck);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            StandardItem {
-                label: i18n.text("tray.open_tui").into(),
-                activate: Box::new(|this: &mut Self| {
-                    dispatch_action(Arc::clone(&this.rt), TrayAction::OpenTui);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        items.push(
-            StandardItem {
-                label: i18n.text("tray.quit").into(),
-                activate: Box::new(|this: &mut Self| {
-                    dispatch_action(Arc::clone(&this.rt), TrayAction::Quit);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-
-        items
+        build_menu(&self.snap, self.busy, chrono::Utc::now().timestamp())
+            .into_iter()
+            .map(linux_menu_item)
+            .collect()
     }
 }
 

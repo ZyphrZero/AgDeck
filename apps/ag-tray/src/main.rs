@@ -5,6 +5,7 @@ mod common;
 mod linux_tray;
 #[cfg(target_os = "macos")]
 mod macos_tray;
+mod menu;
 #[cfg(windows)]
 mod win_tray;
 

@@ -1,17 +1,15 @@
 use crate::common::{
-    INLINE_ACCOUNT_LIMIT, INLINE_BARS_ACCOUNT_LIMIT, MAX_MENU_ITEMS, REFRESH_INTERVAL_MS,
-    TrayAction, TrayHealth, TrayOutcome, TrayRecordCleanup, TraySnapshot, ask_yes_no,
-    build_quota_rows, build_status_header, build_tooltip_text, execute_background_action,
-    format_account_header_label_raw, format_account_menu_label_raw, format_quota_status_line,
-    format_quota_text_bar_row, load_i18n_for, open_console_tui, present_outcome,
-    render_status_icon_rgba, run_background_update_check_once, sample_tray_snapshot,
-    should_run_auto_quota_refresh, should_run_auto_update_check, show_error, show_info,
-    truncate_chars, unix_signals,
+    QuotaRowSummary, REFRESH_INTERVAL_MS, TrayAction, TrayHealth, TrayOutcome, TrayRecordCleanup,
+    TraySnapshot, ask_yes_no, build_tooltip_text, execute_background_action, format_quota_text,
+    load_i18n_for, open_console_tui, present_outcome, render_status_icon_rgba,
+    run_background_update_check_once, sample_tray_snapshot, should_run_auto_quota_refresh,
+    should_run_auto_update_check, show_error, show_info, unix_signals,
 };
-use app_core::{AccountQuotaSnapshot, AppConfig, AppPaths, ProxyMode, SecretStore};
-use runtime_core::{
-    CURRENT_VERSION, acquire_tray_single_instance, open_release_page, refresh_all_accounts_quota,
-};
+use crate::menu::{MenuRow, Selector, build_menu};
+use app_core::{AppConfig, AppPaths, SecretStore};
+use objc2_app_kit::{NSImage, NSMenu};
+use objc2_foundation::NSString;
+use runtime_core::{acquire_tray_single_instance, open_release_page, refresh_all_accounts_quota};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +17,9 @@ use std::time::{Duration, Instant};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{
+    ContextMenu, IconMenuItem, Menu, MenuEvent, MenuItem, NativeIcon, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug)]
@@ -103,278 +103,126 @@ fn make_icon(health: TrayHealth) -> Icon {
     Icon::from_rgba(rgba, w, h).expect("AgDeck status badge must be valid RGBA")
 }
 
-fn append_quota_lines_to_menu(menu: &Menu, snap: &AccountQuotaSnapshot, is_zh: bool, now_ts: i64) {
-    if let Some(line) = format_quota_status_line(snap, is_zh) {
-        let _ = menu.append(&MenuItem::new(line, false, None));
-        if snap.is_abnormal() {
-            return;
-        }
-    }
-    let rows = build_quota_rows(snap, is_zh, now_ts);
-    if rows.is_empty() {
-        let empty_msg = if is_zh {
-            "    暂无双窗额度缓存"
-        } else {
-            "    No dual-window quota cached"
-        };
-        let _ = menu.append(&MenuItem::new(empty_msg, false, None));
-        return;
-    }
-    for row in rows {
-        let _ = menu.append(&MenuItem::new(format_quota_text_bar_row(&row), false, None));
+fn action_symbol(action: TrayAction) -> &'static str {
+    match action {
+        TrayAction::OpenTui => "terminal",
+        TrayAction::LaunchApp => "app",
+        TrayAction::LaunchIde => "chevron.left.slash.chevron.right",
+        TrayAction::RefreshQuotas => "arrow.clockwise",
+        TrayAction::ExitEnable => "link",
+        TrayAction::ExitTakeover => "arrow.triangle.swap",
+        TrayAction::ExitDisable => "minus.circle",
+        TrayAction::ToggleProxyMode => "arrow.left.arrow.right",
+        TrayAction::UpdateOpen => "arrow.up.right.square",
+        TrayAction::UpdateCheck => "arrow.down.circle",
+        TrayAction::Quit => "power",
+        TrayAction::SelectAccount(_) => "person.crop.circle",
+        TrayAction::SelectExit(_) => "network",
     }
 }
 
-fn build_macos_menu(snap: &TraySnapshot, status_hdr: &str) -> Menu {
-    let i18n = load_i18n_for(Some(&snap.cfg));
-    let is_zh = i18n.locale().starts_with("zh");
-    let empty_label = format!("({})", i18n.text("common.empty"));
-    let menu = Menu::new();
-
-    let is_direct = snap.cfg.proxy.mode == ProxyMode::DirectLocal;
-    let _ = menu.append(&MenuItem::with_id(
-        TrayAction::OpenTui.to_menu_id(),
-        i18n.text("tray.open_tui"),
-        true,
-        None,
-    ));
-    let _ = menu.append(&MenuItem::new(status_hdr, false, None));
-    if snap.patch_alerts > 0 {
-        let alert_line = i18n.format(
-            "status.patch_alert",
-            &[("count", &snap.patch_alerts.to_string())],
-        );
-        let _ = menu.append(&MenuItem::new(format!("! {alert_line}"), false, None));
-    }
-    let _ = menu.append(&PredefinedMenuItem::separator());
-
-    if is_direct {
-        let _ = menu.append(&MenuItem::with_id(
-            TrayAction::ToggleProxyMode.to_menu_id(),
-            i18n.text("tray.switch_to_fail_closed"),
-            true,
-            None,
-        ));
+fn quota_icon(row: &QuotaRowSummary) -> tray_icon::menu::Icon {
+    let pct = row.percentage.clamp(0, 100);
+    let color = if row.tripped || pct < 15 {
+        [240, 78, 78]
+    } else if pct < 50 {
+        [237, 153, 20]
     } else {
-        if snap.proxy.is_external_ssh_only_occupier() {
-            let _ = menu.append(&MenuItem::with_id(
-                TrayAction::ExitTakeover.to_menu_id(),
-                i18n.text("action.exit.takeover"),
-                true,
-                None,
-            ));
-        } else {
-            let _ = menu.append(&MenuItem::with_id(
-                TrayAction::ExitEnable.to_menu_id(),
-                i18n.text("tray.exit_enable"),
-                true,
-                None,
-            ));
-        }
-        let _ = menu.append(&MenuItem::with_id(
-            TrayAction::ExitDisable.to_menu_id(),
-            i18n.text("tray.exit_disable"),
-            true,
-            None,
-        ));
-
-        let exit_sub = Submenu::new(i18n.text("tray.switch_exit"), true);
-        if snap.cfg.exits.is_empty() {
-            let _ = exit_sub.append(&MenuItem::new(&empty_label, false, None));
-        } else {
-            for (i, e) in snap.cfg.exits.iter().take(MAX_MENU_ITEMS).enumerate() {
-                let active = snap.cfg.proxy.active_exit_id.as_deref() == Some(e.id.as_str());
-                let label = format!(
-                    "{}{} ({})",
-                    if active { "● " } else { "   " },
-                    e.name,
-                    e.mode.as_str()
-                );
-                let _ = exit_sub.append(&MenuItem::with_id(
-                    TrayAction::SelectExit(i).to_menu_id(),
-                    label,
-                    true,
-                    None,
-                ));
-            }
-            if snap.cfg.exits.len() > MAX_MENU_ITEMS {
-                let extra = snap.cfg.exits.len() - MAX_MENU_ITEMS;
-                let more = if is_zh {
-                    format!("（还有 {extra} 个出口 — 请打开控制台管理）")
-                } else {
-                    format!("(+{extra} more — open Console)")
-                };
-                let _ = exit_sub.append(&MenuItem::new(more, false, None));
-            }
-        }
-        let _ = menu.append(&exit_sub);
-        let _ = menu.append(&MenuItem::with_id(
-            TrayAction::ToggleProxyMode.to_menu_id(),
-            i18n.text("tray.switch_to_direct"),
-            true,
-            None,
-        ));
-    }
-
-    let _ = menu.append(&PredefinedMenuItem::separator());
-    let ag_hdr = if is_zh {
-        "── Antigravity 专属 ──"
-    } else {
-        "── Antigravity Zone ──"
+        [15, 180, 129]
     };
-    let _ = menu.append(&MenuItem::new(ag_hdr, false, None));
-
-    let now_ts = chrono::Utc::now().timestamp();
-    let acc_count = snap.accounts.accounts.len();
-    let active_in_vault = snap
-        .accounts
-        .accounts
-        .iter()
-        .any(|a| snap.active_email.eq_ignore_ascii_case(&a.email));
-
-    if (!active_in_vault || acc_count > INLINE_ACCOUNT_LIMIT)
-        && snap.active_email != "-"
-        && !snap.active_email.trim().is_empty()
-    {
-        let tier_str = snap
-            .quotas
-            .get(&snap.active_email)
-            .and_then(|q| q.tier_badge())
-            .map(|t| format!("  [{t}]"))
-            .unwrap_or_default();
-        let hdr = format!("★ {}{}", truncate_chars(&snap.active_email, 28), tier_str);
-        let _ = menu.append(&MenuItem::new(hdr, false, None));
-        if let Some(active_q) = snap.quotas.get(&snap.active_email) {
-            append_quota_lines_to_menu(&menu, active_q, is_zh, now_ts);
-        } else {
-            let no_q = if is_zh {
-                "    暂无额度缓存（点击下方刷新全部账号额度）"
-            } else {
-                "    No cached quota (click Refresh All below)"
-            };
-            let _ = menu.append(&MenuItem::new(no_q, false, None));
+    let mut rgba = Vec::with_capacity(32 * 32 * 4);
+    for py in 0..32 {
+        for px in 0..32 {
+            let dx = px as f32 - 15.5;
+            let dy = py as f32 - 15.5;
+            let radius = dx.hypot(dy);
+            let coverage = (2.5 - (radius - 11.0).abs()).clamp(0.0, 1.0);
+            let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
+            let filled = angle < std::f32::consts::TAU * pct as f32 / 100.0;
+            let alpha = if filled { 255.0 } else { 70.0 };
+            rgba.extend(color);
+            rgba.push((coverage * alpha) as u8);
         }
     }
+    tray_icon::menu::Icon::from_rgba(rgba, 32, 32).expect("32×32 quota ring")
+}
 
-    if acc_count > 0 && acc_count <= INLINE_ACCOUNT_LIMIT {
-        for (i, a) in snap.accounts.accounts.iter().enumerate() {
-            let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
-            let show_bars = acc_count <= INLINE_BARS_ACCOUNT_LIMIT || is_cur;
-            if show_bars {
-                let label = format_account_header_label_raw(a, is_cur, &snap.quotas);
-                let _ = menu.append(&MenuItem::with_id(
-                    TrayAction::SelectAccount(i).to_menu_id(),
-                    label,
+fn build_macos_menu(rows: &[MenuRow]) -> Result<Menu, Box<dyn std::error::Error>> {
+    let menu = Menu::new();
+    // SAFETY: muda owns the NSMenu until `menu` is dropped, on this same main thread.
+    let native = unsafe { menu.ns_menu().cast::<NSMenu>().as_ref() }.ok_or("missing NSMenu")?;
+    let escape = |label: &str| label.replace('&', "&&");
+    for (index, row) in rows.iter().enumerate() {
+        let symbol = match row {
+            MenuRow::Separator => {
+                menu.append(&PredefinedMenuItem::separator())?;
+                continue;
+            }
+            MenuRow::Header(label) => {
+                menu.append(&PredefinedMenuItem::section_header(&escape(label)))?;
+                continue;
+            }
+            MenuRow::Note(label) => {
+                menu.append(&MenuItem::new(escape(label), false, None))?;
+                "exclamationmark.triangle"
+            }
+            MenuRow::Quota(quota) => {
+                menu.append(&IconMenuItem::new(
+                    escape(&format_quota_text(quota)),
+                    false,
+                    Some(quota_icon(quota)),
+                    None,
+                ))?;
+                continue;
+            }
+            MenuRow::Action(action, label) => {
+                menu.append(&MenuItem::with_id(
+                    action.to_menu_id(),
+                    escape(label),
                     true,
                     None,
-                ));
-                if let Some(q) = snap.quotas.get(&a.email) {
-                    append_quota_lines_to_menu(&menu, q, is_zh, now_ts);
-                } else {
-                    let no_q = if is_zh {
-                        "    暂无额度缓存（点击下方刷新全部账号额度）"
-                    } else {
-                        "    No cached quota (click Refresh All below)"
-                    };
-                    let _ = menu.append(&MenuItem::new(no_q, false, None));
+                ))?;
+                action_symbol(*action)
+            }
+            MenuRow::Submenu(selector, label, choices) => {
+                let submenu = Submenu::new(escape(label), !choices.is_empty());
+                for choice in choices {
+                    match choice {
+                        MenuRow::Choice(action, text, selected) => {
+                            submenu.append(&IconMenuItem::with_id_and_native_icon(
+                                action.to_menu_id(),
+                                escape(text),
+                                true,
+                                selected.then_some(NativeIcon::MenuOnState),
+                                None,
+                            ))?;
+                        }
+                        MenuRow::Note(note) => {
+                            submenu.append(&MenuItem::new(escape(note), false, None))?
+                        }
+                        _ => unreachable!("only choices and overflow notes belong in a selector"),
+                    }
                 }
-            } else {
-                let label = format_account_menu_label_raw(a, is_cur, &snap.quotas, is_zh, now_ts);
-                let _ = menu.append(&MenuItem::with_id(
-                    TrayAction::SelectAccount(i).to_menu_id(),
-                    label,
-                    true,
-                    None,
-                ));
+                menu.append(&submenu)?;
+                match selector {
+                    Selector::Account => "person.2",
+                    Selector::Exit => "network",
+                }
             }
-        }
-    } else {
-        let acc_sub = Submenu::new(i18n.text("tray.switch_account"), true);
-        if snap.accounts.accounts.is_empty() {
-            let _ = acc_sub.append(&MenuItem::new(&empty_label, false, None));
-        } else {
-            for (i, a) in snap
-                .accounts
-                .accounts
-                .iter()
-                .take(MAX_MENU_ITEMS)
-                .enumerate()
-            {
-                let is_cur = snap.active_email.eq_ignore_ascii_case(&a.email);
-                let label = format_account_menu_label_raw(a, is_cur, &snap.quotas, is_zh, now_ts);
-                let _ = acc_sub.append(&MenuItem::with_id(
-                    TrayAction::SelectAccount(i).to_menu_id(),
-                    label,
-                    true,
-                    None,
-                ));
-            }
-            if snap.accounts.accounts.len() > MAX_MENU_ITEMS {
-                let extra = snap.accounts.accounts.len() - MAX_MENU_ITEMS;
-                let more = if is_zh {
-                    format!("（还有 {extra} 个账号 — 请打开控制台管理）")
-                } else {
-                    format!("(+{extra} more — open Console)")
-                };
-                let _ = acc_sub.append(&MenuItem::new(more, false, None));
-            }
-        }
-        let _ = menu.append(&acc_sub);
-    }
-
-    let _ = menu.append(&MenuItem::with_id(
-        TrayAction::RefreshQuotas.to_menu_id(),
-        i18n.text("tray.refresh_quotas"),
-        true,
-        None,
-    ));
-    let _ = menu.append(&MenuItem::with_id(
-        TrayAction::LaunchApp.to_menu_id(),
-        i18n.text("tray.launch_app"),
-        true,
-        None,
-    ));
-    let _ = menu.append(&MenuItem::with_id(
-        TrayAction::LaunchIde.to_menu_id(),
-        i18n.text("tray.launch_ide"),
-        true,
-        None,
-    ));
-    let _ = menu.append(&PredefinedMenuItem::separator());
-
-    if let Some(tag) = snap
-        .update_info
-        .as_ref()
-        .filter(|u| u.has_available_update())
-        .and_then(|u| u.display_latest_label())
-    {
-        let upd_lbl = if is_zh {
-            format!("★ 发现新版本 {tag}（打开下载页）")
-        } else {
-            format!("★ New Release {tag} (Open Download Page)")
+            MenuRow::Choice(..) => unreachable!("choices belong in a selector"),
         };
-        let _ = menu.append(&MenuItem::with_id(
-            TrayAction::UpdateOpen.to_menu_id(),
-            upd_lbl,
-            true,
-            None,
-        ));
+        if objc2::available!(macos = 11.0) {
+            let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                &NSString::from_str(symbol),
+                None,
+            );
+            let item = native
+                .itemAtIndex(index as isize)
+                .ok_or("missing native menu row")?;
+            item.setImage(image.as_deref());
+        }
     }
-    let check_upd_lbl = format!("{} (v{CURRENT_VERSION})", i18n.text("tray.check_updates"));
-    let _ = menu.append(&MenuItem::with_id(
-        TrayAction::UpdateCheck.to_menu_id(),
-        check_upd_lbl,
-        true,
-        None,
-    ));
-    let _ = menu.append(&MenuItem::with_id(
-        TrayAction::Quit.to_menu_id(),
-        i18n.text("tray.quit"),
-        true,
-        None,
-    ));
-
-    menu
+    Ok(menu)
 }
 
 fn trigger_background_refresh(rt: &Arc<MacTrayRuntime>, after_change: bool) {
@@ -559,32 +407,30 @@ struct MenuBar {
     icon: TrayIcon,
     health: TrayHealth,
     tooltip: String,
-    header: String,
+    rows: Vec<MenuRow>,
     displayed: TraySnapshot,
-    last_menu_update: Instant,
 }
 
 impl MenuBar {
-    fn new(displayed: TraySnapshot) -> tray_icon::Result<Self> {
-        let header = build_status_header(&displayed, &load_i18n_for(Some(&displayed.cfg)), false);
+    fn new(displayed: TraySnapshot) -> Result<Self, Box<dyn std::error::Error>> {
+        let rows = build_menu(&displayed, false, chrono::Utc::now().timestamp());
         let tooltip = build_tooltip_text(&displayed);
         let health = displayed.health;
         let icon = TrayIconBuilder::new()
             .with_icon(make_icon(health))
             .with_tooltip(&tooltip)
-            .with_menu(Box::new(build_macos_menu(&displayed, &header)))
+            .with_menu(Box::new(build_macos_menu(&rows)?))
             .build()?;
         Ok(Self {
             icon,
             health,
             tooltip,
-            header,
+            rows,
             displayed,
-            last_menu_update: Instant::now(),
         })
     }
 
-    fn sync(&mut self, rt: &MacTrayRuntime) -> tray_icon::Result<()> {
+    fn sync(&mut self, rt: &MacTrayRuntime) -> Result<(), Box<dyn std::error::Error>> {
         let snap = rt
             .snapshot
             .lock()
@@ -600,24 +446,10 @@ impl MenuBar {
             self.tooltip = tooltip;
         }
         let busy = rt.action_busy.load(Ordering::Acquire);
-        let header = build_status_header(&snap, &load_i18n_for(Some(&snap.cfg)), busy);
-        let prev = &self.displayed;
-        let countdown_due = !snap.quotas.entries.is_empty()
-            && self.last_menu_update.elapsed() >= Duration::from_secs(60);
-        if countdown_due
-            || self.header != header
-            || prev.cfg != snap.cfg
-            || prev.proxy.is_external_ssh_only_occupier()
-                != snap.proxy.is_external_ssh_only_occupier()
-            || prev.patch_alerts != snap.patch_alerts
-            || prev.accounts != snap.accounts
-            || prev.quotas != snap.quotas
-            || prev.update_info != snap.update_info
-        {
-            self.icon
-                .set_menu(Some(Box::new(build_macos_menu(&snap, &header))));
-            self.header = header;
-            self.last_menu_update = Instant::now();
+        let rows = build_menu(&snap, busy, chrono::Utc::now().timestamp());
+        if self.rows != rows {
+            self.icon.set_menu(Some(Box::new(build_macos_menu(&rows)?)));
+            self.rows = rows;
         }
         self.displayed = snap;
         Ok(())
