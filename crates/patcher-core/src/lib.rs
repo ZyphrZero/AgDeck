@@ -128,12 +128,47 @@ mod tests {
     }
 
     #[test]
+    fn manager_arm64_w4_gate_roundtrip() {
+        let mut bin = vec![0x90; 32];
+        bin.extend_from_slice(b"\x64\x20\x40\x39\xa4\x01\x00\x36\xe4\x17\x4a\xa9\x64\x14\x06\xa9");
+        bin.extend_from_slice(&[0x00; 32]);
+        bin.extend_from_slice(b"{\"ineligible\":true,\"ineligible_tiers\":[]}");
+
+        let (elig, orch, _) = inspect_manager_bytes(&bin);
+        assert_eq!(elig, GateState::Unpatched);
+        assert_eq!(orch, GateState::NotApplicable);
+
+        let (patched, prev, applied) = transform_manager_eligibility(&bin, false).unwrap();
+        assert_eq!(prev, GateState::Unpatched);
+        assert_eq!(applied.len(), 2);
+        assert_eq!(inspect_manager_bytes(&patched).0, GateState::Patched);
+        assert!(
+            patched
+                .windows(8)
+                .any(|w| w == b"\x24\x00\x80\x52\x64\x20\x00\x39")
+        );
+    }
+
+    #[test]
     fn cli_embedded_auth_accepts_disp32_manager_gate() {
         let gate = &crate::gates::gates().cli_embedded_auth_x64;
         let mut bin = vec![0x90; 32];
         bin.extend_from_slice(
             b"\x80\x78\x08\x00\x74\x2d\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
         );
+
+        let unpatched = gate.resolve(&bin).unwrap();
+        assert_eq!(unpatched.state, GateState::Unpatched);
+        let offset = unpatched.offsets[0];
+        bin[offset..offset + unpatched.fix.len()].copy_from_slice(unpatched.fix);
+        assert_eq!(gate.resolve(&bin).unwrap().state, GateState::Patched);
+    }
+
+    #[test]
+    fn cli_embedded_auth_accepts_arm64_w4_gate() {
+        let gate = &crate::gates::gates().cli_embedded_auth_arm64_w4;
+        let mut bin = vec![0x90; 32];
+        bin.extend_from_slice(b"\x64\x20\x40\x39\xa4\x01\x00\x36\xe4\x17\x4a\xa9\x64\x14\x06\xa9");
 
         let unpatched = gate.resolve(&bin).unwrap();
         assert_eq!(unpatched.state, GateState::Unpatched);

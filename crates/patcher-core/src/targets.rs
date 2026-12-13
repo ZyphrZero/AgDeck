@@ -14,7 +14,7 @@ use crate::error::{PatchError, Result};
 use crate::gates::{
     MANAGER_CLIENT_GATE_DESC, MANAGER_CLIENT_GATE_NEW, MANAGER_CLIENT_GATE_OLD,
     cli_embedded_auth_nodes, cli_orch_nodes, cli_required_nodes, cli_required_nodes_for_arch,
-    gates,
+    manager_auth_gates,
 };
 use crate::scan::{GateMatch, GateState, resolve_first, resolve_multi_all};
 use crate::zip_patch::{RENDERER_ROLE_DESC, apply_renderer_role_patch, renderer_role_state};
@@ -210,8 +210,7 @@ fn combine_manager_state(auth: GateState, client: GateState) -> GateState {
 
 pub fn inspect_manager_bytes(data: &[u8]) -> (GateState, GateState, Option<&'static str>) {
     let orch = renderer_role_state(data).unwrap_or(GateState::Unknown);
-    let g = gates();
-    let auth = match resolve_first(&[&g.manager_x64, &g.manager_arm64], data, "hasValidAuth") {
+    let auth = match resolve_first(&manager_auth_gates(), data, "hasValidAuth") {
         Ok(m) => m,
         Err(_) => return (GateState::Unknown, orch, None),
     };
@@ -228,8 +227,7 @@ pub fn transform_manager_eligibility(
     data: &[u8],
     force: bool,
 ) -> Result<(Vec<u8>, GateState, Vec<String>)> {
-    let g = gates();
-    let auth = resolve_first(&[&g.manager_x64, &g.manager_arm64], data, "hasValidAuth")?;
+    let auth = resolve_first(&manager_auth_gates(), data, "hasValidAuth")?;
     let prot = protected_ranges(data);
     let cstate = client_gate_state(data, &prot);
     let prev = combine_manager_state(auth.state, cstate);
@@ -327,8 +325,7 @@ pub fn transform_agy_eligibility(
 /// Read-only inspection of `~/.gemini/bin/{agy,antigravity}` (never clones 250 MB into RAM).
 /// Falls back to standalone CLI eligibility inspection for legacy `antigravity` binaries lacking `MANAGER_GATE`.
 pub fn inspect_bundled_backend_state(data: &[u8]) -> GateState {
-    let g = gates();
-    match resolve_first(&[&g.manager_x64, &g.manager_arm64], data, "hasValidAuth") {
+    match resolve_first(&manager_auth_gates(), data, "hasValidAuth") {
         Ok(auth) => {
             let arch = if auth.desc.contains("x64") {
                 BinaryArch::X64
@@ -363,8 +360,7 @@ pub fn transform_bundled_backend_eligibility(
     data: &[u8],
     force: bool,
 ) -> Result<(Vec<u8>, GateState, Vec<String>)> {
-    let g = gates();
-    let auth = match resolve_first(&[&g.manager_x64, &g.manager_arm64], data, "hasValidAuth") {
+    let auth = match resolve_first(&manager_auth_gates(), data, "hasValidAuth") {
         Ok(auth) => auth,
         Err(PatchError::GateNotFound(_)) => return transform_agy_eligibility(data, force),
         Err(e) => return Err(e),

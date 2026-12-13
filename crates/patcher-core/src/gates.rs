@@ -7,10 +7,15 @@ pub const MANAGER_CLIENT_GATE_NEW: &[u8] = b"inexigible";
 pub const MANAGER_CLIENT_GATE_DESC: &str = "ineligible->inexigible";
 const MANAGER_AUTH_X64_SIG: &str = r"(?:\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60|\x80\x78\x08\x00\x74.\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60)";
 const MANAGER_AUTH_X64_PATCHED: &str = r"(?:\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60|\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60)";
+const MANAGER_AUTH_ARM64_W4_SIG: &str =
+    r"\x64\x20\x40\x39[\x04\x24\x44\x64\x84\xa4\xc4\xe4]..\x36(?:....){1,2}\x64\x14\x06\xa9";
+const MANAGER_AUTH_ARM64_W4_PATCHED: &str =
+    r"\x24\x00\x80\x52\x64\x20\x00\x39(?:....){1,2}\x64\x14\x06\xa9";
 
 pub struct GateSet {
     pub manager_x64: BinaryGate,
     pub manager_arm64: BinaryGate,
+    pub manager_arm64_w4: BinaryGate,
     pub cli_x64: BinaryGate,
     pub cli_x64_padded: BinaryGate,
     pub cli_x64_rcx: BinaryGate,
@@ -22,6 +27,7 @@ pub struct GateSet {
     pub cli_elig_err_arm64: BinaryGate,
     pub cli_embedded_auth_x64: BinaryGate,
     pub cli_embedded_auth_arm64: BinaryGate,
+    pub cli_embedded_auth_arm64_w4: BinaryGate,
     pub cli_orch_head_x64: BinaryGate,
     pub cli_orch_seen_x64: BinaryGate,
     pub cli_orch_cmp_x64: BinaryGate,
@@ -77,6 +83,16 @@ pub fn gates() -> &'static GateSet {
                 0,
                 "hasValidAuth=true (arm64)",
                 Some(b"\x03\x20\x40\x39"),
+                Some(BinaryArch::Arm64),
+                true,
+            ),
+            manager_arm64_w4: BinaryGate::new(
+                MANAGER_AUTH_ARM64_W4_SIG,
+                MANAGER_AUTH_ARM64_W4_PATCHED,
+                b"\x24\x00\x80\x52\x64\x20\x00\x39",
+                0,
+                "hasValidAuth=true (arm64, w4)",
+                Some(b"\x64\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 true,
             ),
@@ -190,6 +206,16 @@ pub fn gates() -> &'static GateSet {
                 Some(BinaryArch::Arm64),
                 false,
             ),
+            cli_embedded_auth_arm64_w4: BinaryGate::new(
+                MANAGER_AUTH_ARM64_W4_SIG,
+                MANAGER_AUTH_ARM64_W4_PATCHED,
+                b"\x24\x00\x80\x52\x64\x20\x00\x39",
+                0,
+                "embedded server hasValidAuth=true (arm64, w4)",
+                Some(b"\x64\x20\x40\x39"),
+                Some(BinaryArch::Arm64),
+                false,
+            ),
             cli_orch_head_x64: BinaryGate::new(
                 r"\x48\x89\xda\x31\xff\xeb\x0c\x48\x83\xc3\x10\x48\xff\xc7\x0f\x1f\x44\x00\x00\x48\x39\xf9\x0f\x8e\x09\x04\x00\x00\x48\x89\xbc\x24\xe0\x00\x00\x00",
                 r"\x48\x89\xda\x31\xff\xeb\x0c\xb9\x02\x00\x00\x00\x48\xff\xc7\x0f\x1f\x40\x00\x48\x39\xf9\x0f\x8e\x09\x04\x00\x00\x48\x89\xbc\x24\xe0\x00\x00\x00",
@@ -254,6 +280,11 @@ pub fn gates() -> &'static GateSet {
     })
 }
 
+pub fn manager_auth_gates() -> [&'static BinaryGate; 3] {
+    let g = gates();
+    [&g.manager_x64, &g.manager_arm64, &g.manager_arm64_w4]
+}
+
 pub fn cli_required_nodes() -> Vec<GateNode<'static>> {
     let g = gates();
     vec![
@@ -293,6 +324,7 @@ pub fn cli_embedded_auth_nodes() -> Vec<GateNode<'static>> {
     vec![
         GateNode::Single(&g.cli_embedded_auth_x64),
         GateNode::Single(&g.cli_embedded_auth_arm64),
+        GateNode::Single(&g.cli_embedded_auth_arm64_w4),
     ]
 }
 
