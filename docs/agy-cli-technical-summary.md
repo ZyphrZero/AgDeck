@@ -3,7 +3,8 @@
 > **采样日期**：2026-12-02  
 > **目标样本**：Windows x64 `agy.exe` `1.5.21` / `1.5.22`（本机目录 `C:\Users\Administrator\AppData\Local\agy\bin\agy.exe`）及 `google-antigravity/antigravity-cli` `1.5.22` 官方全平台 8 个发布包  
 > **对应 Patcher 基线**：`Open AG Patcher` v1.4.0  
-> **分析方式**：纯只读静态分析（PE64 / ELF64 / Mach-O 节段头、Go `pclntab`、控制流反汇编、Protobuf 描述符与 Authenticode 证书目录），未修改本机安装目录或运行中进程。
+> **分析方式**：纯只读静态分析（PE64 / ELF64 / Mach-O 节段头、Go `pclntab`、控制流反汇编、Protobuf 描述符与 Authenticode 证书目录），未修改本机安装目录或运行中进程。  
+> **2026-12-15 更新**：新增 [第 7 节 1.5.31 适配记录](#7-新版本适配记录15312026-12-15)（`EligibilityError` 栈帧变化、`newOrchestratorRole` Orchestrator 三门控迁移、`resolve_multi_all` 版本组容错）。
 
 ---
 
@@ -235,3 +236,115 @@ flowchart TD
 - **服务端策略限制不变**：所有本地门控补丁仅解除客户端自身的资格拦截界面与错误阻塞；若 `cloudcode-pa.googleapis.com` 服务端根据出口 IP 地区返回 `HTTP 400 User location is not supported` 或因账号缺少许可返回 `HTTP 403`，仍需切换受支持地区的网络出口或有效账号。
 - **Windows PE Authenticode 数字签名失效说明**：与未签名的 **Antigravity APP** Windows 版 `language_server.exe` 不同，官方 Windows 版 `agy.exe` 附带 `CN=Google LLC` 的 Authenticode 签名（`IMAGE_DIRECTORY_ENTRY_SECURITY`）。修改任意字节均会使原有 PE 数字签名失效；补丁器（[`_has_pe_authenticode()`](../source/patcher/agy/patcher.py#L86-L106)）会自动检测并在完成后输出提示。若运行环境启用了强制校验签名的 Windows Smart App Control 或企业 AppLocker 策略，可通过 **RESTORE → `7`** 从 `.agybak` 无损还原。
 - **独立 CLI 与 IDE / VS Code 捆绑后端路径独立**：系统中独立安装的 `agy`（如 `%LOCALAPPDATA%\agy\bin\agy.exe` 或 `/usr/local/bin/agy`）与 **Antigravity IDE 2.9+** / **VS Code 扩展** 管理的 `~/.gemini/bin/agy` 互不共用文件；升级后请按实际使用的客户端分别执行对应菜单项（`1`、`3` 或 `4`）。
+
+---
+
+## 7. 新版本适配记录：1.5.31（2026-12-15）
+
+> **采样日期**：2026-12-15  
+> **目标样本**：Windows x64 `agy.exe` `1.5.31`（本机 `%LOCALAPPDATA%\agy\bin\agy.exe`，`agy --version` 输出 `1.5.31`；上一版 `1.5.22` 被自动更新重命名为 `agy.exe.1797336173288725600.old`）  
+> **对应 Patcher 基线**：本仓库 `patcher-core`（新增 `cli_orch_*_x64_v1531` 门控与版本组容错）
+
+### 7.1 版本与二进制布局（PE64，1.5.31）
+
+| 项 | 值 |
+| --- | --- |
+| 文件大小 | 308,200,680 B（1.5.22 为 250,377,928 B，+57,822,752 B） |
+| Go 工具链 | `go1.28-20261211-RC00 cl/1042562424 +8b66a5f510 X:boringcrypto,nogolistexportnewformat,noruntimecgopurego` |
+| Authenticode | `CN=Google LLC`（`SecurityDir` 非空，`had_authenticode=true`） |
+| `pclntab` 偏移 | **`0x06c3f280`**（magic `0xfffffff1`） |
+| `pclntab` 头部 | `nfunc = 279,347`，`nfiles = 7,886`，`funcnameOffset = 0x48`，`cuOffset = 0x2722c80`，`filetabOffset = 0x27da9b0`，`pctabOffset = 0x2853f70`，`pclnOffset = 0x3693158` |
+| 地址换算 | `.text` 起始 `raw 0x600 / VA 0x140001000`：`file = 0x600 + entryoff`，`VA = 0x140001000 + entryoff = file + 0x140000a00` |
+
+关键节：
+
+| 节名 | 文件偏移范围 (`raw`) | 原始大小 | RVA | VA |
+| --- | --- | ---: | --- | --- |
+| `.text` | `0x00000600 .. 0x057ee600` | `0x057ee000` | `0x00001000` | `0x140001000` |
+| `.rdata` | `0x057ee600 .. 0x0f7b7c00` | `0x09fc9600` | `0x057ef000` | `0x1457ef000` |
+| `.data` | `0x0f7b7c00 .. 0x10c9e000` | `0x014e6400` | `0x0f7b9000` | `0x14f7b9000` |
+| `.pdata` | `0x10c9e000 .. 0x1114be00` | `0x004ade00` | `0x10f7b000` | `0x150f7b000` |
+| `protodes` | `0x11152400 .. 0x1115da00` | `0x0000b600` | `0x11435000` | `0x151435000` |
+| `.reloc` | `0x1115da00 .. 0x113e6c00` | `0x00289200` | `0x11441000` | `0x151441000` |
+
+### 7.2 关键业务函数（1.5.31，file 偏移）
+
+| 函数全名（省略 `google3/third_party/jetski/` 前缀） | file 范围 | 大小 |
+| --- | --- | ---: |
+| `cli/backend/backend.(*ServerBackend).handleAuthResult.func1` | `0x3d5bfe0 .. 0x3d5c780` | 1,952 B |
+| `cli/backend/backend.IneligibilityFromResult` | `0x3cd9920 .. 0x3cd9b40` | 544 B |
+| `cli/backend/backend.(*AuthStatus).EligibilityError` | `0x3cd9560 .. 0x3cd9920` | 960 B |
+| `cli/backend/backend.isTransientEligibilityErr` | `0x3d40420 .. 0x3d405c0` | 416 B |
+| `cli/store/store.newOrchestratorRole` | `0x4d799a0 .. 0x4d7a920` | 3,968 B |
+| `cli/store/store.parseOrchestratorRoles` | `0x4d79720 .. 0x4d79860` | 320 B |
+| `cli/entrypoints/entrypoints.classifyModels` | `0x526c3c0 .. 0x526c540` | 384 B |
+| `language_server/auth_client/authclient.(*PersonalAuthValidator).Validate` | `0x32f7ba0 .. 0x32f7de0` | 576 B |
+
+### 7.3 资格门控适配（1.5.31）
+
+| 门控 | 匹配 file | 写入 file | 1.5.31 状态与说明 |
+| --- | --- | --- | --- |
+| `cli_x64_padded` | `0x3cd994f` | `0x3cd9958`（offset 9） | **签名不变**：`48 85 c0 0f 84 bb 01 00 00 80 78 08 00 0f 1f 40 00 0f 85 ad 01 00 00 48 8b 48 50` → 写 `48 85 c0 90` |
+| `cli_x64_rcx` | `0x3d5c1ab` | `0x3d5c1b4`（offset 9） | **签名不变**：`48 85 c9 0f 84 d0 01 00 00 80 79 08 00 0f 85 c6 01 00 00 48 89 c8` → 写 `48 85 c9 90` |
+| `cli_elig_err_x64` | `0x3cd9560` | `0x3cd9560`（offset 0） | **栈帧变化**：`sub rsp, 0x68` → `sub rsp, 0x78`；签名两处 `\x48\x83\xec\x68` 放宽为 `\x48\x83\xec.`；fix 不变 `31 c0 31 db c3` |
+| `cli_embedded_auth_x64` | `0x32f7c81` | `0x32f7c81` | **与 APP 2.41.1 相同**：`80 78 08 00 74 47 48 8b 94 24 88 00 00 00 48 89 50 60` → 写 `c6 40 08 01 90 90` |
+
+`(*AuthStatus).EligibilityError` 1.5.31 入口字节（`0x3cd9560`）：
+```
+49 3b 66 10 0f 86 82 03 00 00 55 48 89 e5 48 83 ec 78 48 85 c0 0f 84 6b 03 00 00 48 8b 48 30 90 48 85 c9 0f 84 5d 03 00 00
+cmp rsp, [r14+0x10] ; jbe ... ; push rbp ; mov rbp, rsp ; sub rsp, 0x78 ; test rax, rax ; je ... ; mov rcx, [rax+0x30] ; nop ; test rcx, rcx ; je ...
+```
+> 仅栈帧大小变化；结构体 `Err` 字段仍位于 `[rax+0x30]`，入口覆写 `31 c0 31 db c3`（返回 `nil` error）继续有效。
+
+### 7.4 Orchestrator 门控迁移：`store.newOrchestratorRole`（1.5.31）
+
+- 函数帧：`leaq -0x210(%rsp), %r12; cmpq 0x10(%r14), %r12; jbe ...; push rbp; mov rbp, rsp; sub rsp, 0x288`（1.5.22 为 `sub rsp, 0x2a0`）。
+- 外层角色循环：`0x144d7a412` `mov rdx, rbx; xor edi, edi; jmp +7`；循环尾 `0x144d7a419` `add rbx, 0x10; inc rdi`，`0x144d7a420` `cmp rdi, rcx; jle 0x144d7aa78`（`AT&T: cmpq %rdi, %rcx` 即 `rcx - rdi`，`rcx <= rdi` 退出）。
+- 循环下标 `rdi` 保存在 **`[rsp+0x178]`**（`0x144d7a429: mov [rsp+0x178], rdi`），即 `[rbp-0x110]`（`rbp = rsp + 0x288`）；1.5.22 对应槽位为 `[rsp+0xe0]`（`[rbp-0x1c0]`）。
+
+| 门控 | 匹配 file | 写入 file（offset） | 原版字节 → 补丁字节 |
+| --- | --- | --- | --- |
+| `cli_orch_head_x64_v1531` | `0x4d79a12` | `0x4d79a19`（7） | `48 83 c3 10` → `6a 02 59 90`（`push 2; pop rcx; nop`，令 `rcx=2` 仅保留 2 趟角色循环） |
+| `cli_orch_seen_x64_v1531` | `0x4d79b42` | `0x4d79b53`（17） | `0f 85 c0 fe ff ff` → `0f 1f 44 00 00 90`（nop 掉 `jne 0x144d7a419` 去重回跳） |
+| `cli_orch_cmp_x64_v1531` | `0x4d79da3` | `0x4d79dc5`（34） | `84 c0 0f 84 95 fd ff ff` → `3a 85 f0 fe ff ff 74 a6`（`cmp al, [rbp-0x110]; je 0x144d7a773`） |
+| `orchestrator role filter off (embedded UI)` | — | `0x104b75e1` | 内嵌 ZIP `main.js` 原地等长重压缩，`ROLE_FILTER_RE` 正则未变 |
+
+`cli_orch_cmp_x64_v1531` 语义说明：
+- 补丁点位于 `test al, al; je 0x144d7a562`（`0x144d7a7c5`，分支为“不匹配 → 继续内层循环”）。
+- 补丁后 `cmp al, byte [rbp-0x110]` 即比较 `al` 与循环下标 `i`（存于 `[rsp+0x178]`）：
+  - `i = 0`：`al == 0` 时 `je` 跳到 `0x144d7a773`（该处为 `0f 84 e9 fd ff ff` = `je 0x144d7a562`，ZF 仍为 1 → 继续循环），`al != 0` 落入追加分支——与原逻辑一致（保留匹配项）；
+  - `i = 1`：`al == 1` 时跳过，`al == 0` 时落入追加分支——**取补集**，将隐藏模型补进第 2 个分区。
+- 1.5.22 旧门控（offset 33、`cmp al, [rbp-0x1c0]`、`je` 目标 `0x143ef2e07`）与新门控的差异仅在栈槽、`nop` 填充（旧 `0f 1f 44 00 00` 5 字节 / 新 `90` 1 字节，导致 `jmp` 位移 `eb 10`→`eb 11`、`cmp` offset 33→34）及跳转目标偏移。
+
+### 7.5 工程调整（`patcher-core`）
+
+- `crates/patcher-core/src/gates.rs`：
+  - `cli_elig_err_x64` 的 sig 与 patched 模式栈帧字节由 `\x68` 放宽为 `.`；
+  - 新增 `cli_orch_head_x64_v1531` / `cli_orch_seen_x64_v1531` / `cli_orch_cmp_x64_v1531` 与 `ORCH_X64_V1531_GROUP`（旧 1.5.22 x64 组与 ARM64 组保留）。
+  - 新门控 `sig_anchor` 必须位于 `self.offset` 处：`head` 用 `48 83 c3 10 48 ff c7 48 39 f9`（offset 7），`seen` 用 `0f 85`（offset 17），`cmp` 用 `84 c0 0f 84`（offset 34）。
+- `crates/patcher-core/src/scan.rs`：`resolve_multi_all` 对 `AtomicGroup` 的 `UnsupportedFormat`（部分命中）改为记录后继续探测其他组，全部组均不匹配时再返回原错误。
+  - 原因：新旧 `seen` 门控的补丁字节完全相同（均为 `0f 1f 44 00 00 90`），旧 1.5.22 组在 1.5.31 已打补丁二进制上会 1/3 命中；若直接返回 `UnsupportedFormat`，`agy_orchestrator_state` 会误判为 `unknown`。
+  - 1.5.22 未打补丁 / 已打补丁、1.5.31 未打补丁 / 已打补丁四种组合下，旧组与新组分别完整解析，互不干扰。
+- `crates/patcher-core/src/lib.rs`：新增 `cli_x64_v1531_orchestrator_gates_roundtrip` 合成样本回归测试。
+
+### 7.6 实机打补丁与验证（2026-12-15）
+
+```text
+> ag-patcher patch --target cli
+[OK] patch Antigravity CLI (agy) (C:\Users\Administrator\AppData\Local\agy\bin\agy.exe) -> changed=true, applied=[
+  "eligibility screen off (x64, padded helper) @ 0x3cd9958",
+  "eligibility screen off (x64, rcx) @ 0x3d5c1b4",
+  "eligibility error nil (x64) @ 0x3cd9560",
+  "embedded server hasValidAuth=true (x64) @ 0x32f7c81"]
+
+> ag-patcher orchestrator --target cli
+[OK] orchestrator Antigravity CLI (agy) (...) -> changed=true, applied=[
+  "orchestrator role loop 2-pass (x64, 1.5.31+) @ 0x4d79a19",
+  "orchestrator role dedup bypass (x64, 1.5.31+) @ 0x4d79b53",
+  "orchestrator role partition filter (x64, 1.5.31+) @ 0x4d79dc5",
+  "orchestrator role filter off (embedded UI) @ 0x104b75e1"]
+```
+
+- 备份：`%LOCALAPPDATA%\agy\bin\agy.exe.agybak`（308,200,680 B，原版）。
+- 校验：文件大小不变；`agy --version` 仍正常输出 `1.5.31`；`ag-patcher status --target cli` → `eligibility_state: patched`、`orchestrator_state: patched`、`backup_exists: true`。
+- 说明：`orchestrator` 门控（`newOrchestratorRole` 所在 `cli/store`）在 1.5.31 中由 1.5.22 的 3,072 B 增至 3,968 B，新增了 `parseOrchestratorRoles` 等辅助函数；若后续版本再次变更栈槽或 `nop` 长度，应按第 5 节流程重新核对 `offset`、`fix` 与 `je` 目标后新增版本组。

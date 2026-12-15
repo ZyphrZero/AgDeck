@@ -3,7 +3,8 @@
 > **采样日期**：2026-12-02  
 > **目标样本**：Windows x64 `Antigravity APP 2.37.0`（本地实机安装目录 `C:\Users\Administrator\AppData\Local\Programs\antigravity`）  
 > **对应 Patcher 基线**：`AvenCores-open-antigravity-patcher` v1.3.9（`HEAD 8d4f941`，已合入上游 PR #12）  
-> **分析方式**：纯只读静态分析（PE 节表、Go `pclntab`、`.rdata` Protobuf 描述符、`app.asar` 解包），未修改安装目录或运行中进程。
+> **分析方式**：纯只读静态分析（PE 节表、Go `pclntab`、`.rdata` Protobuf 描述符、`app.asar` 解包），未修改安装目录或运行中进程。  
+> **2026-12-15 更新**：新增 [第 7 节 2.41.1 适配记录](#7-新版本适配记录24112026-12-15)（Gate 1 栈偏移漂移、Gate 2 扩至 25 处、Authenticode 签名状态变化及 `patcher-core` 适配结果）。
 
 ---
 
@@ -217,3 +218,111 @@ flowchart TD
 - **服务端限制不变**：本仓库的补丁机制仅处理客户端侧门控；若服务端接口基于出口 IP 直接拒绝，仍需要受支持地区的网络出口。
 - **未覆盖的其他失败分支**：`AuthResult.failure_details` 中的 `verification_required`、`tos_violation`、`general_error`、`project_required`，以及 `EnterpriseAuthValidator` / `InternalAuthValidator` 均不在现有补丁覆盖范围内。
 - **自动更新覆盖**：`resources/app-update.yml` 启用的自动更新会在升级时替换 `language_server.exe`，升级后需重新执行 patcher。
+
+---
+
+## 7. 新版本适配记录：2.41.1（2026-12-15）
+
+> **采样日期**：2026-12-15  
+> **目标样本**：Windows x64 `Antigravity APP 2.41.1`（本机 `%LOCALAPPDATA%\Programs\antigravity`）  
+> **对应 Patcher 基线**：本仓库 `patcher-core`（`MANAGER_AUTH_X64_SIG` / `MANAGER_AUTH_X64_PATCHED` 放宽 disp32 通配）
+
+### 7.1 版本与组件基线
+
+| 组件 | 相对路径（安装目录下） | 大小 | 版本 / 构建特征 | Authenticode 签名 |
+| --- | --- | ---: | --- | --- |
+| Electron 壳主程序 | `Antigravity.exe` | 246,746,776 B | FileVersion `2.41.1` | `NotSigned` |
+| Electron 版本文件 | `version` | 6 B | `44.9.1` | — |
+| Electron 应用包 | `resources/app.asar` | 7,675,748 B | `package.json` `version: "2.41.1"`，入口 `dist/main.js` | — |
+| Go 核心后端 | `resources/bin/language_server.exe` | 239,346,328 B | PE64 x86-64，Go `go1.28-20261207-RC00 cl/1038649476 +747bcf6f41`（`X:boringcrypto,nogolistexportnewformat,noruntimecgopurego`） | **已签名**（`SecurityDir` 非空） |
+| 自动更新配置 | `resources/app-update.yml` | 144 B | `provider: generic`，`antigravity-hub-auto-updater` | — |
+
+与 2.37.0 的关键差异：
+- `language_server.exe` 体积由 215,160,320 B 增至 **239,346,328 B**（+24,186,008 B），Go 工具链由 1.26 升至 **1.28 RC**。
+- 2.37.0 的 Windows 后端为 `NotSigned`，2.41.1 起附带 **Authenticode 签名**（`ag-patcher status` 输出 `had_authenticode=true`，打补丁后会提示原签名失效）。
+
+### 7.2 `language_server.exe` 二进制布局（PE64，2.41.1）
+
+`ImageBase = 0x140000000`，关键节：
+
+| 节名 | 文件偏移范围 (`raw`) | 原始大小 | RVA | VA | 权限 |
+| --- | --- | ---: | --- | --- | --- |
+| `.text` | `0x00000600 .. 0x04818200` | `0x04817c00` | `0x00001000` | `0x140001000` | `XR` |
+| `.rdata` | `0x04818200 .. 0x0bdac400` | `0x07594200` | `0x04819000` | `0x144819000` | `R` |
+| `.data` | `0x0bdac400 .. 0x0ddefc00` | `0x02043800` | `0x0bdae000` | `0x14bdae000` | `RW` |
+| `.pdata` | `0x0ddefc00 .. 0x0e1f2000` | `0x00402400` | `0x0de96000` | `0x14de96000` | `R` |
+| `protodes` | `0x0e1f8600 .. 0x0e203c00` | `0x0000b600` | `0x0e2a5000` | `0x14e2a5000` | `R` |
+| `.reloc` | `0x0e203c00 .. 0x0e43fa00` | `0x0023be00` | `0x0e2b1000` | `0x14e2b1000` | `R` |
+
+地址换算（`.text` 与 `.rdata` 均满足）：
+- `file_off = 0x600 + entryoff`（`entryoff` 为 `pclntab` 的 `text_rel`），`VA = 0x140001000 + entryoff = file_off + 0x140000a00`。
+
+Go `pclntab`（Go 1.20+ 格式，magic `0xfffffff1`）：
+- 文件偏移 **`0x05990880`**；`nfunc = 258,488`，`nfiles = 6,915`，`funcnameOffset = 0x48`，`cuOffset = 0x1cab048`，`filetabOffset = 0x1d4fa10`，`pctabOffset = 0x1dbdba0`，`pclnOffset = 0x29e6570`。
+- `functab` 位于 `H + pclnOffset`，每项 `(entryoff: u32, funcoff: u32)`；`_func` 位于 `H + pclnOffset + funcoff`，`nameOff` 位于 `_func + 4`，函数名在 `H + funcnameOffset + nameOff` 的 NUL 结尾字符串。
+
+2.41.1 关键业务函数（`file` 偏移）：
+
+| 函数全名（省略 `google3/third_party/jetski/language_server/` 前缀） | entryoff | file 范围 | 大小 |
+| --- | --- | --- | ---: |
+| `auth_client/authclient.(*PersonalAuthValidator).Validate` | `0x245f840` | `0x245fe40 .. 0x2460080` | 576 B |
+| `auth_client/authclient.(*InternalAuthValidator).Validate` | `0x245f680` | `0x245fc80 .. 0x245fe40` | 448 B |
+| `auth_client/authclient.(*EnterpriseAuthValidator).Validate` | `0x245fb80` | `0x2460180 .. 0x2460aa0` | 2,336 B |
+| `auth_client/authclient.ValidateAndOnboardAccount` | `0x24604a0` | `0x2460aa0 .. 0x2460e60` | 960 B |
+| `auth_client/authclient.(*AuthClient).GetAuthStatus` | `0x24393c0` | `0x24399c0 .. 0x2439e40` | 1,152 B |
+| `code_assist_client/codeassistclient.(*CodeAssistClient).fetchLoadCodeAssistResponse` | `0x23fe460` | `0x23fea60 .. 0x23ffde0` | 4,992 B |
+
+### 7.3 Gate 1 变化与 Patcher 适配
+
+- **命中位置**：`(*PersonalAuthValidator).Validate` 内偏移 `+0xe1`，文件偏移 **`0x245ff21`**（VA `0x142460921`），全文件唯一命中。
+- **2.41.1 原始字节**（18 B）：
+  ```
+  80 78 08 00 74 47 48 8b 94 24 88 00 00 00 48 89 50 60
+  cmp byte ptr [rax+8], 0 ; je +0x47 ; mov rdx, [rsp+0x88] ; mov [rax+0x60], rdx
+  ```
+- **2.37.0 对照**：
+  ```
+  80 78 08 00 74 3b 48 8b 54 24 70 48 89 50 60     ; je +0x3b ; mov rdx, [rsp+0x70]（disp8 形式）
+  80 78 08 00 74 2d 48 8b 94 24 90 00 00 00 48 89 50 60 ; je +0x2d ; mov rdx, [rsp+0x90]（disp32 形式）
+  ```
+- **失配原因**：2.41.1 中 `mov rdx, [rsp+disp32]` 的栈槽由 `[rsp+0x90]` 漂移到 **`[rsp+0x88]`**（编码 `88 00 00 00`），条件跳转偏移由 `0x3b/0x2d` 变为 `0x47`。旧签名第一分支仅接受 disp8（`48 8b 54 24 70`），第二分支硬编码 `90 00 00 00`，因此两者均不命中，`ag-patcher status` 报 `eligibility_state=unknown`。
+- **修复字节（等长 6 B）**：
+  ```
+  c6 40 08 01 90 90   ; mov byte ptr [rax+8], 1 ; nop ; nop
+  ```
+  补丁后紧接原后继指令 `48 8b 94 24 88 00 00 00 48 89 50 60`（`mov rdx,[rsp+0x88]; mov [rax+0x60],rdx`），随后是 `mov rdx,[rsp+0x90]; mov [rax+0x68],rdx`。
+- **`patcher-core` 适配**（`crates/patcher-core/src/gates.rs`）：将 `MANAGER_AUTH_X64_SIG` 与 `MANAGER_AUTH_X64_PATCHED` 的 disp32 分支放宽为：
+  ```rust
+  const MANAGER_AUTH_X64_SIG: &str = r"(?:\x80\x78\x08\x00\x74.\x48\x8b.\x24.\x48\x89.\x60|\x80\x78\x08\x00\x74.\x48\x8b\x94\x24....\x48\x89\x50\x60)";
+  const MANAGER_AUTH_X64_PATCHED: &str = r"(?:\xc6\x40\x08\x01\x90\x90\x48\x8b.\x24.\x48\x89.\x60|\xc6\x40\x08\x01\x90\x90\x48\x8b\x94\x24....\x48\x89\x50\x60)";
+  ```
+  `crates/patcher-core/src/lib.rs` 的 `manager_dual_gate_and_client_gate_roundtrip` 增加 2.41.1 样本（`80 78 08 00 74 47 48 8b 94 24 88 00 00 00 48 89 50 60`）。
+
+### 7.4 Gate 2：`ineligible -> inexigible` 全量 25 处 `.rdata` 审计（2.41.1）
+
+- `b"ineligible"` 共命中 **25 处**（2.37.0 为 23 处），**全部位于 `.rdata`**，`.text` 指令段 0 处；`b"inexigible"` 原版 0 处。
+- 等长替换（10 B → 10 B）后文件大小与全部节偏移不变。
+
+| 类别 | 数量 | 文件偏移 | 说明 |
+| --- | ---: | --- | --- |
+| A. `AuthResult.ineligible` | 3 | `0x052013eb`, `0x05201427`, `0x0af3749f` | Protobuf `name`/`json_name` 与 Go struct tag（`bytes,3,opt,name=ineligible,proto3,oneof`） |
+| B. `LoadCodeAssistResponse.ineligible_tiers` | 5 | `0x04db9eaf`, `0x04db9efe`, `0x0b182cf4`, `0x0b182d0a`, `0x0b182d28` | 描述符 `ineligible_tiers` / `ineligibleTiers` 与 struct tag |
+| C. 独立字符串常量 | 3 | `0x04890719`, `0x048aabdd`, `0x04944c76` | 字符串池 `"ineligible"`、日志 `"ineligible:"`、`account_ineligible` |
+| D. CCPA 遥测键名 | 3 | `0x0499fe5e`, `0x049daa9a`, `0x049fd73a` | `ccpa_ineligible_tier_id` / `_reason_code` / `_reason_message` |
+| E. `QuotaSummary` 与函数符号名 | 11 | `0x04c08688`, `0x04c086ea`, `0x04c4c959`, `0x04c4c9c2`, `0x06ba0a2a`, `0x0b6e01be`, `0x0b6e01d5`, `0x0b6e0240`, `0x0b702521`, `0x0b702538`, `0x0b7025aa` | `v1main`/`v1internal` 两套 `QuotaSummary` 的 `ineligible_reason`/`ineligibleReason` 描述符与 tag（10 处）及 `pclntab` 函数名 `codeassistclient.ineligibleReasonsMatch`（`0x06ba0a2a`） |
+
+> 相对 2.37.0 新增的 2 处均在类别 C（字符串常量）：`ineligible:`（`0x048aabdd`）与 `account_ineligible`（`0x04944c76`）；A/B/D/E 四类数量与归属结构不变，均仍为 `.rdata` 中的只读字符串，全局等长替换策略继续适用。
+
+### 7.5 实机打补丁与验证（2026-12-15）
+
+```text
+> ag-patcher patch --target app
+[OK] patch Antigravity APP (C:\Users\Administrator\AppData\Local\Programs\antigravity\resources\bin\language_server.exe)
+     -> changed=true, applied=["hasValidAuth=true (x64) @ 0x245ff21", "ineligible->inexigible (25x)"]
+[!] Original Windows Authenticode signature invalidated; keep .agybak to restore if Smart App Control is enforced.
+```
+
+- 备份：`resources/bin/language_server.exe.agybak`（239,346,328 B，原版 25 处 `ineligible` 保持不变）。
+- 校验：补丁后 `ineligible` 0 处、`inexigible` 25 处；与原版相比仅 **30 字节**不同（Gate 1 的 5 字节 + 25 处字符串各 1 字节：`l` → `x`），文件大小不变。
+- 状态：`ag-patcher status --target app` → `eligibility_state: patched`、`backup_exists: true`、`orchestrator_state: unpatched`（本次仅处理资格解限）。
+- 回归：`cargo test -p patcher-core` 全部通过；重建 release workspace 并刷新 `dist/AgDeck`。

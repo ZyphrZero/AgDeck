@@ -273,6 +273,15 @@ pub fn resolve_multi_all(
         match node.resolve_all(data) {
             Ok(mut found) => matches.append(&mut found),
             Err(e @ PatchError::GateNotFound(_)) => last_err = Some(e),
+            // Version-specific AtomicGroups can share a patched byte pattern across releases
+            // (e.g. the dedup-bypass nop fix is identical in 1.5.22 and 1.5.31+). A group that
+            // only partially matches is treated as "not this version" while other groups are
+            // still probed; the error is surfaced if no group resolves at all.
+            Err(e @ PatchError::UnsupportedFormat(_))
+                if matches!(node, GateNode::AtomicGroup { .. }) =>
+            {
+                last_err = Some(e);
+            }
             Err(e) => return Err(e),
         }
     }

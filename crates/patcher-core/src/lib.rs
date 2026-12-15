@@ -21,9 +21,10 @@ pub use targets::{
 mod tests {
     use super::*;
     use crate::targets::{
-        apply_client_gate, extension_js_state, ide_main_js_state, inspect_agy_bytes,
-        inspect_manager_bytes, transform_agy_eligibility, transform_agy_orchestrator,
-        transform_extension_js, transform_ide_main_js, transform_manager_eligibility,
+        agy_orchestrator_state, apply_client_gate, extension_js_state, ide_main_js_state,
+        inspect_agy_bytes, inspect_manager_bytes, transform_agy_eligibility,
+        transform_agy_orchestrator, transform_extension_js, transform_ide_main_js,
+        transform_manager_eligibility,
     };
     use crate::zip_patch::{apply_renderer_role_patch, renderer_role_state};
     use flate2::Compression;
@@ -89,9 +90,11 @@ mod tests {
 
     #[test]
     fn manager_dual_gate_and_client_gate_roundtrip() {
-        let manager_gates: [&[u8]; 2] = [
+        let manager_gates: [&[u8]; 3] = [
             b"\x80\x78\x08\x00\x74\x3b\x48\x8b\x54\x24\x70\x48\x89\x50\x60",
             b"\x80\x78\x08\x00\x74\x2d\x48\x8b\x94\x24\x90\x00\x00\x00\x48\x89\x50\x60",
+            // 2.41.1: disp32 moved from [rsp+0x90] to [rsp+0x88]
+            b"\x80\x78\x08\x00\x74\x47\x48\x8b\x94\x24\x88\x00\x00\x00\x48\x89\x50\x60",
         ];
 
         for manager_gate in manager_gates {
@@ -251,6 +254,40 @@ mod tests {
         assert!(ok);
         assert_eq!(spans.len(), 3);
         assert_eq!(renderer_role_state(&copy).unwrap(), GateState::Patched);
+    }
+
+    #[test]
+    fn cli_x64_v1531_orchestrator_gates_roundtrip() {
+        let mut bin = vec![0x00u8; 64];
+        // CLI_ORCH_HEAD_X64_V1531
+        bin.extend_from_slice(
+            b"\x48\x89\xda\x31\xff\xeb\x07\x48\x83\xc3\x10\x48\xff\xc7\x48\x39\xf9\x0f\x8e\x4f\x06\x00\x00\x48\x89\xbc\x24\x78\x01\x00\x00",
+        );
+        bin.extend_from_slice(&[0u8; 16]);
+        // CLI_ORCH_SEEN_X64_V1531
+        bin.extend_from_slice(
+            b"\x49\xc7\xc3\xff\xff\xff\xff\x4d\x85\xdb\x41\x0f\x9d\xc3\x45\x84\xdb\x0f\x85\xc0\xfe\xff\xff\x4c\x8b\x18\x4c\x8b\x60\x08",
+        );
+        bin.extend_from_slice(&[0u8; 16]);
+        // CLI_ORCH_CMP_X64_V1531
+        bin.extend_from_slice(
+            b"\x48\x8b\x94\x24\x70\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x50\x02\x00\x00\x90\xe8\xdb\x35\x29\xfb\x84\xc0\x0f\x84\x95\xfd\xff\xff\x48\x8b\x8c\x24\xa8\x02\x00\x00",
+        );
+        bin.extend_from_slice(&[0u8; 32]);
+
+        assert_eq!(agy_orchestrator_state(&bin), GateState::Unpatched);
+        let (patched, prev, applied) = transform_agy_orchestrator(&bin).unwrap();
+        assert_eq!(prev, GateState::Unpatched);
+        assert_eq!(applied.len(), 3);
+        assert_eq!(patched.len(), bin.len());
+        assert_eq!(agy_orchestrator_state(&patched), GateState::Patched);
+        assert!(patched.windows(4).any(|w| w == b"\x6a\x02\x59\x90"));
+        assert!(patched.windows(6).any(|w| w == b"\x0f\x1f\x44\x00\x00\x90"));
+        assert!(
+            patched
+                .windows(8)
+                .any(|w| w == b"\x3a\x85\xf0\xfe\xff\xff\x74\xa6")
+        );
     }
 
     #[test]
