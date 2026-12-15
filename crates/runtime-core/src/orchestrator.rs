@@ -827,6 +827,8 @@ pub fn switch_account_fail_closed(
         write_files: opts.write_files,
         write_vscdb: opts.write_vscdb && !is_cli_target,
         write_device: opts.write_device && !is_cli_target,
+        disable_telemetry: config.targets.disable_telemetry,
+        turbo_auto_confirm: Some(config.targets.turbo_auto_confirm),
         target_scope,
     };
 

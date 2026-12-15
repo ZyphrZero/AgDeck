@@ -387,11 +387,13 @@ pub enum LaunchItem {
     ShortcutIdeCreate,
     ShortcutIdeRemove,
     ToggleHttp1,
+    ToggleTelemetry,
+    ToggleTurbo,
     SyncPowertools,
 }
 
 impl LaunchItem {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::LaunchApp,
         Self::LaunchAppMonitor,
         Self::LaunchIde,
@@ -401,6 +403,8 @@ impl LaunchItem {
         Self::ShortcutIdeCreate,
         Self::ShortcutIdeRemove,
         Self::ToggleHttp1,
+        Self::ToggleTelemetry,
+        Self::ToggleTurbo,
         Self::SyncPowertools,
     ];
 
@@ -415,6 +419,8 @@ impl LaunchItem {
             Self::ShortcutIdeCreate => "launch.shortcut.ide",
             Self::ShortcutIdeRemove => "launch.shortcut.ide_rm",
             Self::ToggleHttp1 => "launch.http1",
+            Self::ToggleTelemetry => "launch.telemetry",
+            Self::ToggleTurbo => "launch.turbo",
             Self::SyncPowertools => "launch.powertools",
         }
     }
@@ -748,6 +754,16 @@ pub fn builtin_commands() -> Vec<PaletteCommand> {
             section: Section::Launch,
         },
         PaletteCommand {
+            id: "launch.telemetry",
+            label_key: "action.launch.toggle_telemetry",
+            section: Section::Launch,
+        },
+        PaletteCommand {
+            id: "launch.turbo",
+            label_key: "action.launch.toggle_turbo",
+            section: Section::Launch,
+        },
+        PaletteCommand {
             id: "launch.powertools",
             label_key: "action.launch.sync_powertools",
             section: Section::Launch,
@@ -891,7 +907,7 @@ impl TuiState {
         let proxy_url = format!("http://127.0.0.1:{}", live_proxy.client.mixed_port);
         let powertools = Some(runtime_core::inspect_powertools_proxy(
             &proxy_url,
-            runtime_core::BYPASS_CSV,
+            runtime_core::effective_bypass_csv(config.proxy.bypass_telemetry),
             config.targets.force_http1,
         ));
         let tray_status = runtime_core::inspect_tray_status(&paths);

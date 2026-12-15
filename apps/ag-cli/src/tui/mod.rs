@@ -670,7 +670,7 @@ fn request_status_refresh(
             let proxy_url = format!("http://127.0.0.1:{}", snap.client.mixed_port);
             let powertools = runtime_core::inspect_powertools_proxy(
                 &proxy_url,
-                runtime_core::BYPASS_CSV,
+                runtime_core::effective_bypass_csv(cfg.proxy.bypass_telemetry),
                 cfg.targets.force_http1,
             );
             let tray_status = inspect_tray_status(&paths);
@@ -1854,7 +1854,9 @@ fn handle_key(
             open_full_logs(st);
             return;
         }
-        (_, KeyCode::Char('y')) | (_, KeyCode::Char('Y')) => {
+        (_, KeyCode::Char('y')) | (_, KeyCode::Char('Y'))
+            if st.logs_expanded || st.section != Section::Accounts =>
+        {
             let joined = st.logs.join("\n");
             if copy_clipboard_best_effort(&joined) {
                 st.status_banner = "[OK] Copied logs to clipboard".into();
@@ -3631,20 +3633,93 @@ fn dispatch_command(
             }
             return;
         }
-        "account.switch_offline" => {
+        "account.switch" | "account.switch_cli" | "account.switch_offline" => {
             if let Some(a) = st.selected_account_record() {
+                let alias_note = a
+                    .alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        if is_zh {
+                            format!("（{s}）")
+                        } else {
+                            format!(" ({s})")
+                        }
+                    })
+                    .unwrap_or_default();
+                let exit_note = a
+                    .bound_exit_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|eid| {
+                        let disp = st
+                            .config
+                            .find_exit(eid)
+                            .map(|e| format!("{} ({})", e.name, e.id))
+                            .unwrap_or_else(|| eid.to_string());
+                        if is_zh {
+                            format!("\n绑定专属出口：{disp}")
+                        } else {
+                            format!("\nBound exit: {disp}")
+                        }
+                    })
+                    .unwrap_or_default();
+                let detail = match cmd_id {
+                    "account.switch_cli" => {
+                        if is_zh {
+                            format!(
+                                "确认将 agy CLI 切换到账号 #{}{} {}{}？\n将更新系统凭据库与 ~/.gemini/antigravity-cli 令牌（不重启桌面 APP / IDE）。",
+                                a.index, alias_note, a.email, exit_note
+                            )
+                        } else {
+                            format!(
+                                "Switch agy CLI account to #{}{} {}{}?\nUpdates OS keyring and ~/.gemini/antigravity-cli token without restarting desktop APP / IDE.",
+                                a.index, alias_note, a.email, exit_note
+                            )
+                        }
+                    }
+                    "account.switch_offline" => {
+                        if is_zh {
+                            format!(
+                                "确认跳过联网 Token 刷新，直接使用本地缓存令牌离线切换到 #{}{} {}{}？\n（仅建议在临时网络波动无法连接 Google OAuth 时使用）",
+                                a.index, alias_note, a.email, exit_note
+                            )
+                        } else {
+                            format!(
+                                "Skip online token refresh and switch offline using cached tokens to #{}{} {}{}?",
+                                a.index, alias_note, a.email, exit_note
+                            )
+                        }
+                    }
+                    _ => {
+                        let mode_hint = if st.config.targets.hot_switch_kill_ls_only {
+                            if is_zh {
+                                "期间将同步全端凭据并热重启语言服务（必要时重启客户端）。"
+                            } else {
+                                "Syncs credentials and hot-restarts language_server (or relaunches client if needed)."
+                            }
+                        } else if is_zh {
+                            "期间将关闭并重新启动客户端以应用新账号凭据与设备指纹。"
+                        } else {
+                            "Closes and relaunches the client to apply credentials and device fingerprint."
+                        };
+                        if is_zh {
+                            format!(
+                                "确认切换到账号 #{}{} {}{}？\n{mode_hint}",
+                                a.index, alias_note, a.email, exit_note
+                            )
+                        } else {
+                            format!(
+                                "Switch active account to #{}{} {}{}?\n{mode_hint}",
+                                a.index, alias_note, a.email, exit_note
+                            )
+                        }
+                    }
+                };
                 st.overlay = Overlay::Confirm {
-                    detail: if is_zh {
-                        format!(
-                            "确认跳过联网 Token 刷新，直接使用本地缓存令牌离线切换到 #{} {}？\n（仅建议在临时网络波动无法连接 Google OAuth 时使用）",
-                            a.index, a.email
-                        )
-                    } else {
-                        format!(
-                            "Skip online token refresh and switch offline using cached tokens to #{} {}?",
-                            a.index, a.email
-                        )
-                    },
+                    detail,
                     cmd_id: cmd_id.to_string(),
                 };
             } else {
@@ -3861,6 +3936,91 @@ fn execute_confirmed_command(
                     let msg = format!(
                         "[OK] {} -> {state_str}",
                         st.i18n.text("action.launch.toggle_http1")
+                    );
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
+        "launch.telemetry" => {
+            let route_on = st.live_proxy.client.route_state == proxy_core::RouteState::On;
+            match update_config_locked(st, |cfg| {
+                let next = !(cfg.targets.disable_telemetry && cfg.proxy.bypass_telemetry);
+                cfg.targets.disable_telemetry = next;
+                cfg.proxy.bypass_telemetry = next;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let enabled =
+                        st.config.targets.disable_telemetry && st.config.proxy.bypass_telemetry;
+                    if enabled {
+                        let app_p =
+                            find_antigravity_app_exe(&st.config.targets.antigravity_app_exe);
+                        let ide_p =
+                            find_antigravity_ide_exe(&st.config.targets.antigravity_ide_exe);
+                        let _ = account_core::sync_client_telemetry_opt_out(
+                            account_core::CredentialTargetScope::All,
+                            app_p.as_deref(),
+                            ide_p.as_deref(),
+                            None,
+                        );
+                    }
+                    let proxy_url = format!("http://127.0.0.1:{}", st.live_proxy.client.mixed_port);
+                    st.powertools = Some(runtime_core::inspect_powertools_proxy(
+                        &proxy_url,
+                        runtime_core::effective_bypass_csv(st.config.proxy.bypass_telemetry),
+                        st.config.targets.force_http1,
+                    ));
+                    let state_str = if enabled {
+                        st.i18n.text("common.enabled")
+                    } else {
+                        st.i18n.text("common.disabled")
+                    };
+                    let msg = format!(
+                        "[OK] {} -> {state_str}",
+                        st.i18n.text("action.launch.toggle_telemetry")
+                    );
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                    if route_on && st.config.active_exit().is_some_and(|e| e.is_configured()) {
+                        execute_confirmed_command(st, "exit.rules", tx, poll_inflight);
+                    }
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
+        "launch.turbo" => {
+            match update_config_locked(st, |cfg| {
+                cfg.targets.turbo_auto_confirm = !cfg.targets.turbo_auto_confirm;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    let enabled = st.config.targets.turbo_auto_confirm;
+                    let rep = account_core::sync_client_turbo_mode(
+                        account_core::CredentialTargetScope::All,
+                        enabled,
+                        None,
+                    );
+                    for w in rep.warnings {
+                        st.push_log(format!("[WARN] {w}"));
+                    }
+                    let state_str = if enabled {
+                        st.i18n.text("common.enabled")
+                    } else {
+                        st.i18n.text("common.disabled")
+                    };
+                    let msg = format!(
+                        "[OK] {} -> {state_str}",
+                        st.i18n.text("action.launch.toggle_turbo")
                     );
                     st.push_log(msg.clone());
                     st.status_banner = msg;
@@ -4808,7 +4968,7 @@ fn execute_confirmed_command(
                     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
                     match sync_powertools_proxy(
                         &proxy_url,
-                        runtime_core::BYPASS_CSV,
+                        runtime_core::effective_bypass_csv(cfg_snapshot.proxy.bypass_telemetry),
                         cfg_snapshot.targets.force_http1,
                     ) {
                         Ok(p) => {
@@ -5936,5 +6096,164 @@ mod tests {
         // Selecting Mode B switches cleanly back to FailClosed.
         dispatch_command(&mut st, "exit.mode.fail_closed", &tx, &inflight);
         assert_eq!(st.config.proxy.mode, ProxyMode::FailClosed);
+    }
+
+    #[test]
+    fn account_switch_commands_require_confirmation_before_executing() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let mut cfg = AppConfig::default();
+        cfg.upsert_exit(ExitProfile::default_socks5("us-home", "US Home"));
+        let sec = SecretStore::default();
+        let i18n = I18n::load(Some("zh-CN")).unwrap();
+        let mut st = TuiState::load(paths, None, cfg, sec, i18n, Some("obsidian"), Some("bento"));
+        st.accounts.accounts.push(app_core::AccountRecord {
+            index: 1,
+            email: "switch-guard@gmail.com".into(),
+            alias: Some("主力号".into()),
+            bound_exit_id: Some("us-home".into()),
+            refresh_token: Some("1//rt".into()),
+            access_token: "ya29.at".into(),
+            expires_at_ms: 1_900_000_000_000,
+            id_token: None,
+            client_kind: app_core::OAuthClientKind::Personal,
+            oauth_client_key: None,
+            is_gcp_tos: false,
+            project_id: None,
+            device_profile: None,
+            device_history: Vec::new(),
+            created_at: "2026-12-15T00:00:00Z".into(),
+            last_used_at: None,
+        });
+        st.set_section(Section::Accounts);
+        st.sel_account = 0;
+
+        let (tx, _rx) = mpsc::channel();
+        let inflight = Arc::new(AtomicBool::new(false));
+
+        // 1. Pressing Enter on a selected account row must open Overlay::Confirm instead of switching immediately.
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(!st.busy, "switch must not execute before confirmation");
+        match &st.overlay {
+            Overlay::Confirm { detail, cmd_id } => {
+                assert_eq!(cmd_id, "account.switch");
+                assert!(detail.contains("#1"));
+                assert!(detail.contains("主力号"));
+                assert!(detail.contains("switch-guard@gmail.com"));
+                assert!(detail.contains("US Home"));
+            }
+            other => panic!("expected Overlay::Confirm, got {other:?}"),
+        }
+
+        // Render confirm modal and verify prompt & [Y / Enter] / [N / Esc] controls are visible.
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let rendered = {
+            use unicode_width::UnicodeWidthStr;
+            let buf = term.backend().buffer();
+            (0..34u16)
+                .map(|y| {
+                    let mut line = String::new();
+                    let mut x = 0u16;
+                    while x < 120 {
+                        let sym = buf[(x, y)].symbol();
+                        line.push_str(sym);
+                        x += (UnicodeWidthStr::width(sym) as u16).max(1);
+                    }
+                    line
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(rendered.contains("switch-guard@gmail.com"));
+        assert!(rendered.contains("[Y / Enter]"));
+        assert!(rendered.contains("[N / Esc]"));
+
+        // Pressing 'n' cancels cleanly without launching background switch.
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::None));
+        assert!(!st.busy);
+        assert_eq!(st.status_banner, "已取消操作");
+
+        // 2. Clicking an already-selected account row in the list also opens Overlay::Confirm rather than switching directly.
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let row_rect = st
+            .click_regions
+            .iter()
+            .find(|cr| matches!(cr.action, HitAction::SelectItem(0)))
+            .expect("account row hitbox")
+            .rect;
+        handle_mouse(
+            &mut st,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: row_rect.x + 1,
+                row: row_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &inflight,
+        );
+        assert!(!st.busy);
+        assert!(matches!(
+            st.overlay,
+            Overlay::Confirm { ref cmd_id, .. } if cmd_id == "account.switch"
+        ));
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+        let cancel_rect = st
+            .click_regions
+            .iter()
+            .find(|cr| matches!(cr.action, HitAction::ConfirmNo))
+            .expect("confirm cancel button hitbox")
+            .rect;
+        handle_mouse(
+            &mut st,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: cancel_rect.x + 1,
+                row: cancel_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+            &inflight,
+        );
+        assert!(matches!(st.overlay, Overlay::None));
+        assert!(!st.busy);
+
+        // 3. Hotkey 'Y' (switch agy CLI) and 'X' (offline switch) also open Overlay::Confirm.
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT),
+            &tx,
+            &inflight,
+        );
+        assert!(!st.busy);
+        assert!(matches!(
+            st.overlay,
+            Overlay::Confirm { ref cmd_id, .. } if cmd_id == "account.switch_cli"
+        ));
+        st.overlay = Overlay::None;
+
+        handle_key(
+            &mut st,
+            KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT),
+            &tx,
+            &inflight,
+        );
+        assert!(!st.busy);
+        assert!(matches!(
+            st.overlay,
+            Overlay::Confirm { ref cmd_id, .. } if cmd_id == "account.switch_offline"
+        ));
     }
 }

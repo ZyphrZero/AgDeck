@@ -160,6 +160,15 @@ pub struct ConfigSetArgs {
     /// Force HTTP/1.1 (GODEBUG=http2client=0) on launch
     #[arg(long)]
     pub force_http1: Option<bool>,
+    /// Disable Antigravity telemetry locally and bypass proxy for play.googleapis.com (also updates --bypass-telemetry unless specified separately)
+    #[arg(long)]
+    pub disable_telemetry: Option<bool>,
+    /// Route unavoidable play.googleapis.com Clearcut telemetry via DIRECT / NO_PROXY so logs do not consume tunnel traffic
+    #[arg(long)]
+    pub bypass_telemetry: Option<bool>,
+    /// Official Turbo auto-confirmation preset (`always-proceed` + non-Auto Default mode for agy CLI; `AGENT_PERMISSION_PRESET_TURBO` for APP/IDE)
+    #[arg(long)]
+    pub turbo_auto_confirm: Option<bool>,
     /// Hot-switch mode: kill language_server.exe only when exit is unchanged
     #[arg(long)]
     pub hot_switch: Option<bool>,

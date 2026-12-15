@@ -19,10 +19,16 @@ const LOCAL_PORT = 17891;       // ssh 模式的本机监听端口
 const PIN_GOOGLE = true;
 const PIN_CLAUDE = true;
 const PIN_CHATGPT = true;
-const PIN_SHARED_SAAS = true;   // Claude / ChatGPT 内嵌的共享第三方遥测/客服/搜索域名
+const PIN_SHARED_SAAS = false;  // Claude / ChatGPT 内嵌的共享第三方遥测/客服/搜索域名（默认关闭）
+const BYPASS_TELEMETRY = true;  // Antigravity / Google Clearcut 遥测（play.googleapis.com）强制直连，不消耗通道流量
 
 const NODE = "LA-EXIT";
 const GROUP = "LA-VPS-ONLY";
+
+// ---- Antigravity / Google Clearcut 遥测直连绕过（防止上下文与日志上报消耗专属出口流量） ----
+const TELEMETRY_DIRECT_RULES = [
+  "DOMAIN,play.googleapis.com,DIRECT",
+];
 
 // ---- 出口 IP 探针（任一服务勾选时即走专属出口，确保状态与 ipforai 体检反映真实出口 IP） ----
 const PROBE_SELECTORS = [
@@ -194,6 +200,9 @@ function main(config, profileName) {
 
   const directRules = buildDirectRules(isSocks);
   const rules = [...directRules];
+  if (BYPASS_TELEMETRY) {
+    rules.push(...TELEMETRY_DIRECT_RULES);
+  }
 
   const toUdpReject = (selector) => {
     if (selector.startsWith("AND,((") && selector.endsWith("))")) {
@@ -257,10 +266,12 @@ function main(config, profileName) {
     ),
   ]);
   const directSet = new Set(directRules);
+  const telemetryDirectSet = new Set(TELEMETRY_DIRECT_RULES);
 
   const isManagedRule = (r) => {
     if (typeof r !== "string") return false;
     if (directSet.has(r)) return true;
+    if (telemetryDirectSet.has(r)) return true;
     if (r.endsWith("," + GROUP) || r.indexOf("," + GROUP + ",") !== -1) return true;
     if (managedUdpSet.has(r)) return true;
     if (/^AND,\(\(PROCESS-NAME,ssh\.exe\),\(DST-PORT,\d+\)\),DIRECT$/.test(r)) return true;

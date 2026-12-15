@@ -456,6 +456,9 @@ mod tests {
         assert!(rendered.contains("const EXIT_USER = \"u\\\"quote\";"));
         assert!(rendered.contains("const EXIT_PASS = \"p\\\\ass\\\"1\";"));
         assert!(rendered.contains("const PIN_CLAUDE = false;"));
+        assert!(rendered.contains("const PIN_SHARED_SAAS = false;"));
+        assert!(rendered.contains("const BYPASS_TELEMETRY = true;"));
+        assert!(rendered.contains("DOMAIN,play.googleapis.com,DIRECT"));
         assert!(rendered.contains("function __laRunPrevGlobalScript("));
         assert!(is_verge_script_managed(&rendered));
         assert!(!is_verge_script_default(prev));
@@ -476,6 +479,7 @@ proxy-groups:
   - { name: LA-VPS-ONLY, type: select, proxies: [LA-EXIT] }
 rules:
   - IP-CIDR,198.51.100.1/32,DIRECT,no-resolve
+  - DOMAIN,play.googleapis.com,DIRECT
   - DOMAIN,custom-hijack.example,DIRECT
   - AND,((NETWORK,UDP),(DOMAIN-SUFFIX,antigravity.google)),REJECT
   - DOMAIN-SUFFIX,antigravity.google,LA-VPS-ONLY

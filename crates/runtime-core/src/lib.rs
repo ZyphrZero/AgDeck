@@ -15,9 +15,11 @@ pub mod wsl_sync;
 pub use discovery::{find_agy_cli_exe, find_antigravity_app_exe, find_antigravity_ide_exe};
 pub use error::{Result, RuntimeError};
 pub use launcher::{
-    BYPASS_CHROMIUM, BYPASS_CSV, LaunchOptions, LaunchPlan, LaunchReport, LaunchTarget,
-    build_clean_env, build_launch_plan, format_shell_proxy_env, format_shell_proxy_env_strict,
-    launch_gui_target, run_agy_with_proxy, verify_fail_closed_gate,
+    BYPASS_CHROMIUM, BYPASS_CHROMIUM_NO_TELEMETRY, BYPASS_CSV, BYPASS_CSV_NO_TELEMETRY,
+    LaunchOptions, LaunchPlan, LaunchReport, LaunchTarget, augment_agy_cli_args, build_clean_env,
+    build_launch_plan, effective_bypass_chromium, effective_bypass_csv, format_shell_proxy_env,
+    format_shell_proxy_env_strict, format_shell_proxy_env_with_options, launch_gui_target,
+    run_agy_with_proxy, verify_fail_closed_gate,
 };
 pub use oauth_discovery::{
     DiscoveredOAuthClients, discover_local_antigravity_oauth_clients,
@@ -92,9 +94,37 @@ mod tests {
         let pwsh = format_shell_proxy_env("pwsh", 7897, true);
         assert!(pwsh.contains("$env:HTTPS_PROXY = 'http://127.0.0.1:7897'"));
         assert!(pwsh.contains("$env:GODEBUG = 'http2client=0'"));
-        let bash = format_shell_proxy_env("bash", 7890, false);
+        assert!(pwsh.contains("play.googleapis.com"));
+        assert!(pwsh.contains("$env:OTEL_SDK_DISABLED = 'true'"));
+        let bash = format_shell_proxy_env_with_options("bash", 7890, false, false, false).unwrap();
         assert!(bash.contains("export HTTPS_PROXY='http://127.0.0.1:7890'"));
         assert!(!bash.contains("GODEBUG"));
+        assert!(!bash.contains("play.googleapis.com"));
+        assert!(!bash.contains("OTEL_SDK_DISABLED"));
+    }
+
+    #[test]
+    fn augment_agy_cli_args_injects_flag_only_for_acp_subcommand() {
+        let plain = vec!["-p".to_string(), "hello".to_string()];
+        assert_eq!(augment_agy_cli_args(&plain, true), plain);
+        assert_eq!(augment_agy_cli_args(&[], true), Vec::<String>::new());
+
+        let acp = vec!["acp".to_string(), "--stdio".to_string()];
+        assert_eq!(
+            augment_agy_cli_args(&acp, true),
+            vec![
+                "acp".to_string(),
+                "--disable-telemetry".to_string(),
+                "--stdio".to_string()
+            ]
+        );
+        assert_eq!(augment_agy_cli_args(&acp, false), acp);
+
+        let acp_help = vec!["acp".to_string(), "--help".to_string()];
+        assert_eq!(augment_agy_cli_args(&acp_help, true), acp_help);
+
+        let acp_explicit = vec!["acp".to_string(), "--disable_telemetry=false".to_string()];
+        assert_eq!(augment_agy_cli_args(&acp_explicit, true), acp_explicit);
     }
 
     #[test]

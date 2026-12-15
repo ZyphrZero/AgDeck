@@ -1966,11 +1966,11 @@ fn build_exit_detail_lines<'a>(st: &TuiState, selected: Option<&ExitsItem>) -> V
             p,
             st.i18n.text("action.exit.pin_saas"),
             if is_zh {
-                "把伴随 AI 客户端产生的共享云遥测、Sentry/Statsig 等辅助域名一并锁到专属出口，减少关联指纹漂移。"
+                "默认关闭（避免消耗专属通道流量）。开启后会把伴随 AI 客户端产生的第三方共享遥测（Sentry / Datadog / Intercom 等）一并锁到专属出口。"
             } else {
-                "Pins companion SaaS telemetry & analytics domains to the same exclusive exit."
+                "Disabled by default to save tunnel traffic. Enable to pin companion 3rd-party SaaS telemetry domains to your exclusive exit."
             },
-            "sentry.io / statsig / telemetry",
+            "sentry.io / datadoghq.com / intercom.io",
         ),
         Some(ExitsItem::ClientTypeCycle) => plain_help_lines(
             p,
@@ -2992,6 +2992,16 @@ fn render_launch(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
     } else {
         st.i18n.text("common.disabled")
     };
+    let tel_off = if st.config.targets.disable_telemetry && st.config.proxy.bypass_telemetry {
+        st.i18n.text("common.enabled")
+    } else {
+        st.i18n.text("common.disabled")
+    };
+    let turbo_on = if st.config.targets.turbo_auto_confirm {
+        st.i18n.text("common.enabled")
+    } else {
+        st.i18n.text("common.disabled")
+    };
     let pt_txt = st
         .powertools
         .as_ref()
@@ -3102,6 +3112,16 @@ fn render_launch(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
             LaunchItem::ToggleHttp1 => (
                 st.i18n.text("action.launch.toggle_http1").to_string(),
                 format!("[{h1}]"),
+                false,
+            ),
+            LaunchItem::ToggleTelemetry => (
+                st.i18n.text("action.launch.toggle_telemetry").to_string(),
+                format!("[{tel_off}]"),
+                false,
+            ),
+            LaunchItem::ToggleTurbo => (
+                st.i18n.text("action.launch.toggle_turbo").to_string(),
+                format!("[{turbo_on}]"),
                 false,
             ),
             LaunchItem::SyncPowertools => (
@@ -3278,6 +3298,26 @@ fn build_launch_detail_lines<'a>(st: &TuiState, item: LaunchItem) -> Vec<Line<'a
                 "Keep OFF normally. Enable only if your proxy drops or stalls HTTP/2 connections."
             },
             "GODEBUG=http2client=0",
+        ),
+        LaunchItem::ToggleTelemetry => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.toggle_telemetry"),
+            if is_zh {
+                "默认开启（推荐）：自动关闭客户端本地遥测与 OpenTelemetry，并将无法在顶层关闭的上下文/日志上报域名 play.googleapis.com 强制绕过代理走直连，杜绝遥测消耗你的代理与专属通道流量。"
+            } else {
+                "Enabled by default: disables local client/OTEL telemetry and routes unavoidable play.googleapis.com Clearcut log uploads via DIRECT / NO_PROXY so tunnel traffic is never wasted."
+            },
+            "OTEL_SDK_DISABLED=true | NO_PROXY/DIRECT: play.googleapis.com",
+        ),
+        LaunchItem::ToggleTurbo => plain_help_lines(
+            p,
+            st.i18n.text("action.launch.toggle_turbo"),
+            if is_zh {
+                "默认开启：将 agy CLI 设为 Default + always-proceed，桌面端设为 AGENT_PERMISSION_PRESET_TURBO，实现全工具自动确认并关闭 Auto 模式安全门控（auto_run_safety_gate）；切为关闭时回退至手动确认且不掉回 Auto 模式（注：服务端实验下发的 PolicyGuardian / Sonar 不受本地开关关闭）。"
+            } else {
+                "Enabled by default: sets agy CLI to Default + always-proceed and APP/IDE to AGENT_PERMISSION_PRESET_TURBO (auto-confirming tools while exiting Auto mode's auto_run_safety_gate). Turning OFF reverts to manual request-review without re-entering Auto mode (server-enforced PolicyGuardian/Sonar remains cloud-controlled)."
+            },
+            "CLI: agentMode=\"\" + always-proceed | APP: AGENT_PERMISSION_PRESET_TURBO",
         ),
         LaunchItem::SyncPowertools => plain_help_lines(
             p,

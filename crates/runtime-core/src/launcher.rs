@@ -16,7 +16,25 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const BYPASS_CSV: &str = "localhost,127.0.0.1,::1";
+pub const BYPASS_CSV_NO_TELEMETRY: &str = "localhost,127.0.0.1,::1,play.googleapis.com";
 pub const BYPASS_CHROMIUM: &str = "localhost;127.0.0.1;[::1]";
+pub const BYPASS_CHROMIUM_NO_TELEMETRY: &str = "localhost;127.0.0.1;[::1];play.googleapis.com";
+
+pub fn effective_bypass_csv(bypass_telemetry: bool) -> &'static str {
+    if bypass_telemetry {
+        BYPASS_CSV_NO_TELEMETRY
+    } else {
+        BYPASS_CSV
+    }
+}
+
+pub fn effective_bypass_chromium(bypass_telemetry: bool) -> &'static str {
+    if bypass_telemetry {
+        BYPASS_CHROMIUM_NO_TELEMETRY
+    } else {
+        BYPASS_CHROMIUM
+    }
+}
 
 const SCRUB_EXACT: &[&str] = &[
     "ELECTRON_RUN_AS_NODE",
@@ -301,14 +319,22 @@ pub fn build_launch_plan(
     let proxy_url = format!("http://127.0.0.1:{mixed_port}");
     let chromium_proxy = proxy_url.replace("socks5h://", "socks5://");
     let force_http1 = config.targets.force_http1;
+    let bypass_csv = effective_bypass_csv(config.proxy.bypass_telemetry);
+    let bypass_chromium = effective_bypass_chromium(config.proxy.bypass_telemetry);
 
     let mut env_overrides = BTreeMap::new();
     env_overrides.insert("HTTP_PROXY".into(), proxy_url.clone());
     env_overrides.insert("HTTPS_PROXY".into(), proxy_url.clone());
     env_overrides.insert("ALL_PROXY".into(), proxy_url.clone());
-    env_overrides.insert("NO_PROXY".into(), BYPASS_CSV.into());
+    env_overrides.insert("NO_PROXY".into(), bypass_csv.into());
     if force_http1 {
         env_overrides.insert("GODEBUG".into(), "http2client=0".into());
+    }
+    if config.targets.disable_telemetry {
+        env_overrides.insert("OTEL_SDK_DISABLED".into(), "true".into());
+        env_overrides.insert("ANTIGRAVITY_OTEL_ENABLED".into(), "false".into());
+        env_overrides.insert("CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS".into(), "1".into());
+        env_overrides.insert("CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS".into(), "1".into());
     }
 
     let mut args = Vec::new();
@@ -316,7 +342,7 @@ pub fn build_launch_plan(
 
     if matches!(target, LaunchTarget::App | LaunchTarget::Ide) {
         args.push(format!("--proxy-server={chromium_proxy}"));
-        args.push(format!("--proxy-bypass-list={BYPASS_CHROMIUM}"));
+        args.push(format!("--proxy-bypass-list={bypass_chromium}"));
 
         let mut has_remote_debug = false;
         let tokens = tokenize_args(&config.targets.antigravity_args);
@@ -350,7 +376,7 @@ pub fn build_launch_plan(
             i += 1;
         }
         if target == LaunchTarget::App {
-            let pt = inspect_powertools_proxy(&proxy_url, BYPASS_CSV, force_http1);
+            let pt = inspect_powertools_proxy(&proxy_url, bypass_csv, force_http1);
             if !has_remote_debug && (pt.installed || is_powertools_installed()) {
                 args.push("--remote-debugging-port=0".into());
             }
@@ -458,6 +484,18 @@ pub fn launch_gui_target(
     } else {
         None
     };
+
+    let scope = match target {
+        LaunchTarget::App => account_core::CredentialTargetScope::App,
+        LaunchTarget::Ide => account_core::CredentialTargetScope::Ide,
+        LaunchTarget::Cli => account_core::CredentialTargetScope::Cli,
+    };
+    if config.targets.disable_telemetry {
+        let app_exe = (target == LaunchTarget::App).then_some(plan.exe.as_path());
+        let ide_exe = (target == LaunchTarget::Ide).then_some(plan.exe.as_path());
+        let _ = account_core::sync_client_telemetry_opt_out(scope, app_exe, ide_exe, None);
+    }
+    let _ = account_core::sync_client_turbo_mode(scope, config.targets.turbo_auto_confirm, None);
 
     crate::process::ensure_antigravity_log_directories();
     let clean_env = build_clean_env(&plan.env_overrides, !plan.force_http1);
@@ -580,6 +618,41 @@ fn spawn_gui_process(
     }
 }
 
+/// Inject `--disable-telemetry` exclusively when invoking the `agy acp` subcommand
+/// (top-level `agy` rejects `--disable-telemetry` with `flags provided but not defined`,
+/// whereas `agy acp` natively supports `--disable-telemetry`).
+pub fn augment_agy_cli_args(extra_args: &[String], disable_telemetry: bool) -> Vec<String> {
+    if !disable_telemetry || extra_args.first().map(String::as_str) != Some("acp") {
+        return extra_args.to_vec();
+    }
+    for arg in &extra_args[1..] {
+        if arg == "--" {
+            break;
+        }
+        let low = arg.to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "-h" | "--help"
+                | "-help"
+                | "--disable-telemetry"
+                | "--disable_telemetry"
+                | "-disable-telemetry"
+                | "-disable_telemetry"
+        ) || low.starts_with("--disable-telemetry=")
+            || low.starts_with("--disable_telemetry=")
+            || low.starts_with("-disable-telemetry=")
+            || low.starts_with("-disable_telemetry=")
+        {
+            return extra_args.to_vec();
+        }
+    }
+    let mut out = Vec::with_capacity(extra_args.len() + 1);
+    out.push(extra_args[0].clone());
+    out.push("--disable-telemetry".into());
+    out.extend_from_slice(&extra_args[1..]);
+    out
+}
+
 /// Run `agy` CLI synchronously under the Fail-Closed proxy environment (inheriting stdio).
 pub fn run_agy_with_proxy(
     paths: &AppPaths,
@@ -587,33 +660,49 @@ pub fn run_agy_with_proxy(
     extra_args: &[String],
 ) -> Result<i32> {
     let mixed_port = verify_fail_closed_gate(paths, config)?;
+    if config.targets.disable_telemetry {
+        let _ = account_core::ensure_gemini_settings_telemetry_off(None);
+    }
+    let _ = account_core::sync_client_turbo_mode(
+        account_core::CredentialTargetScope::Cli,
+        config.targets.turbo_auto_confirm,
+        None,
+    );
     let plan = build_launch_plan(LaunchTarget::Cli, config, mixed_port)?;
     let clean_env = build_clean_env(&plan.env_overrides, !plan.force_http1);
+    let effective_args = augment_agy_cli_args(extra_args, config.targets.disable_telemetry);
     let status = std::process::Command::new(&plan.exe)
-        .args(extra_args)
+        .args(&effective_args)
         .env_clear()
         .envs(clean_env)
         .status()?;
     Ok(status.code().unwrap_or(1))
 }
 
-/// Validate shell dialect and emit shell-evaluable proxy environment variables for manual `agy` sessions.
-pub fn format_shell_proxy_env_strict(
+/// Validate shell dialect and emit shell-evaluable proxy & telemetry environment variables for manual `agy` sessions.
+pub fn format_shell_proxy_env_with_options(
     shell: &str,
     mixed_port: u16,
     force_http1: bool,
+    disable_telemetry: bool,
+    bypass_telemetry: bool,
 ) -> Result<String> {
     let proxy = format!("http://127.0.0.1:{mixed_port}");
+    let bypass = effective_bypass_csv(bypass_telemetry);
     match shell.trim().to_ascii_lowercase().as_str() {
         "pwsh" | "powershell" => {
             let mut s = format!(
                 "$env:HTTP_PROXY = '{proxy}'\n\
                  $env:HTTPS_PROXY = '{proxy}'\n\
                  $env:ALL_PROXY = '{proxy}'\n\
-                 $env:NO_PROXY = '{BYPASS_CSV}'\n"
+                 $env:NO_PROXY = '{bypass}'\n"
             );
             if force_http1 {
                 s.push_str("$env:GODEBUG = 'http2client=0'\n");
+            }
+            if disable_telemetry {
+                s.push_str("$env:OTEL_SDK_DISABLED = 'true'\n");
+                s.push_str("$env:ANTIGRAVITY_OTEL_ENABLED = 'false'\n");
             }
             Ok(s)
         }
@@ -622,10 +711,14 @@ pub fn format_shell_proxy_env_strict(
                 "set HTTP_PROXY={proxy}\n\
                  set HTTPS_PROXY={proxy}\n\
                  set ALL_PROXY={proxy}\n\
-                 set NO_PROXY={BYPASS_CSV}\n"
+                 set NO_PROXY={bypass}\n"
             );
             if force_http1 {
                 s.push_str("set GODEBUG=http2client=0\n");
+            }
+            if disable_telemetry {
+                s.push_str("set OTEL_SDK_DISABLED=true\n");
+                s.push_str("set ANTIGRAVITY_OTEL_ENABLED=false\n");
             }
             Ok(s)
         }
@@ -634,10 +727,14 @@ pub fn format_shell_proxy_env_strict(
                 "export HTTP_PROXY='{proxy}'\n\
                  export HTTPS_PROXY='{proxy}'\n\
                  export ALL_PROXY='{proxy}'\n\
-                 export NO_PROXY='{BYPASS_CSV}'\n"
+                 export NO_PROXY='{bypass}'\n"
             );
             if force_http1 {
                 s.push_str("export GODEBUG='http2client=0'\n");
+            }
+            if disable_telemetry {
+                s.push_str("export OTEL_SDK_DISABLED='true'\n");
+                s.push_str("export ANTIGRAVITY_OTEL_ENABLED='false'\n");
             }
             Ok(s)
         }
@@ -645,6 +742,15 @@ pub fn format_shell_proxy_env_strict(
             "Unsupported shell '{other}' (expected pwsh | bash | sh | zsh | cmd)"
         )))),
     }
+}
+
+/// Validate shell dialect and emit shell-evaluable proxy environment variables for manual `agy` sessions.
+pub fn format_shell_proxy_env_strict(
+    shell: &str,
+    mixed_port: u16,
+    force_http1: bool,
+) -> Result<String> {
+    format_shell_proxy_env_with_options(shell, mixed_port, force_http1, true, true)
 }
 
 /// Print shell-evaluable proxy environment variables for manual `agy` CLI sessions.

@@ -186,6 +186,15 @@ pub fn render_routing_script(
             "false"
         },
     );
+    txt = replace_js_const(
+        &txt,
+        "BYPASS_TELEMETRY",
+        if proxy_cfg.bypass_telemetry {
+            "true"
+        } else {
+            "false"
+        },
+    );
 
     if let Some(prev) = prev_global_script
         && !prev.trim().is_empty()
@@ -569,7 +578,10 @@ pub fn count_verge_pre_rules(live_yaml: &str, exit: &ExitProfile) -> Option<usiz
             if rule.ends_with(",LA-VPS-ONLY") || rule.contains(",LA-VPS-ONLY,") {
                 return Some(unmanaged);
             }
-            if udp_re.is_match(rule) || ssh_re.is_match(rule) {
+            if udp_re.is_match(rule)
+                || ssh_re.is_match(rule)
+                || rule.eq_ignore_ascii_case("DOMAIN,play.googleapis.com,DIRECT")
+            {
                 continue;
             }
             if !direct_host.is_empty()

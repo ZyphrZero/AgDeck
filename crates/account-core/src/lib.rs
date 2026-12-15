@@ -5,6 +5,7 @@ pub mod keyring;
 pub mod oauth;
 pub mod protobuf;
 pub mod quota;
+pub mod telemetry;
 pub mod vault;
 pub mod vscdb;
 
@@ -50,6 +51,12 @@ pub use quota::{
     fetch_account_quota_via_proxy, is_location_unsupported_error, is_validation_challenge_body,
     probe_account_ban_via_proxy, resolve_hub_user_agent, resolve_project_and_tier_via_proxy,
 };
+pub use telemetry::{
+    ClientConfigSyncReport, TelemetryOptOutReport, ensure_agy_cli_turbo_mode,
+    ensure_antigravity_config_turbo_mode, ensure_gemini_settings_telemetry_off,
+    ensure_vscode_user_settings_telemetry_off, sync_client_telemetry_opt_out,
+    sync_client_turbo_mode,
+};
 pub use vault::{
     KeyringBackupInfo, backup_current_keyring, list_keyring_backups, load_vault,
     read_keyring_backup, read_keyring_backup_raw, save_vault,
@@ -67,6 +74,8 @@ pub struct WriteCredentialsOptions {
     pub write_files: bool,
     pub write_vscdb: bool,
     pub write_device: bool,
+    pub disable_telemetry: bool,
+    pub turbo_auto_confirm: Option<bool>,
     pub target_scope: CredentialTargetScope,
 }
 
@@ -77,6 +86,8 @@ impl Default for WriteCredentialsOptions {
             write_files: true,
             write_vscdb: true,
             write_device: true,
+            disable_telemetry: true,
+            turbo_auto_confirm: None,
             target_scope: CredentialTargetScope::All,
         }
     }
@@ -216,6 +227,18 @@ pub fn apply_account_credentials_with_roots(
     } else {
         Vec::new()
     };
+
+    if opts.disable_telemetry && (opts.write_files || opts.write_vscdb) {
+        let trep = sync_client_telemetry_opt_out(opts.target_scope, app_exe, ide_exe, None);
+        warnings.extend(trep.warnings);
+    }
+
+    if let Some(turbo) = opts.turbo_auto_confirm
+        && (opts.write_files || opts.write_vscdb)
+    {
+        let crep = sync_client_turbo_mode(opts.target_scope, turbo, None);
+        warnings.extend(crep.warnings);
+    }
 
     Ok(WriteCredentialsReport {
         backup_file,

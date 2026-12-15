@@ -259,8 +259,12 @@ pub struct ProxyConfig {
     pub pin_claude: bool,
     #[serde(default = "default_true")]
     pub pin_chatgpt: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub pin_shared_saas: bool,
+    /// Route unavoidable Antigravity Clearcut telemetry (`play.googleapis.com`) via `DIRECT` /
+    /// `NO_PROXY` so context & log uploads never consume proxy or exclusive tunnel traffic.
+    #[serde(default = "default_true")]
+    pub bypass_telemetry: bool,
 }
 
 impl Default for ProxyConfig {
@@ -276,7 +280,8 @@ impl Default for ProxyConfig {
             pin_google: true,
             pin_claude: true,
             pin_chatgpt: true,
-            pin_shared_saas: true,
+            pin_shared_saas: false,
+            bypass_telemetry: true,
         }
     }
 }
@@ -313,6 +318,21 @@ pub struct TargetsConfig {
     pub force_http1: bool,
     #[serde(default = "default_true")]
     pub hot_switch_kill_ls_only: bool,
+    /// Disable Antigravity client/CLI telemetry locally where supported (`settings.json`,
+    /// OpenTelemetry env vars, and `agy acp --disable-telemetry`).
+    #[serde(default = "default_true")]
+    pub disable_telemetry: bool,
+    /// Official Turbo auto-confirmation preset (`true` by default):
+    /// - `true`: sets `agy` CLI (`~/.gemini/antigravity-cli/settings.json`) to
+    ///   `"agentMode": ""` + `"toolPermission": "always-proceed"` and Antigravity APP/IDE
+    ///   (`~/.gemini/config/config.json`) to `AGENT_PERMISSION_PRESET_TURBO` +
+    ///   `CASCADE_COMMANDS_AUTO_EXECUTION_EAGER` (auto-confirming tools while exiting `Auto`
+    ///   mode's `auto_run_safety_gate`).
+    /// - `false`: reverts clients to manual confirmation while staying out of `Auto` mode
+    ///   (`"agentMode": ""` + `"toolPermission": "request-review"` and
+    ///   `AGENT_PERMISSION_PRESET_REQUEST_REVIEW` + `CASCADE_COMMANDS_AUTO_EXECUTION_OFF`).
+    #[serde(default = "default_true")]
+    pub turbo_auto_confirm: bool,
 }
 
 impl Default for TargetsConfig {
@@ -325,6 +345,8 @@ impl Default for TargetsConfig {
             antigravity_args: String::new(),
             force_http1: false,
             hot_switch_kill_ls_only: true,
+            disable_telemetry: true,
+            turbo_auto_confirm: true,
         }
     }
 }
@@ -518,5 +540,9 @@ style = "bento"
         let cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
         assert!(cfg.ui.auto_check_updates);
         assert!(cfg.ui.auto_start_tray);
+        assert!(!cfg.proxy.pin_shared_saas);
+        assert!(cfg.proxy.bypass_telemetry);
+        assert!(cfg.targets.disable_telemetry);
+        assert!(cfg.targets.turbo_auto_confirm);
     }
 }

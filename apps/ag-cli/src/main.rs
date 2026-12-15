@@ -17,12 +17,12 @@ use cli::{
 use patcher_core::{PatchCache, TargetKind};
 use runtime_core::{
     LaunchOptions, LaunchTarget, PatchOp, SwitchOptions, UacWorkerEnvelope,
-    create_desktop_shortcut_at, execute_patch_op_direct, find_antigravity_app_exe,
-    find_antigravity_ide_exe, format_shell_proxy_env_strict, inspect_shortcut, launch_gui_target,
-    probe_single_account_ban, refresh_all_accounts_quota, refresh_single_account_quota,
-    remove_desktop_shortcut, restore_keyring_backup_safe, run_agy_with_proxy,
-    run_patch_with_ondemand_uac, switch_account_fail_closed, sync_powertools_proxy,
-    verify_fail_closed_gate,
+    create_desktop_shortcut_at, effective_bypass_csv, execute_patch_op_direct,
+    find_antigravity_app_exe, find_antigravity_ide_exe, format_shell_proxy_env_with_options,
+    inspect_shortcut, launch_gui_target, probe_single_account_ban, refresh_all_accounts_quota,
+    refresh_single_account_quota, remove_desktop_shortcut, restore_keyring_backup_safe,
+    run_agy_with_proxy, run_patch_with_ondemand_uac, switch_account_fail_closed,
+    sync_powertools_proxy, verify_fail_closed_gate,
 };
 use serde::Serialize;
 use std::io::{IsTerminal, Write};
@@ -607,6 +607,10 @@ fn main() -> Result<()> {
                     println!("mixed_port           = {:?}", c.proxy.mixed_port);
                     println!("active_exit_id       = {:?}", c.proxy.active_exit_id);
                     println!("guard_badge          = [{}]", c.proxy.guard_badge());
+                    println!("pin_shared_saas      = {}", c.proxy.pin_shared_saas);
+                    println!("disable_telemetry    = {}", c.targets.disable_telemetry);
+                    println!("bypass_telemetry     = {}", c.proxy.bypass_telemetry);
+                    println!("turbo_auto_confirm   = {}", c.targets.turbo_auto_confirm);
                     println!("auto_check_updates   = {}", c.ui.auto_check_updates);
                     println!("force_http1          = {}", c.targets.force_http1);
                     println!(
@@ -637,6 +641,9 @@ fn main() -> Result<()> {
                     client_type,
                     mixed_port,
                     force_http1,
+                    disable_telemetry,
+                    bypass_telemetry,
+                    turbo_auto_confirm,
                     hot_switch,
                     auto_check_updates,
                     quota_refresh_mins,
@@ -672,8 +679,21 @@ fn main() -> Result<()> {
                 if let Some(mp) = mixed_port {
                     config.proxy.mixed_port = (mp > 0).then_some(mp);
                 }
+                let prev_bypass_telemetry = config.proxy.bypass_telemetry;
                 if let Some(v) = force_http1 {
                     config.targets.force_http1 = v;
+                }
+                if let Some(v) = disable_telemetry {
+                    config.targets.disable_telemetry = v;
+                    if bypass_telemetry.is_none() {
+                        config.proxy.bypass_telemetry = v;
+                    }
+                }
+                if let Some(v) = bypass_telemetry {
+                    config.proxy.bypass_telemetry = v;
+                }
+                if let Some(v) = turbo_auto_confirm {
+                    config.targets.turbo_auto_confirm = v;
                 }
                 if let Some(v) = hot_switch {
                     config.targets.hot_switch_kill_ls_only = v;
@@ -709,6 +729,39 @@ fn main() -> Result<()> {
                     config.targets.vscode_extension_js = v;
                 }
                 config.save(&paths)?;
+                if config.targets.disable_telemetry && disable_telemetry == Some(true) {
+                    let app_p = find_antigravity_app_exe(&config.targets.antigravity_app_exe);
+                    let ide_p = find_antigravity_ide_exe(&config.targets.antigravity_ide_exe);
+                    let _ = account_core::sync_client_telemetry_opt_out(
+                        account_core::CredentialTargetScope::All,
+                        app_p.as_deref(),
+                        ide_p.as_deref(),
+                        None,
+                    );
+                }
+                if let Some(turbo) = turbo_auto_confirm {
+                    let rep = account_core::sync_client_turbo_mode(
+                        account_core::CredentialTargetScope::All,
+                        turbo,
+                        None,
+                    );
+                    for w in rep.warnings {
+                        eprintln!("[WARN] {w}");
+                    }
+                }
+                if config.proxy.bypass_telemetry != prev_bypass_telemetry {
+                    let ctx = proxy_core::resolve_client_context(&config.proxy);
+                    if ctx.route_state == proxy_core::RouteState::On
+                        && config.active_exit().is_some_and(|e| e.is_configured())
+                    {
+                        secrets = SecretStore::load_or_default(&paths)?;
+                        if let Err(e) = proxy_core::install_rules_only(&config, &secrets) {
+                            eprintln!(
+                                "[WARN] Config saved, but live Fail-Closed rule reload failed: {e}"
+                            );
+                        }
+                    }
+                }
                 append_runtime_log(&paths, "Updated config.toml via `agdeck config set`");
                 emit(&config, cli.json, |_| {
                     println!(
@@ -1941,7 +1994,7 @@ fn main() -> Result<()> {
                 let url = format!("http://127.0.0.1:{}", ctx.mixed_port);
                 let p = sync_powertools_proxy(
                     &url,
-                    runtime_core::BYPASS_CSV,
+                    effective_bypass_csv(config.proxy.bypass_telemetry),
                     config.targets.force_http1,
                 )?;
                 let payload = serde_json::json!({ "path": p, "proxy_url": url });
@@ -1961,14 +2014,21 @@ fn main() -> Result<()> {
         }
         Commands::Env { shell } => {
             let ctx = proxy_core::resolve_client_context(&config.proxy);
-            let script =
-                format_shell_proxy_env_strict(&shell, ctx.mixed_port, config.targets.force_http1)?;
+            let script = format_shell_proxy_env_with_options(
+                &shell,
+                ctx.mixed_port,
+                config.targets.force_http1,
+                config.targets.disable_telemetry,
+                config.proxy.bypass_telemetry,
+            )?;
             if cli.json {
                 let payload = serde_json::json!({
                     "shell": shell.trim().to_ascii_lowercase(),
                     "mixed_port": ctx.mixed_port,
                     "proxy_url": format!("http://127.0.0.1:{}", ctx.mixed_port),
                     "force_http1": config.targets.force_http1,
+                    "disable_telemetry": config.targets.disable_telemetry,
+                    "bypass_telemetry": config.proxy.bypass_telemetry,
                     "script": script,
                 });
                 println!("{}", serde_json::to_string_pretty(&payload)?);

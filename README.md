@@ -20,9 +20,9 @@
 - **权限严格隔离（普通权限常驻 + 按需提权）**：主 TUI 控制台、系统托盘、切号与免 TUN 启动始终以**普通用户权限**运行；Windows 仅在对受保护安装目录写入解限补丁或还原备份时按需通过 `ShellExecuteExW("runas")` 拉起短命提权子进程 `_uac-worker`，macOS/Linux 在遇到系统目录权限不足时直接给出精准的 `sudo` 命令，绝不向 Antigravity 传染高权限。
 - **双代理工作模式（免 TUN 本地直连 / 多出口严格防漏，按需一键切换）**：
   - **免 TUN 本地代理直连模式（`direct-local`，类似 `agy-powertools`）**：无需自建 SSH VPS、无需修改 Clash 脚本、无需开启系统 TUN，直接指向本机代理端口（默认自动探测 `7890` / `7897` / `10809` / `10808` / `2080` 或手动指定，兼容 FlClash / Clash Verge / v2rayN / Mihomo / sing-box），即刻使用免 TUN 启动、多账号切换、双窗额度监控、补丁解限与系统托盘；
-  - **专属出口严格防漏模式（`fail-closed`）**：同时兼容 **FlClash**（`database.sqlite` 事务 + 原子快照与精准还原，支持便携版）与 **Clash Verge Rev**（全局扩展脚本 `profiles/Script.js` 链式保留原用户脚本 + 前置规则告警 + Service Mode 兼容），保护 **Google / Claude / ChatGPT / 共享遥测**，支持多组 SSH VPS / SOCKS5 出口预设与账号专属出口绑定，断连即阻断、绝不回落机场节点。
+  - **专属出口严格防漏模式（`fail-closed`）**：同时兼容 **FlClash**（`database.sqlite` 事务 + 原子快照与精准还原，支持便携版）与 **Clash Verge Rev**（全局扩展脚本 `profiles/Script.js` 链式保留原用户脚本 + 前置规则告警 + Service Mode 兼容），保护 **Google / Claude / ChatGPT**（可选锁定共享 SaaS 遥测，默认关闭且默认将 `play.googleapis.com` 直连绕过以节省通道流量），支持多组 SSH VPS / SOCKS5 出口预设与账号专属出口绑定，断连即阻断、绝不回落机场节点。
 - **全端免 TUN 启动、全端同步切号与双窗额度监控**：
-  - **Antigravity APP / IDE / CLI (`agy`)** 全量支持免 TUN 代理注入（洁净环境变量 + `--proxy-server` + 可选 `GODEBUG=http2client=0` + `agy-powertools` 离线对齐 + 跨平台桌面快捷方式：Windows `.lnk` / macOS `.command` / Linux `.desktop`）；
+  - **Antigravity APP / IDE / CLI (`agy`)** 全量支持免 TUN 代理注入（洁净环境变量 + `--proxy-server` + 默认关闭本地遥测与 `play.googleapis.com` 直连防耗流 + 默认同步双端官方 **Turbo 自动确认**（退出 `Auto` 送审门控）+ 可选 `GODEBUG=http2client=0` + `agy-powertools` 离线对齐 + 跨平台桌面快捷方式：Windows `.lnk` / macOS `.command` / Linux `.desktop`）；
   - 切号支持先切绑定出口、切前刷新访问令牌（网络异常时支持显式 `--offline` 离线回退）、每账号隔离设备指纹绑定（首次自动备份 `device_original.json` 基线），并全端同步系统凭据库（Windows 凭据管理器 / macOS Keychain / Linux Secret Service `gemini:antigravity`）、`~/.gemini/*`、以及所有已安装的 APP/IDE `state.vscdb` / `storage.json` / `app_storage.json`；
   - 支持 `account capture` 捕获本机已登录账号、浏览器 OAuth 登录（自动回调与手动粘贴回调 URL/Code 并行；OAuth 凭据通过 `account oauth-set` 写入本地 DPAPI 加密库、`AGDECK_OAUTH_*` 运行期环境变量或可选编译期 `AGDECK_BUILTIN_*` 环境变量提供，源码不含硬编码密钥）及 `account import-token` 直接导入 `refresh_token`；
   - 严格按账号绑定出口隔离拉取控制面 5h / 7d 双窗额度与订阅等级（TUI 与托盘通过 `quota-cache.json` 共享并自动去重），提供独立的人工 TOS 封禁探测 `account probe-ban`。
@@ -121,6 +121,7 @@ agdeck status --json
 agdeck config show --json
 agdeck config set --proxy-mode direct-local --mixed-port 7890   # 免 TUN 本地代理直连（无需 SSH，直接走 7890 端口）
 agdeck config set --proxy-mode fail-closed --client-type flclash --force-http1 true
+agdeck config set --turbo-auto-confirm true                     # 默认开启：同步 CLI (always-proceed) 与桌面端 (TURBO) 并退出 Auto 门控（false 切回手动确认且保持非 Auto）
 
 # 多出口防漏操作
 agdeck exit add-ssh --id vps-la --name "LA VPS" --host 203.0.113.10 --port 22 --user root --with-password  # 密码经 DPAPI 加密，开启出口时自动生成/推送公钥或直连（也可设 AGDECK_SSH_PASS）
