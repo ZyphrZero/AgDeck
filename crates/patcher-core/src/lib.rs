@@ -291,6 +291,43 @@ mod tests {
     }
 
     #[test]
+    fn cli_x64_v160_orchestrator_gates_roundtrip() {
+        let mut bin = vec![0x00u8; 64];
+        // CLI_ORCH_HEAD_X64_V1531 (wildcarded stack slot, shared by 1.5.31+ / 1.6.0+)
+        bin.extend_from_slice(
+            b"\x48\x89\xda\x31\xff\xeb\x07\x48\x83\xc3\x10\x48\xff\xc7\x48\x39\xf9\x0f\x8e\x4f\x06\x00\x00\x48\x89\xbc\x24\x88\x01\x00\x00",
+        );
+        bin.extend_from_slice(&[0u8; 16]);
+        // CLI_ORCH_SEEN_X64_V1531
+        bin.extend_from_slice(
+            b"\x49\xc7\xc3\xff\xff\xff\xff\x4d\x85\xdb\x41\x0f\x9d\xc3\x45\x84\xdb\x0f\x85\xc0\xfe\xff\xff\x4c\x8b\x18\x4c\x8b\x60\x08",
+        );
+        bin.extend_from_slice(&[0u8; 16]);
+        // CLI_ORCH_CMP_X64_V160 (1.6.0 stack slots: [rsp+0x180]/[rsp+0x270]/[rsp+0x2c0])
+        bin.extend_from_slice(
+            b"\x48\x8b\x94\x24\x80\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x70\x02\x00\x00\x90\xe8\x3b\x95\xd7\xfa\x84\xc0\x0f\x84\x95\xfd\xff\xff\x48\x8b\x8c\x24\xc0\x02\x00\x00",
+        );
+        bin.extend_from_slice(&[0u8; 32]);
+
+        assert_eq!(agy_orchestrator_state(&bin), GateState::Unpatched);
+        let (patched, prev, applied) = transform_agy_orchestrator(&bin).unwrap();
+        assert_eq!(prev, GateState::Unpatched);
+        assert_eq!(applied.len(), 3);
+        assert_eq!(patched.len(), bin.len());
+        assert_eq!(agy_orchestrator_state(&patched), GateState::Patched);
+        assert!(
+            patched
+                .windows(8)
+                .any(|w| w == b"\x3a\x85\xe8\xfe\xff\xff\x74\xa6")
+        );
+        assert!(
+            !patched
+                .windows(8)
+                .any(|w| w == b"\x3a\x85\xf0\xfe\xff\xff\x74\xa6")
+        );
+    }
+
+    #[test]
     fn ide_and_vscode_modern_loader_transforms() {
         let ide_src = "foo(),resetIsTierGCPTos(),this.abc123.isGoogleInternal&&bar()";
         assert_eq!(ide_main_js_state(ide_src), GateState::Unpatched);

@@ -326,3 +326,44 @@ Go `pclntab`（Go 1.20+ 格式，magic `0xfffffff1`）：
 - 校验：补丁后 `ineligible` 0 处、`inexigible` 25 处；与原版相比仅 **30 字节**不同（Gate 1 的 5 字节 + 25 处字符串各 1 字节：`l` → `x`），文件大小不变。
 - 状态：`ag-patcher status --target app` → `eligibility_state: patched`、`backup_exists: true`、`orchestrator_state: unpatched`（本次仅处理资格解限）。
 - 回归：`cargo test -p patcher-core` 全部通过；重建 release workspace 并刷新 `dist/AgDeck`。
+
+### 7.6 2.41.3 复验（2026-12-18）
+
+> **采样日期**：2026-12-18  
+> **目标样本**：自动更新后的 `Antigravity APP 2.41.3`（`language_server.exe` 239,342,232 B，`2026-12-18 03:26`，`app.asar` `version: "2.41.3"`）
+
+- **工具链与签名不变**：`go1.28-20261207-RC00 cl/1038649476 +747bcf6f41`，仍带 Authenticode 签名（`had_authenticode=true`）。
+- **布局变化**：文件大小 239,342,232 B（较 2.41.1 的 239,346,328 B 少 4,096 B）；`pclntab` 偏移 **`0x05990220`**（`nfunc = 258,483`，`nfiles = 6,915`，`funcnameOffset = 0x48`，`cuOffset = 0x1caade8`，`filetabOffset = 0x1d4f7b0`，`pctabOffset = 0x1dbd940`，`pclnOffset = 0x29e6128`）；`.text` `raw 0x600 / RS 0x04817600`，`.rdata` `raw 0x04817c00 / RS 0x07593800`，`.data` `raw 0x0bdab400 / RS 0x02043800`，`.pdata` `raw 0x0ddeec00 / RS 0x00402400`，`protodes` `raw 0x0e1f7600 / RS 0x0000b600`，`.reloc` `raw 0x0e202c00 / RS 0x0023be00`。
+
+2.41.3 关键业务函数（`file` 偏移，整体较 2.41.1 前移 `0x580`）：
+
+| 函数全名（省略 `google3/third_party/jetski/language_server/` 前缀） | file 范围 | 大小 |
+| --- | --- | ---: |
+| `auth_client/authclient.(*PersonalAuthValidator).Validate` | `0x245f8c0 .. 0x245fb00` | 576 B |
+| `auth_client/authclient.(*InternalAuthValidator).Validate` | `0x245f700 .. 0x245f8c0` | 448 B |
+| `auth_client/authclient.(*EnterpriseAuthValidator).Validate` | `0x245fc00 .. 0x2460520` | 2,336 B |
+| `auth_client/authclient.ValidateAndOnboardAccount` | `0x2460520 .. 0x24608e0` | 960 B |
+| `auth_client/authclient.(*AuthClient).GetAuthStatus` | `0x2439440 .. 0x24398c0` | 1,152 B |
+| `code_assist_client/codeassistclient.(*CodeAssistClient).fetchLoadCodeAssistResponse` | `0x23fe560 .. 0x23ff8e0` | 4,992 B |
+
+- **Gate 1 直接命中**：文件偏移 **`0x245f9a1`**（`(*PersonalAuthValidator).Validate` 内 `+0xe1`，较 2.41.1 的 `0x245ff21` 前移 `0x580`），原版字节与 2.41.1 完全一致（`80 78 08 00 74 47 48 8b 94 24 88 00 00 00 48 89 50 60`），现有 `MANAGER_AUTH_X64_SIG` 通配签名无需改动。
+- **Gate 2 不变**：`b"ineligible"` 仍为 **25 处**且全部位于 `.rdata`（`.text` 0 处）。2.41.3 全量偏移：
+
+| # | 文件偏移 | 类别 | # | 文件偏移 | 类别 |
+| -: | --- | :-: | -: | --- | :-: |
+| 01 | `0x04890119` | C（`"ineligible"`） | 14 | `0x05200dc6` | A（`AuthResult` json_name） |
+| 02 | `0x048aa5dd` | C（`"ineligible:"`） | 15 | `0x06ba03ca` | E（`ineligibleReasonsMatch` 符号） |
+| 03 | `0x04944676` | C（`account_ineligible`） | 16 | `0x0af36627` | A（Go struct tag） |
+| 04 | `0x0499f85e` | D（`ccpa_ineligible_tier_id`） | 17 | `0x0b181e7c` | B（`ineligible_tiers` tag） |
+| 05 | `0x049da49a` | D（`ccpa_ineligible_reason_code`） | 18 | `0x0b181e92` | B（`json=ineligibleTiers`） |
+| 06 | `0x049fd13a` | D（`ccpa_ineligible_reason_message`） | 19 | `0x0b181eb0` | B（`json:"ineligible_tiers,omitempty"`） |
+| 07 | `0x04c08027` | E（`v1main.QuotaSummary` name） | 20 | `0x0b6df346` | E（`v1main` tag name） |
+| 08 | `0x04c08089` | E（`v1main.QuotaSummary` json_name） | 21 | `0x0b6df35d` | E（`v1main` tag json） |
+| 09 | `0x04c4c2f8` | E（`v1internal.QuotaSummary` name） | 22 | `0x0b6df3c8` | E（`v1main` struct json tag） |
+| 10 | `0x04c4c361` | E（`v1internal.QuotaSummary` json_name） | 23 | `0x0b7016a9` | E（`v1internal` tag name） |
+| 11 | `0x04db984e` | B（`ineligible_tiers` 描述符） | 24 | `0x0b7016c0` | E（`v1internal` tag json） |
+| 12 | `0x04db989d` | B（`ineligibleTiers` 描述符） | 25 | `0x0b701732` | E（`v1internal` struct json tag） |
+| 13 | `0x05200d8a` | A（`AuthResult` name） | | | |
+
+- **实机结果**：`ag-patcher patch --target app` → `applied=["hasValidAuth=true (x64) @ 0x245f9a1", "ineligible->inexigible (25x)"]`；自动更新后旧 `.agybak` 已被清除，补丁重新生成 2.41.3 原版备份（239,342,232 B）；补丁前后仅 30 字节不同（Gate 1 5 字节 + 25 处字符串各 1 字节），`ineligible` 0 处 / `inexigible` 25 处；`agdeck patch status` → `app 2.41.3 patched`。
+- **结论**：2.41.3 为同系列小版本，全部门控偏移随二进制布局前移但字节模式不变；`patcher-core` 通过字节签名动态定位，无需新增门控，直接重打补丁即可。

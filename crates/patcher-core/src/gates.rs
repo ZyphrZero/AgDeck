@@ -34,6 +34,7 @@ pub struct GateSet {
     pub cli_orch_head_x64_v1531: BinaryGate,
     pub cli_orch_seen_x64_v1531: BinaryGate,
     pub cli_orch_cmp_x64_v1531: BinaryGate,
+    pub cli_orch_cmp_x64_v160: BinaryGate,
     pub cli_orch_head_arm64: BinaryGate,
     pub cli_orch_cmp1_arm64: BinaryGate,
     pub cli_orch_cmp2_arm64: BinaryGate,
@@ -270,11 +271,21 @@ pub fn gates() -> &'static GateSet {
                 false,
             ),
             cli_orch_cmp_x64_v1531: BinaryGate::new(
-                r"\x48\x8b\x94\x24....\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24....\x90\xe8....\x84\xc0\x0f\x84....\x48\x8b\x8c\x24....",
-                r"\x48\x8b\x94\x24....\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24....\x90\xe8....\x3a\x85\xf0\xfe\xff\xff\x74\xa6\x48\x8b\x8c\x24....",
+                r"\x48\x8b\x94\x24\x70\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x50\x02\x00\x00\x90\xe8....\x84\xc0\x0f\x84....\x48\x8b\x8c\x24\xa8\x02\x00\x00",
+                r"\x48\x8b\x94\x24\x70\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x50\x02\x00\x00\x90\xe8....\x3a\x85\xf0\xfe\xff\xff\x74\xa6\x48\x8b\x8c\x24\xa8\x02\x00\x00",
                 b"\x3a\x85\xf0\xfe\xff\xff\x74\xa6",
                 34,
-                "orchestrator role partition filter (x64, 1.5.31+)",
+                "orchestrator role partition filter (x64, 1.5.31)",
+                Some(b"\x84\xc0\x0f\x84"),
+                Some(BinaryArch::X64),
+                false,
+            ),
+            cli_orch_cmp_x64_v160: BinaryGate::new(
+                r"\x48\x8b\x94\x24\x80\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x70\x02\x00\x00\x90\xe8....\x84\xc0\x0f\x84....\x48\x8b\x8c\x24\xc0\x02\x00\x00",
+                r"\x48\x8b\x94\x24\x80\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x70\x02\x00\x00\x90\xe8....\x3a\x85\xe8\xfe\xff\xff\x74\xa6\x48\x8b\x8c\x24\xc0\x02\x00\x00",
+                b"\x3a\x85\xe8\xfe\xff\xff\x74\xa6",
+                34,
+                "orchestrator role partition filter (x64, 1.6.0+)",
                 Some(b"\x84\xc0\x0f\x84"),
                 Some(BinaryArch::X64),
                 false,
@@ -363,6 +374,7 @@ pub fn cli_embedded_auth_nodes() -> Vec<GateNode<'static>> {
 
 static ORCH_X64_GROUP: OnceLock<[&'static BinaryGate; 3]> = OnceLock::new();
 static ORCH_X64_V1531_GROUP: OnceLock<[&'static BinaryGate; 3]> = OnceLock::new();
+static ORCH_X64_V160_GROUP: OnceLock<[&'static BinaryGate; 3]> = OnceLock::new();
 static ORCH_ARM64_GROUP: OnceLock<[&'static BinaryGate; 3]> = OnceLock::new();
 
 pub fn cli_orch_nodes() -> Vec<GateNode<'static>> {
@@ -381,6 +393,13 @@ pub fn cli_orch_nodes() -> Vec<GateNode<'static>> {
             &g.cli_orch_cmp_x64_v1531,
         ]
     });
+    let x64_v160 = ORCH_X64_V160_GROUP.get_or_init(|| {
+        [
+            &g.cli_orch_head_x64_v1531,
+            &g.cli_orch_seen_x64_v1531,
+            &g.cli_orch_cmp_x64_v160,
+        ]
+    });
     let arm64 = ORCH_ARM64_GROUP.get_or_init(|| {
         [
             &g.cli_orch_head_arm64,
@@ -397,6 +416,11 @@ pub fn cli_orch_nodes() -> Vec<GateNode<'static>> {
         GateNode::AtomicGroup {
             gates: x64_v1531,
             desc: "orchestrator role unlock (x64, 1.5.31+)",
+            arch: Some(BinaryArch::X64),
+        },
+        GateNode::AtomicGroup {
+            gates: x64_v160,
+            desc: "orchestrator role unlock (x64, 1.6.0+)",
             arch: Some(BinaryArch::X64),
         },
         GateNode::AtomicGroup {
