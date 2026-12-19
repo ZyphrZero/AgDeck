@@ -1,15 +1,15 @@
 use crate::common::{
-    QuotaRowSummary, REFRESH_INTERVAL_MS, TrayAction, TrayHealth, TrayOutcome, TrayRecordCleanup,
-    TraySnapshot, ask_yes_no, build_tooltip_text, execute_background_action, load_i18n_for,
-    open_console_tui, present_outcome, render_status_icon_rgba, run_background_update_check_once,
-    sample_tray_snapshot, should_run_auto_quota_refresh, should_run_auto_update_check, show_error,
-    show_info, to_wide,
+    PostOutcomeAction, QuotaRowSummary, REFRESH_INTERVAL_MS, TrayAction, TrayHealth, TrayOutcome,
+    TrayRecordCleanup, TraySnapshot, ask_yes_no, build_tooltip_text, execute_background_action,
+    format_tray_update_confirm_prompt, load_i18n_for, open_console_tui, present_outcome,
+    render_status_icon_rgba, run_background_update_check_once, sample_tray_snapshot,
+    should_run_auto_quota_refresh, should_run_auto_update_check, show_error, show_info, to_wide,
 };
 use crate::menu::{MenuRow, build_menu};
 use app_core::{AppConfig, AppPaths, SecretStore};
 use runtime_core::{
-    TRAY_WINDOW_CLASS, acquire_tray_single_instance, open_release_page, refresh_all_accounts_quota,
-    tray_window_title,
+    TRAY_WINDOW_CLASS, acquire_tray_single_instance_with_retry, open_release_page,
+    refresh_all_accounts_quota, spawn_tray_restart_process, tray_window_title,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -670,8 +670,18 @@ fn maybe_trigger_background_update_check() {
     });
 }
 
-pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if_running: bool) {
-    let _single_guard = match acquire_tray_single_instance(&paths) {
+pub fn run_tray_loop(
+    paths: AppPaths,
+    custom_data_dir: Option<PathBuf>,
+    quiet_if_running: bool,
+    wait_for_restart: bool,
+) {
+    let wait_dur = if wait_for_restart {
+        Duration::from_secs(6)
+    } else {
+        Duration::ZERO
+    };
+    let _single_guard = match acquire_tray_single_instance_with_retry(&paths, wait_dur) {
         Ok(Some(g)) => g,
         Ok(None) => {
             if !quiet_if_running {
@@ -691,6 +701,12 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
     };
     runtime_core::write_current_tray_instance_record(&paths);
     let _record_cleanup = TrayRecordCleanup(paths.clone());
+    if wait_for_restart {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(450));
+            let _ = runtime_core::cleanup_stale_old_binaries(None);
+        });
+    }
 
     let initial_snap = sample_tray_snapshot(&paths, false);
     let wm_taskbar_created = unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
@@ -934,8 +950,9 @@ fn spawn_guarded_action(rt: Arc<TrayRuntime>, action: TrayAction, snap: TraySnap
             };
             let paths = rt.paths.clone();
             let data_dir = rt.custom_data_dir.clone();
+            let snap_for_exec = snap.clone();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                execute_background_action(action, paths, data_dir, snap, is_zh)
+                execute_background_action(action, paths, data_dir, snap_for_exec, is_zh)
             })) {
                 Ok(out) => out,
                 Err(_) => {
@@ -950,7 +967,30 @@ fn spawn_guarded_action(rt: Arc<TrayRuntime>, action: TrayAction, snap: TraySnap
         if !rt.shutting_down.load(Ordering::Acquire) {
             trigger_background_refresh();
         }
-        present_outcome(outcome);
+        match present_outcome(outcome) {
+            PostOutcomeAction::None => {}
+            PostOutcomeAction::TriggerUpdateApply => {
+                if !rt.shutting_down.load(Ordering::Acquire) {
+                    spawn_guarded_action(rt, TrayAction::UpdateApply, snap, is_zh);
+                }
+            }
+            PostOutcomeAction::RestartAndQuit {
+                tray_exe,
+                custom_data_dir,
+            } => {
+                if let Err(e) = spawn_tray_restart_process(&tray_exe, custom_data_dir.as_deref()) {
+                    show_error("AgDeck", &e.to_string());
+                    return;
+                }
+                rt.shutting_down.store(true, Ordering::Release);
+                let hwnd_raw = rt.hwnd.load(Ordering::Acquire);
+                if hwnd_raw != 0 {
+                    unsafe {
+                        PostMessageW(hwnd_raw as HWND, WM_CLOSE, 0, 0);
+                    }
+                }
+            }
+        }
     });
 }
 
@@ -965,6 +1005,13 @@ fn handle_tray_action(hwnd: HWND, action: TrayAction, rt: Arc<TrayRuntime>, snap
             if let Err(e) = open_release_page(url) {
                 show_error("AgDeck", &e.to_string());
             }
+        }
+        TrayAction::UpdateApply => {
+            let prompt = format_tray_update_confirm_prompt(&snap, is_zh);
+            if !ask_yes_no("AgDeck", &prompt) {
+                return;
+            }
+            spawn_guarded_action(rt, action, snap, is_zh);
         }
         TrayAction::Quit => {
             rt.shutting_down.store(true, Ordering::Release);

@@ -34,6 +34,9 @@ enum TrayCmd {
         /// Exit quietly without a popup if another tray instance for this data dir is already running
         #[arg(long)]
         quiet_if_running: bool,
+        /// Internal flag: wait up to 6s for an outgoing tray instance to release its lock during self-update restart
+        #[arg(long, hide = true)]
+        wait_for_restart: bool,
     },
     /// Zero-flash direct TUN-free launch invoked by desktop shortcuts
     Launch {
@@ -103,22 +106,27 @@ fn main() {
         }
     };
     let _ = paths.ensure_dirs();
+    let _ = runtime_core::cleanup_stale_old_binaries(None);
 
     match cli.command.unwrap_or(TrayCmd::Tray {
         quiet_if_running: false,
+        wait_for_restart: false,
     }) {
         TrayCmd::Launch { target, gui_notify } => {
             if !common::run_direct_launch(&paths, cli.data_dir.as_deref(), &target, gui_notify) {
                 std::process::exit(1);
             }
         }
-        TrayCmd::Tray { quiet_if_running } => {
+        TrayCmd::Tray {
+            quiet_if_running,
+            wait_for_restart,
+        } => {
             #[cfg(windows)]
-            win_tray::run_tray_loop(paths, cli.data_dir, quiet_if_running);
+            win_tray::run_tray_loop(paths, cli.data_dir, quiet_if_running, wait_for_restart);
             #[cfg(target_os = "macos")]
-            macos_tray::run_tray_loop(paths, cli.data_dir, quiet_if_running);
+            macos_tray::run_tray_loop(paths, cli.data_dir, quiet_if_running, wait_for_restart);
             #[cfg(all(unix, not(target_os = "macos")))]
-            linux_tray::run_tray_loop(paths, cli.data_dir, quiet_if_running);
+            linux_tray::run_tray_loop(paths, cli.data_dir, quiet_if_running, wait_for_restart);
         }
         TrayCmd::SpawnDetached { .. } => unreachable!(),
     }

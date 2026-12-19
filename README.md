@@ -109,9 +109,10 @@ agdeck tray start
 agdeck tray stop
 agdeck tray autostart on
 
-# 检测 GitHub Release 新版本与打开下载页（支持 --force / --json）
+# 检测 GitHub Release 新版本、自动拉取校验并替换更新，或打开下载页（支持 --force / --json）
 agdeck update check
 agdeck update check --force --json
+agdeck update apply                            # 自动下载当前平台 Release、校验 SHA-256 并事务替换本地程序
 agdeck update open
 agdeck config set --auto-check-updates true    # 开启或关闭启动/托盘自动检测更新
 

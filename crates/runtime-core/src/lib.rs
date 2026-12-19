@@ -51,12 +51,13 @@ pub use shortcut::{
 };
 pub use tray::{
     TRAY_WINDOW_CLASS, TraySingleInstanceGuard, TrayStartOutcome, TrayStatus,
-    TuiSingleInstanceGuard, acquire_tray_single_instance, acquire_tui_single_instance,
-    clear_current_tray_instance_record, ensure_console_stdio_attached, ensure_tray_started,
-    find_cli_exe, find_cli_exe_near, find_tray_exe, find_tray_exe_near, focus_existing_tui_window,
-    format_tray_autostart_command, inspect_tray_status, is_running_tray_stale, is_same_exe_path,
-    is_tray_autostart_enabled, is_tray_running, is_tui_running, refresh_tui_instance_hwnd,
-    set_tray_autostart, should_sync_autostart_command, spawn_console_process, stop_tray_helper,
+    TuiSingleInstanceGuard, acquire_tray_single_instance, acquire_tray_single_instance_with_retry,
+    acquire_tui_single_instance, clear_current_tray_instance_record, ensure_console_stdio_attached,
+    ensure_tray_started, find_cli_exe, find_cli_exe_near, find_tray_exe, find_tray_exe_near,
+    focus_existing_tui_window, format_tray_autostart_command, inspect_tray_status,
+    is_running_tray_stale, is_same_exe_path, is_tray_autostart_enabled, is_tray_running,
+    is_tui_running, refresh_tui_instance_hwnd, set_tray_autostart, should_sync_autostart_command,
+    spawn_console_process, spawn_tray_restart_process, start_tray_from_exe, stop_tray_helper,
     tray_instance_hash, tray_mutex_name, tray_window_title, tui_mutex_name,
     write_current_tray_instance_record,
 };
@@ -65,9 +66,12 @@ pub use uac_bridge::{
     run_patch_with_ondemand_uac,
 };
 pub use updater::{
-    AUTO_CHECK_TTL_SECS, CURRENT_VERSION, ERROR_RETRY_TTL_SECS, GITHUB_REPO, RELEASES_PAGE_URL,
-    ReleaseAssetInfo, UpdateCheckCache, check_github_release_update, is_newer_version,
-    open_release_page, parse_github_release_json, parse_release_version,
+    AUTO_CHECK_TTL_SECS, CURRENT_VERSION, ERROR_RETRY_TTL_SECS, GITHUB_REPO, InstallLayout,
+    RELEASES_PAGE_URL, ReleaseAssetInfo, UpdateApplyOptions, UpdateApplyReport, UpdateCheckCache,
+    apply_github_release_update, apply_release_archive_bytes, check_github_release_update,
+    cleanup_stale_old_binaries, detect_install_layout, is_newer_version, open_release_page,
+    parse_github_release_json, parse_release_version, parse_sha256sums_for_asset,
+    select_platform_release_asset, select_release_asset_for_target,
 };
 
 #[cfg(test)]

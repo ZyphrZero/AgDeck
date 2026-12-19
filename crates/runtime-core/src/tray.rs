@@ -156,6 +156,28 @@ pub fn acquire_tray_single_instance(paths: &AppPaths) -> Result<Option<TraySingl
     }
 }
 
+/// Acquire the per-data-dir single-instance tray lock, optionally polling up to `wait_timeout`
+/// so a newly updated `agdeck-tray --wait-for-restart` child smoothly takes over as soon as the
+/// outgoing tray instance releases its lock.
+pub fn acquire_tray_single_instance_with_retry(
+    paths: &AppPaths,
+    wait_timeout: std::time::Duration,
+) -> Result<Option<TraySingleInstanceGuard>> {
+    if wait_timeout.is_zero() {
+        return acquire_tray_single_instance(paths);
+    }
+    let deadline = std::time::Instant::now() + wait_timeout;
+    loop {
+        if let Some(guard) = acquire_tray_single_instance(paths)? {
+            return Ok(Some(guard));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+}
+
 /// Persist the current tray process identity so status/upgrade checks remain accurate across
 /// Windows desktops/UIPI boundaries and Unix sessions.
 pub fn write_current_tray_instance_record(paths: &AppPaths) {
@@ -1130,6 +1152,92 @@ fn spawn_tray_process(
     #[cfg(not(target_os = "macos"))]
     drop(child);
     Ok(())
+}
+
+/// Start `tray_exe` directly after an in-place binary update (used by CLI/TUI updaters).
+pub fn start_tray_from_exe(
+    tray_exe: &Path,
+    paths: &AppPaths,
+    custom_data_dir: Option<&Path>,
+    quiet_if_running: bool,
+) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let data_dir = macos_data_dir_override(custom_data_dir)?;
+    #[cfg(target_os = "macos")]
+    let custom_data_dir = data_dir.as_deref();
+    let _ = paths;
+    #[cfg(any(windows, unix))]
+    {
+        spawn_tray_process(tray_exe, custom_data_dir, quiet_if_running)?;
+        sync_autostart_if_needed(tray_exe, custom_data_dir);
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (tray_exe, custom_data_dir, quiet_if_running);
+        Ok(())
+    }
+}
+
+/// Spawn a detached `agdeck-tray --wait-for-restart` replacement process without blocking the
+/// outgoing tray instance (allowing the outgoing tray to drop its single-instance lock immediately).
+pub fn spawn_tray_restart_process(tray_exe: &Path, custom_data_dir: Option<&Path>) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
+        let mut args = Vec::new();
+        if let Some(dir) = custom_data_dir {
+            args.push("--data-dir".to_string());
+            args.push(dir.to_string_lossy().into_owned());
+        }
+        args.push("tray".to_string());
+        args.push("--quiet-if-running".to_string());
+        args.push("--wait-for-restart".to_string());
+        spawn_windows_clean_stdio(
+            tray_exe,
+            &args,
+            tray_exe.parent(),
+            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        )
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        #[cfg(target_os = "macos")]
+        let data_dir = macos_data_dir_override(custom_data_dir)?;
+        #[cfg(target_os = "macos")]
+        let custom_data_dir = data_dir.as_deref();
+
+        let mut cmd = Command::new(tray_exe);
+        if let Some(dir) = custom_data_dir {
+            cmd.arg("--data-dir").arg(dir);
+        }
+        cmd.args(["tray", "--quiet-if-running", "--wait-for-restart"]);
+        if let Some(parent) = tray_exe.parent().filter(|d| d.is_dir()) {
+            cmd.current_dir(parent);
+        }
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| {
+                RuntimeError::Tray(format!(
+                    "Failed to spawn replacement tray {}: {e}",
+                    tray_exe.display()
+                ))
+            })?;
+        drop(child);
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (tray_exe, custom_data_dir);
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "macos")]

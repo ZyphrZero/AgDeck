@@ -60,6 +60,7 @@ pub enum TrayAction {
     RefreshQuotas,
     LaunchApp,
     LaunchIde,
+    UpdateApply,
     UpdateOpen,
     UpdateCheck,
     SelectExit(usize),
@@ -79,6 +80,7 @@ impl TrayAction {
             Self::RefreshQuotas => "refresh_quotas".into(),
             Self::LaunchApp => "launch_app".into(),
             Self::LaunchIde => "launch_ide".into(),
+            Self::UpdateApply => "update_apply".into(),
             Self::UpdateOpen => "update_open".into(),
             Self::UpdateCheck => "update_check".into(),
             Self::SelectExit(i) => format!("exit:{i}"),
@@ -98,6 +100,7 @@ impl TrayAction {
             "refresh_quotas" => Some(Self::RefreshQuotas),
             "launch_app" => Some(Self::LaunchApp),
             "launch_ide" => Some(Self::LaunchIde),
+            "update_apply" => Some(Self::UpdateApply),
             "update_open" => Some(Self::UpdateOpen),
             "update_check" => Some(Self::UpdateCheck),
             "quit" => Some(Self::Quit),
@@ -119,6 +122,43 @@ pub enum TrayOutcome {
     Info(String, String),
     Error(String, String),
     AskOpenUrl(String, String, String),
+    AskApplyUpdate {
+        title: String,
+        message: String,
+    },
+    SelfUpdated {
+        title: String,
+        message: String,
+        tray_exe: PathBuf,
+        custom_data_dir: Option<PathBuf>,
+    },
+}
+
+pub enum PostOutcomeAction {
+    None,
+    TriggerUpdateApply,
+    RestartAndQuit {
+        tray_exe: PathBuf,
+        custom_data_dir: Option<PathBuf>,
+    },
+}
+
+pub fn format_tray_update_confirm_prompt(snap: &TraySnapshot, is_zh: bool) -> String {
+    let tag = snap
+        .update_info
+        .as_ref()
+        .filter(|u| u.has_available_update())
+        .and_then(|u| u.display_latest_label())
+        .unwrap_or_else(|| "latest".into());
+    if is_zh {
+        format!(
+            "确认从 GitHub Release 自动拉取 {tag}，校验 SHA-256 并替换当前 AgDeck 程序（当前 v{CURRENT_VERSION}）？\n\n更新完成后系统托盘将自动重启。"
+        )
+    } else {
+        format!(
+            "Download {tag} from GitHub Releases, verify SHA-256, and replace local AgDeck binaries (current v{CURRENT_VERSION})?\n\nThe system tray will automatically restart when finished."
+        )
+    }
 }
 
 pub struct TrayRecordCleanup(pub AppPaths);
@@ -582,16 +622,19 @@ pub fn execute_background_action(
                             details.push_str(&preview);
                         }
                         details.push_str(if is_zh {
-                            "\n\n是否立即在浏览器打开 GitHub Release 下载页？"
+                            "\n\n是否立即自动拉取 Release 校验并替换更新（完成后自动重启托盘）？"
                         } else {
-                            "\n\nOpen the GitHub Release download page in your browser now?"
+                            "\n\nAutomatically download, verify SHA-256, and install this update now (tray will restart automatically)?"
                         });
                         let title = if is_zh {
                             format!("AgDeck — 发现新版本 {ver}")
                         } else {
                             format!("AgDeck — New Release {ver}")
                         };
-                        TrayOutcome::AskOpenUrl(title, details, info.release_url)
+                        TrayOutcome::AskApplyUpdate {
+                            title,
+                            message: details,
+                        }
                     } else if info.no_release_yet {
                         let msg = if is_zh {
                             format!(
@@ -633,6 +676,97 @@ pub fn execute_background_action(
                     },
                     e.to_string(),
                 ),
+            }
+        }
+        TrayAction::UpdateApply => {
+            let cfg = AppConfig::load_or_default(&paths).unwrap_or_default();
+            let opts = runtime_core::UpdateApplyOptions {
+                force_reinstall: false,
+                allow_cargo_dir: false,
+                // Tray handles its own clean shutdown + `--wait-for-restart` respawn via `SelfUpdated`.
+                restart_tray: false,
+                custom_data_dir: custom_data_dir.clone(),
+                override_current_exe: None,
+            };
+            match runtime_core::apply_github_release_update(&paths, &cfg, &opts) {
+                Ok(rep) if rep.updated => {
+                    let tui_open = runtime_core::is_tui_running(&paths);
+                    let title = if is_zh {
+                        format!("AgDeck — 已更新至 {}", rep.target_tag)
+                    } else {
+                        format!("AgDeck — Updated to {}", rep.target_tag)
+                    };
+                    let mut msg = if is_zh {
+                        format!(
+                            "已自动拉取并替换更新：v{} -> {}{}\n\n点击「确定」后将自动重启系统托盘。",
+                            rep.previous_version,
+                            rep.target_tag,
+                            if rep.sha256_verified {
+                                "（SHA-256 校验通过）"
+                            } else {
+                                ""
+                            }
+                        )
+                    } else {
+                        format!(
+                            "Successfully updated AgDeck: v{} -> {}{}\n\nClick OK to restart the system tray into the new build.",
+                            rep.previous_version,
+                            rep.target_tag,
+                            if rep.sha256_verified {
+                                " (SHA-256 verified)"
+                            } else {
+                                ""
+                            }
+                        )
+                    };
+                    if tui_open {
+                        msg.push_str(if is_zh {
+                            "\n（已打开的控制台窗口重开后即可使用新版本。）"
+                        } else {
+                            "\n(Reopen any running console window to use the new version.)"
+                        });
+                    }
+                    TrayOutcome::SelfUpdated {
+                        title,
+                        message: msg,
+                        tray_exe: rep.tray_exe,
+                        custom_data_dir,
+                    }
+                }
+                Ok(rep) => {
+                    let msg = if is_zh {
+                        format!(
+                            "当前已是最新版本：v{}（GitHub 最新 Release：{}）",
+                            rep.previous_version, rep.target_tag
+                        )
+                    } else {
+                        format!(
+                            "You are already on the latest version: v{} (GitHub latest: {})",
+                            rep.previous_version, rep.target_tag
+                        )
+                    };
+                    TrayOutcome::Info("AgDeck".into(), msg)
+                }
+                Err(e) => {
+                    let fallback_url = snap
+                        .update_info
+                        .as_ref()
+                        .map(|u| u.release_url.clone())
+                        .unwrap_or_else(|| runtime_core::RELEASES_PAGE_URL.to_string());
+                    let title = if is_zh {
+                        "AgDeck — 自动更新未完成".into()
+                    } else {
+                        "AgDeck — Auto-Update Failed".into()
+                    };
+                    let msg = if is_zh {
+                        format!("{e}\n\n是否在浏览器打开 GitHub Release 下载页手动更新？")
+                    } else {
+                        format!(
+                            "{e}\n\nOpen the GitHub Release page in your browser to download manually?"
+                        )
+                    };
+                    TrayOutcome::AskOpenUrl(title, msg, fallback_url)
+                }
             }
         }
         TrayAction::ExitTakeover => {
@@ -946,16 +1080,42 @@ pub fn execute_background_action(
     }
 }
 
-pub fn present_outcome(outcome: TrayOutcome) {
+pub fn present_outcome(outcome: TrayOutcome) -> PostOutcomeAction {
     match outcome {
-        TrayOutcome::None => {}
-        TrayOutcome::Info(title, msg) => show_info(&title, &msg),
-        TrayOutcome::Error(title, msg) => show_error(&title, &msg),
+        TrayOutcome::None => PostOutcomeAction::None,
+        TrayOutcome::Info(title, msg) => {
+            show_info(&title, &msg);
+            PostOutcomeAction::None
+        }
+        TrayOutcome::Error(title, msg) => {
+            show_error(&title, &msg);
+            PostOutcomeAction::None
+        }
         TrayOutcome::AskOpenUrl(title, msg, url) => {
             if ask_yes_no(&title, &msg)
                 && let Err(e) = open_release_page(Some(&url))
             {
                 show_error("AgDeck", &e.to_string());
+            }
+            PostOutcomeAction::None
+        }
+        TrayOutcome::AskApplyUpdate { title, message } => {
+            if ask_yes_no(&title, &message) {
+                PostOutcomeAction::TriggerUpdateApply
+            } else {
+                PostOutcomeAction::None
+            }
+        }
+        TrayOutcome::SelfUpdated {
+            title,
+            message,
+            tray_exe,
+            custom_data_dir,
+        } => {
+            show_info(&title, &message);
+            PostOutcomeAction::RestartAndQuit {
+                tray_exe,
+                custom_data_dir,
             }
         }
     }
@@ -1429,6 +1589,7 @@ mod tests {
             TrayAction::RefreshQuotas,
             TrayAction::LaunchApp,
             TrayAction::LaunchIde,
+            TrayAction::UpdateApply,
             TrayAction::UpdateOpen,
             TrayAction::UpdateCheck,
             TrayAction::SelectExit(3),

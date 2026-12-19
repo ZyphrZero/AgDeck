@@ -362,6 +362,7 @@ fn main() -> Result<()> {
 
     let paths = AppPaths::resolve(cli.data_dir.as_deref())?;
     paths.ensure_dirs()?;
+    let _ = runtime_core::cleanup_stale_old_binaries(None);
     let mut config = AppConfig::load_or_default(&paths)?;
     let mut secrets = SecretStore::load_or_default(&paths)?;
 
@@ -369,7 +370,7 @@ fn main() -> Result<()> {
     let i18n = I18n::load(lang_pref)?;
 
     let Some(cmd) = cli.command else {
-        return tui::run_tui(
+        let relaunch = tui::run_tui(
             paths,
             cli.data_dir,
             config,
@@ -377,7 +378,11 @@ fn main() -> Result<()> {
             i18n,
             cli.theme.as_deref(),
             cli.style.as_deref(),
-        );
+        )?;
+        if let Some(next) = relaunch {
+            relaunch_updated_cli_in_place(&next)?;
+        }
+        return Ok(());
     };
 
     match cmd {
@@ -571,6 +576,9 @@ fn main() -> Result<()> {
                                 println!("  - {} ({:.1} MB)", a.name, a.size as f64 / 1_048_576.0);
                             }
                         }
+                        println!(
+                            "hint            = Run `agdeck update apply` to auto-download & replace binaries"
+                        );
                     } else if let Some(ref err) = u.last_error {
                         println!("status          = [CACHED ERROR] {err}");
                         println!("hint            = Run `agdeck update check --force` to retry");
@@ -585,6 +593,69 @@ fn main() -> Result<()> {
                     }
                     if let Some(ref via) = u.via_proxy {
                         println!("checked_via     = {via}");
+                    }
+                })?;
+            }
+            UpdateCmd::Apply {
+                force,
+                no_restart_tray,
+            } => {
+                if !cli.json {
+                    eprintln!(
+                        "Checking GitHub Releases ({}) and downloading latest package...",
+                        runtime_core::GITHUB_REPO
+                    );
+                }
+                let opts = runtime_core::UpdateApplyOptions {
+                    force_reinstall: force,
+                    allow_cargo_dir: force,
+                    restart_tray: !no_restart_tray,
+                    custom_data_dir: cli.data_dir.clone(),
+                    override_current_exe: None,
+                };
+                let rep = runtime_core::apply_github_release_update(&paths, &config, &opts)?;
+                emit(&rep, cli.json, |r| {
+                    if !r.updated {
+                        println!(
+                            "[OK] Already on the latest release: v{} (GitHub latest: {})",
+                            r.previous_version, r.target_tag
+                        );
+                        println!("     Pass `--force` to re-download and reinstall.");
+                    } else {
+                        println!(
+                            "[OK] Updated AgDeck v{} -> {}",
+                            r.previous_version, r.target_tag
+                        );
+                        if let Some(ref asset) = r.asset_name {
+                            println!(
+                                "     Asset   : {} ({:.2} MB, via {})",
+                                asset,
+                                r.asset_size as f64 / 1_048_576.0,
+                                r.via_proxy.as_deref().unwrap_or("direct")
+                            );
+                        }
+                        if let Some(ref sha) = r.sha256 {
+                            println!(
+                                "     SHA-256 : {} ({})",
+                                sha,
+                                if r.sha256_verified {
+                                    "verified"
+                                } else {
+                                    "unverified — no manifest published"
+                                }
+                            );
+                        }
+                        for f in &r.replaced_files {
+                            println!("     Replaced: {}", f.display());
+                        }
+                        if r.tray_restarted {
+                            println!("     Tray    : Restarted system tray helper with new build");
+                        } else if r.tray_was_running && no_restart_tray {
+                            println!("     Tray    : Stopped previous tray (--no-restart-tray)");
+                        }
+                    }
+                    for w in &r.warnings {
+                        eprintln!("[WARN] {w}");
                     }
                 })?;
             }
@@ -2346,5 +2417,32 @@ fn print_quota_cache_table(store: &app_core::AccountStore, cache: &QuotaCacheFil
                 );
             }
         }
+    }
+}
+
+fn relaunch_updated_cli_in_place(next: &tui::TuiRelaunchRequest) -> Result<()> {
+    let forwarded_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut cmd = std::process::Command::new(&next.cli_exe);
+    cmd.args(&forwarded_args)
+        .env("AGDECK_POST_UPDATE_BANNER", &next.banner);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        bail!(
+            "Updated binaries installed, but failed to exec {}: {err}",
+            next.cli_exe.display()
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status().with_context(|| {
+            format!(
+                "Updated binaries installed, but failed to launch {}",
+                next.cli_exe.display()
+            )
+        })?;
+        std::process::exit(status.code().unwrap_or(0));
     }
 }

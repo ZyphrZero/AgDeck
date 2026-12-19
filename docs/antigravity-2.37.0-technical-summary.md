@@ -367,3 +367,28 @@ Go `pclntab`（Go 1.20+ 格式，magic `0xfffffff1`）：
 
 - **实机结果**：`ag-patcher patch --target app` → `applied=["hasValidAuth=true (x64) @ 0x245f9a1", "ineligible->inexigible (25x)"]`；自动更新后旧 `.agybak` 已被清除，补丁重新生成 2.41.3 原版备份（239,342,232 B）；补丁前后仅 30 字节不同（Gate 1 5 字节 + 25 处字符串各 1 字节），`ineligible` 0 处 / `inexigible` 25 处；`agdeck patch status` → `app 2.41.3 patched`。
 - **结论**：2.41.3 为同系列小版本，全部门控偏移随二进制布局前移但字节模式不变；`patcher-core` 通过字节签名动态定位，无需新增门控，直接重打补丁即可。
+
+### 7.7 2.42.0 复验（2026-12-19）
+
+> **采样日期**：2026-12-19  
+> **目标样本**：自动更新后的 `Antigravity APP 2.42.0`（`language_server.exe` 251,691,160 B，`2026-12-18 05:09`，`app.asar` `version: "2.42.0"`）
+
+- **工具链变化**：Go 由 `cl/1038649476` 升级为 **`go1.28-20261211-RC00 cl/1042562424 +8b66a5f510`**（与 agy 1.6.0/1.6.1 同批次）；仍带 Authenticode 签名。文件体积 +12,348,928 B（239,342,232 → 251,691,160 B）。
+- **布局**：`pclntab` 偏移 **`0x05dc5e20`**（`nfunc = 267,522`，`nfiles = 6,995`，`funcnameOffset = 0x48`，`cuOffset = 0x1dcecf8`，`filetabOffset = 0x1e767e0`，`pctabOffset = 0x1ee6168`，`pclnOffset = 0x2bf4620`）；`.text` `raw 0x600 / RS 0x04c1b400`，`.rdata` `raw 0x04c1ba00 / RS 0x079e8e00`，`.data` `raw 0x0c604800 / RS 0x0237c200`，`.pdata` `raw 0x0e980a00 / RS 0x0042b000`，`protodes` `raw 0x0edb2000 / RS 0x0000b600`，`.reloc` `raw 0x0edbd600 / RS 0x00248200`。
+
+2.42.0 关键业务函数（`file` 偏移）：
+
+| 函数全名（省略 `google3/third_party/jetski/language_server/` 前缀） | file 范围 | 大小 |
+| --- | --- | ---: |
+| `auth_client/authclient.(*PersonalAuthValidator).Validate` | `0x2534fc0 .. 0x2535200` | 576 B |
+| `auth_client/authclient.(*InternalAuthValidator).Validate` | `0x2534d60 .. 0x2534fc0` | 608 B（2.41.3 为 448 B） |
+| `auth_client/authclient.(*EnterpriseAuthValidator).Validate` | `0x2535300 .. 0x2535c20` | 2,336 B |
+| `auth_client/authclient.ValidateAndOnboardAccount` | `0x2535c20 .. 0x2536360` | 1,856 B（2.41.3 为 960 B） |
+| `auth_client/authclient.(*AuthClient).GetAuthStatus` | `0x25099e0 .. 0x2509e60` | 1,152 B |
+| `code_assist_client/codeassistclient.(*CodeAssistClient).fetchLoadCodeAssistResponse` | `0x24cac40 .. 0x24cbfc0` | 4,992 B |
+
+- **Gate 1 直接命中**：文件偏移 **`0x25350a1`**（`(*PersonalAuthValidator).Validate` 内 `+0xe1`），字节与 2.41.1/2.41.3 完全一致（`80 78 08 00 74 47 48 8b 94 24 88 00 00 00 48 89 50 60`），现有 `MANAGER_AUTH_X64_SIG` 通配签名无需改动；`ValidateAndOnboardAccount` / `InternalAuthValidator` 体积变化未影响门控结构。
+- **Gate 2 不变**：`b"ineligible"` 仍为 **25 处**且全部位于 `.rdata`（`.text` 0 处），偏移：
+  `0x04c94533, 0x04caec46, 0x04d4a133, 0x04da63fb, 0x04de1c8c, 0x04e0513b, 0x0502322c, 0x0502328e, 0x05067efe, 0x05067f67, 0x051d6693, 0x051d66e2, 0x05629ff0, 0x0562a02c, 0x0703c8da, 0x0b7322cb, 0x0b986e60, 0x0b986e76, 0x0b986e94, 0x0bf10c67, 0x0bf10c7e, 0x0bf10ce9, 0x0bf356ce, 0x0bf356e5, 0x0bf35757`
+- **实机结果**：`ag-patcher patch --target app` → `applied=["hasValidAuth=true (x64) @ 0x25350a1", "ineligible->inexigible (25x)"]`；重新生成 2.42.0 原版 `.agybak`（251,691,160 B）；仅 30 字节不同（Gate 1 5 字节 + 25 处字符串各 1 字节）；`ineligible` 0 处 / `inexigible` 25 处；状态 `patched`。
+- **结论**：2.42.0 虽跨 Go 工具链批次且部分认证函数体积变化，但双门控字节模式未变，v0.2.3 的 `patcher-core` 直接命中，无需新增门控。

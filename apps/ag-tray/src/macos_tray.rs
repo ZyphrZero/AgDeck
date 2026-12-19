@@ -1,15 +1,19 @@
 use crate::common::{
-    QuotaRowSummary, REFRESH_INTERVAL_MS, TrayAction, TrayHealth, TrayOutcome, TrayRecordCleanup,
-    TraySnapshot, ask_yes_no, build_tooltip_text, execute_background_action, format_quota_text,
-    load_i18n_for, open_console_tui, present_outcome, render_status_icon_rgba,
-    run_background_update_check_once, sample_tray_snapshot, should_run_auto_quota_refresh,
-    should_run_auto_update_check, show_error, show_info, unix_signals,
+    PostOutcomeAction, QuotaRowSummary, REFRESH_INTERVAL_MS, TrayAction, TrayHealth, TrayOutcome,
+    TrayRecordCleanup, TraySnapshot, ask_yes_no, build_tooltip_text, execute_background_action,
+    format_quota_text, format_tray_update_confirm_prompt, load_i18n_for, open_console_tui,
+    present_outcome, render_status_icon_rgba, run_background_update_check_once,
+    sample_tray_snapshot, should_run_auto_quota_refresh, should_run_auto_update_check, show_error,
+    show_info, unix_signals,
 };
 use crate::menu::{MenuRow, Selector, build_menu};
 use app_core::{AppConfig, AppPaths, SecretStore};
 use objc2_app_kit::{NSImage, NSMenu};
 use objc2_foundation::NSString;
-use runtime_core::{acquire_tray_single_instance, open_release_page, refresh_all_accounts_quota};
+use runtime_core::{
+    acquire_tray_single_instance_with_retry, open_release_page, refresh_all_accounts_quota,
+    spawn_tray_restart_process,
+};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,6 +117,7 @@ fn action_symbol(action: TrayAction) -> &'static str {
         TrayAction::ExitTakeover => "arrow.triangle.swap",
         TrayAction::ExitDisable => "minus.circle",
         TrayAction::ToggleProxyMode => "arrow.left.arrow.right",
+        TrayAction::UpdateApply => "arrow.down.circle.fill",
         TrayAction::UpdateOpen => "arrow.up.right.square",
         TrayAction::UpdateCheck => "arrow.down.circle",
         TrayAction::Quit => "power",
@@ -383,8 +388,9 @@ fn spawn_guarded_action(
             };
             let paths = rt.paths.clone();
             let data_dir = rt.custom_data_dir.clone();
+            let snap_for_exec = snap.clone();
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                execute_background_action(action, paths, data_dir, snap, is_zh)
+                execute_background_action(action, paths, data_dir, snap_for_exec, is_zh)
             })) {
                 Ok(out) => out,
                 Err(_) => {
@@ -399,7 +405,25 @@ fn spawn_guarded_action(
         if !rt.shutting_down.load(Ordering::Acquire) {
             trigger_background_refresh(&rt, true);
         }
-        present_outcome(outcome);
+        match present_outcome(outcome) {
+            PostOutcomeAction::None => {}
+            PostOutcomeAction::TriggerUpdateApply => {
+                if !rt.shutting_down.load(Ordering::Acquire) {
+                    spawn_guarded_action(rt, TrayAction::UpdateApply, snap, is_zh);
+                }
+            }
+            PostOutcomeAction::RestartAndQuit {
+                tray_exe,
+                custom_data_dir,
+            } => {
+                if let Err(e) = spawn_tray_restart_process(&tray_exe, custom_data_dir.as_deref()) {
+                    show_error("AgDeck", &e.to_string());
+                    return;
+                }
+                rt.shutting_down.store(true, Ordering::Release);
+                let _ = rt.proxy.send_event(MacUserEvent::Shutdown);
+            }
+        }
     });
 }
 
@@ -456,8 +480,18 @@ impl MenuBar {
     }
 }
 
-pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if_running: bool) {
-    let single_guard = match acquire_tray_single_instance(&paths) {
+pub fn run_tray_loop(
+    paths: AppPaths,
+    custom_data_dir: Option<PathBuf>,
+    quiet_if_running: bool,
+    wait_for_restart: bool,
+) {
+    let wait_dur = if wait_for_restart {
+        Duration::from_secs(6)
+    } else {
+        Duration::ZERO
+    };
+    let single_guard = match acquire_tray_single_instance_with_retry(&paths, wait_dur) {
         Ok(Some(g)) => g,
         Ok(None) => {
             if !quiet_if_running {
@@ -484,6 +518,12 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
             }
         };
     let record_cleanup = TrayRecordCleanup(paths.clone());
+    if wait_for_restart {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(450));
+            let _ = runtime_core::cleanup_stale_old_binaries(None);
+        });
+    }
     unix_signals::install_shutdown_handlers();
 
     let mut event_loop = EventLoopBuilder::<MacUserEvent>::with_user_event().build();
@@ -592,6 +632,15 @@ pub fn run_tray_loop(paths: AppPaths, custom_data_dir: Option<PathBuf>, quiet_if
                         std::thread::spawn(move || {
                             if let Err(e) = open_release_page(url.as_deref()) {
                                 show_error("AgDeck", &e.to_string());
+                            }
+                        });
+                    }
+                    TrayAction::UpdateApply => {
+                        let rt_clone = Arc::clone(&rt);
+                        std::thread::spawn(move || {
+                            let prompt = format_tray_update_confirm_prompt(&snap, is_zh);
+                            if ask_yes_no("AgDeck", &prompt) {
+                                spawn_guarded_action(rt_clone, action, snap, is_zh);
                             }
                         });
                     }

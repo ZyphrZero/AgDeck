@@ -3458,6 +3458,30 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                 };
                 (st.i18n.text("action.update.check").to_string(), badge, ok)
             }
+            SettingsItem::ApplyUpdate => {
+                let (badge, ok) = match st.update_info.as_ref() {
+                    Some(u) if u.has_available_update() => (
+                        format!(
+                            "[{} {}]",
+                            if is_zh { "可更新" } else { "Ready" },
+                            u.display_latest_label().unwrap_or_default()
+                        ),
+                        false,
+                    ),
+                    _ => (
+                        format!(
+                            "[{}]",
+                            if is_zh {
+                                "SHA-256 校验"
+                            } else {
+                                "SHA-256 Verified"
+                            }
+                        ),
+                        true,
+                    ),
+                };
+                (st.i18n.text("action.update.apply").to_string(), badge, ok)
+            }
             SettingsItem::ToggleAutoUpdate => (
                 st.i18n.text("action.update.toggle_auto").to_string(),
                 if st.config.ui.auto_check_updates {
@@ -3507,7 +3531,7 @@ fn render_settings(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                 st.logs_expanded,
             ),
         };
-        let badge_col = if matches!(item, SettingsItem::CheckUpdates)
+        let badge_col = if matches!(item, SettingsItem::CheckUpdates | SettingsItem::ApplyUpdate)
             && st
                 .update_info
                 .as_ref()
@@ -3675,13 +3699,13 @@ fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Lin
         SettingsItem::CheckUpdates => {
             let mut body = if is_zh {
                 format!(
-                    "当前版本：v{}（仓库 {}）。\n按 Enter 或右侧 [U] 立即联网检查 GitHub Releases 最新稳定版；发现新版本后可按 [O] 直接在浏览器打开下载页。",
+                    "当前版本：v{}（仓库 {}）。\n按 Enter 或右侧 [U] 立即联网检查 GitHub Releases 最新稳定版；发现新版本后可按 [I] 自动拉取并替换本地程序，或按 [O] 在浏览器打开下载页。",
                     runtime_core::CURRENT_VERSION,
                     runtime_core::GITHUB_REPO
                 )
             } else {
                 format!(
-                    "Current version: v{} ({}).\nPress Enter or [U] to check GitHub Releases now; press [O] to open the release download page in your browser.",
+                    "Current version: v{} ({}).\nPress Enter or [U] to check GitHub Releases now; press [I] to auto-download & replace binaries, or [O] to open in your browser.",
                     runtime_core::CURRENT_VERSION,
                     runtime_core::GITHUB_REPO
                 )
@@ -3739,6 +3763,25 @@ fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Lin
                 _ => runtime_core::RELEASES_PAGE_URL.to_string(),
             };
             plain_help_lines(p, st.i18n.text("action.update.check"), &body, &tech)
+        }
+        SettingsItem::ApplyUpdate => {
+            let asset_hint = st
+                .update_info
+                .as_ref()
+                .and_then(|u| runtime_core::select_platform_release_asset(u).ok())
+                .map(|a| a.name)
+                .unwrap_or_else(|| "agdeck-<platform>-<arch>".into());
+            let body = if is_zh {
+                "自动匹配当前操作系统与架构的 GitHub Release 归档包（优先走本地代理并回退直连），严格校验 SHA-256 摘要与二进制头，事务化替换 agdeck / agdeck-tray / ag-patcher（失败自动回滚），完成后自动重启托盘与当前控制台。"
+            } else {
+                "Automatically downloads the matching GitHub Release archive (proxy-first with direct fallback), verifies SHA-256 & binary headers, transactionally replaces agdeck / agdeck-tray / ag-patcher with automatic rollback, and restarts the tray & console."
+            };
+            plain_help_lines(
+                p,
+                st.i18n.text("action.update.apply"),
+                body,
+                &format!("CLI: agdeck update apply  |  Asset: {asset_hint}"),
+            )
         }
         SettingsItem::ToggleAutoUpdate => plain_help_lines(
             p,

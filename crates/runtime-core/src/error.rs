@@ -28,7 +28,7 @@ pub enum RuntimeError {
     Uac(String),
     #[error("Tray error: {0}")]
     Tray(String),
-    #[error("Update check error: {0}")]
+    #[error("Update error: {0}")]
     Update(String),
 }
 

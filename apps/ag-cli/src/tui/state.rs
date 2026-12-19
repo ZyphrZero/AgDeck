@@ -433,6 +433,7 @@ pub enum SettingsItem {
     TrayAutoStartWithTui,
     TrayWindowsAutostart,
     CheckUpdates,
+    ApplyUpdate,
     ToggleAutoUpdate,
     OpenTheme,
     ToggleLang,
@@ -441,11 +442,12 @@ pub enum SettingsItem {
 }
 
 impl SettingsItem {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::TrayToggleRunning,
         Self::TrayAutoStartWithTui,
         Self::TrayWindowsAutostart,
         Self::CheckUpdates,
+        Self::ApplyUpdate,
         Self::ToggleAutoUpdate,
         Self::OpenTheme,
         Self::ToggleLang,
@@ -459,6 +461,7 @@ impl SettingsItem {
             Self::TrayAutoStartWithTui => "tray.toggle_auto",
             Self::TrayWindowsAutostart => "tray.toggle_autostart",
             Self::CheckUpdates => "update.check",
+            Self::ApplyUpdate => "update.apply",
             Self::ToggleAutoUpdate => "update.toggle_auto",
             Self::OpenTheme => "ui.theme",
             Self::ToggleLang => "ui.lang",
@@ -466,6 +469,12 @@ impl SettingsItem {
             Self::ToggleLogs => "ui.toggle_logs",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuiRelaunchRequest {
+    pub cli_exe: PathBuf,
+    pub banner: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,6 +798,11 @@ pub fn builtin_commands() -> Vec<PaletteCommand> {
             section: Section::Settings,
         },
         PaletteCommand {
+            id: "update.apply",
+            label_key: "action.update.apply",
+            section: Section::Settings,
+        },
+        PaletteCommand {
             id: "update.open",
             label_key: "action.update.open",
             section: Section::Settings,
@@ -870,6 +884,7 @@ pub struct TuiState {
     pub style_idx: usize,
     pub logs: Vec<String>,
     pub should_quit: bool,
+    pub relaunch_request: Option<TuiRelaunchRequest>,
 
     /// Per-frame registered clickable hitboxes & scroll areas for full mouse interaction.
     pub click_regions: Vec<ClickRegion>,
@@ -978,6 +993,7 @@ impl TuiState {
                 chrono::Local::now().format("%H:%M:%S"),
             )],
             should_quit: false,
+            relaunch_request: None,
             click_regions: Vec::new(),
             list_area: None,
             log_area: None,
@@ -1580,7 +1596,34 @@ impl TuiState {
                     }
                     .into(),
                     cmd_id: "update.check".into(),
-                    accent: BtnTone::Primary,
+                    accent: if self
+                        .update_info
+                        .as_ref()
+                        .is_some_and(UpdateCheckCache::has_available_update)
+                    {
+                        BtnTone::Normal
+                    } else {
+                        BtnTone::Primary
+                    },
+                },
+                ActionButtonSpec {
+                    shortcut: Some("I"),
+                    label: if is_zh {
+                        "一键自动更新"
+                    } else {
+                        "Auto Update"
+                    }
+                    .into(),
+                    cmd_id: "update.apply".into(),
+                    accent: if self
+                        .update_info
+                        .as_ref()
+                        .is_some_and(UpdateCheckCache::has_available_update)
+                    {
+                        BtnTone::Primary
+                    } else {
+                        BtnTone::Normal
+                    },
                 },
                 ActionButtonSpec {
                     shortcut: Some("O"),

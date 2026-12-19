@@ -107,9 +107,10 @@ agdeck tray start
 agdeck tray stop
 agdeck tray autostart on
 
-# Check GitHub Releases for updates & open the download page (--force / --json supported)
+# Check GitHub Releases, auto-download & verify SHA-256 to replace binaries, or open Releases (--force / --json supported)
 agdeck update check
 agdeck update check --force --json
+agdeck update apply                            # Auto-download platform Release archive, verify SHA-256 & atomically replace binaries
 agdeck update open
 agdeck config set --auto-check-updates true    # Enable/disable background auto-check in TUI & Tray
 

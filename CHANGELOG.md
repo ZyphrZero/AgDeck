@@ -8,6 +8,10 @@
 
 ### Added
 
+- **跨平台 GitHub Release 自动拉取与事务替换自更新 (`runtime-core/updater.rs`, `ag-cli`, `ag-tray`)**：
+  - 新增 `agdeck update apply`（别名 `install` / `self`，支持 `--force`、`--no-restart-tray`、`--json`），同时在 TUI `[5] 托盘与设置`、命令面板与三端原生系统托盘菜单中提供一键自动更新入口；
+  - 自动匹配当前平台官方发布包（自动排除独立 `ag-patcher` 包），通过 `SHA256SUMS.txt` 或 GitHub Asset Digest 强制校验 SHA-256，内置纯 Rust `.zip` / `.tar.gz` 安全解包与路径穿越防护；
+  - 自动识别单入口目录（`bin/`）、扁平目录、macOS `AgDeck.app` Bundle 与 Cargo 构建目录（默认保护构建目录，需 `--force` 覆盖），支持 Windows 运行中可执行文件重命名旁路替换、启动时自动清理残留旧二进制，以及更新前后系统托盘平滑停启与单实例重试交接。
 - **`patcher-core` 跨平台二进制镜像与交叉引用层 (`image.rs`)**：统一解析 PE64、ELF64（支持 `.shstrtab` 节名解析与无节头 `PT_LOAD` 回退）、Mach-O 64 及 Fat/Universal (`0xCAFEBABE`) 多架构切片，提供 `file_off <-> VA` 双向地址映射、可执行代码段枚举，以及 x64 RIP-relative 与 ARM64 `ADRP + ADD/LDR` / `ADR` 交叉引用扫描。
 - **`patcher-core` 零拷贝 Go `pclntab` 符号表解析器 (`pclntab.rs`)**：原生支持 Go 1.18/1.19 (`0xFFFFFFF0`) 与 Go 1.20+ (`0xFFFFFFF1`) 格式，实现 `pcHeader.textStart`、`runtime.firstmoduledata` 锚点探测与 `.text`/`__text` 段基址三级 `textStart` 恢复；支持精确后缀匹配、闭包族匹配（如 `handleAuthResult.func*`）及 `O(log n)` 文件偏移反查所属函数 (`func_containing_file_off`)。
 - **`patcher-core` 指令级语义解析与动态机器码合成 (`semantic.rs`, `arm64_codec.rs`)**：接入 `iced-x86`（x64 解码/编码）与零外部依赖 `arm64_codec`（AArch64 解码/编码与分支目标提取），在函数级作用域内支持 `Unpatched` / `Patched` 双态语义识别与动态补丁合成：
@@ -17,6 +21,7 @@
   - `store.newOrchestratorRole`（CLI Orchestrator 隐藏模型解限三门控组，x64）：通过 `runtime.memequal` 调用目标定位分区过滤点，动态提取帧大小 `FRAME`、循环下标栈槽 `SLOT` 与内层 `continue` 相对位移 `rel8` 实时合成补丁字节，告别因栈槽漂移反复手工追加版本签名组。
 - **`patcher-core` 覆盖区间内部跳转目标安全护栏**：在合成多字节指令补丁前自动扫描目标函数内全部分支落点，若待覆盖区间的内部字节存在跳转目标则主动拒绝合成，确保控制流安全。
 - **`ag-patcher diagnose` 只读深度诊断子命令 (`diagnose.rs`, `ag-patcher-cli`)**：支持 `--target app|ide|cli|vscode|all`、`--path <FILE>` 与 `--json`，输出容器架构切片、Go `pclntab` 元数据、关键业务函数区间、各门控命中层级（语义解析 / 函数作用域签名 / 可执行段签名）及门控异常时的排障定位信息。
+- **文档**：补充 Antigravity APP `2.42.0` 与 `agy` CLI `1.6.1` 布局、函数偏移与门控实机复验记录，并更新中英文 README 自更新命令说明。
 
 ### Changed
 

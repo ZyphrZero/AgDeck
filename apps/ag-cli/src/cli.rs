@@ -74,7 +74,7 @@ pub enum Commands {
         #[command(subcommand)]
         action: TrayCmd,
     },
-    /// Check GitHub Releases for AgDeck updates or open the latest release page
+    /// Check, auto-download & install GitHub Release updates, or open the latest release page
     Update {
         #[command(subcommand)]
         action: UpdateCmd,
@@ -211,6 +211,16 @@ pub enum UpdateCmd {
         /// Bypass local 6h cache and query GitHub Releases API immediately
         #[arg(long)]
         force: bool,
+    },
+    /// Automatically download, verify SHA-256, and replace local AgDeck binaries from the latest GitHub Release
+    #[command(visible_alias = "install", alias = "self")]
+    Apply {
+        /// Reinstall the latest GitHub Release even if already up to date (also allows updating a Cargo build directory)
+        #[arg(long)]
+        force: bool,
+        /// Do not automatically restart the system tray helper after updating
+        #[arg(long)]
+        no_restart_tray: bool,
     },
     /// Open the latest GitHub Release page in the default browser
     Open,

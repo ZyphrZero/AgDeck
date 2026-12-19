@@ -202,6 +202,10 @@ pub fn build_menu(snap: &TraySnapshot, busy: bool, now: i64) -> Vec<MenuRow> {
         .and_then(|info| info.display_latest_label())
     {
         rows.push(MenuRow::Action(
+            TrayAction::UpdateApply,
+            i18n.format("tray.update_apply", &[("tag", &tag)]),
+        ));
+        rows.push(MenuRow::Action(
             TrayAction::UpdateOpen,
             i18n.format("tray.release", &[("tag", &tag)]),
         ));
@@ -361,5 +365,34 @@ mod tests {
                 .any(|row| matches!(row, MenuRow::Note(text) if text.contains("403")))
         );
         assert!(!rows.iter().any(|row| matches!(row, MenuRow::Quota(_))));
+    }
+
+    #[test]
+    fn available_update_exposes_auto_apply_and_release_page_actions() {
+        let mut snap = snapshot();
+        snap.update_info = Some(runtime_core::UpdateCheckCache {
+            current_version: runtime_core::CURRENT_VERSION.into(),
+            latest_version: Some("9.9.9".into()),
+            latest_tag: Some("v9.9.9".into()),
+            release_name: None,
+            release_url: "https://github.com/ZyphrZero/AgDeck/releases/tag/v9.9.9".into(),
+            published_at: None,
+            body_excerpt: None,
+            assets: Vec::new(),
+            has_update: true,
+            no_release_yet: false,
+            checked_at_ts: 1_700_000_000,
+            last_error: None,
+            via_proxy: None,
+        });
+        let rows = build_menu(&snap, false, 0);
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Action(TrayAction::UpdateApply, lbl) if lbl.contains("v9.9.9")
+        )));
+        assert!(rows.iter().any(|r| matches!(
+            r,
+            MenuRow::Action(TrayAction::UpdateOpen, lbl) if lbl.contains("v9.9.9")
+        )));
     }
 }

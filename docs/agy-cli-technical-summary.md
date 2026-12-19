@@ -415,3 +415,60 @@ applied=["orchestrator role loop 2-pass (x64, 1.5.31+) @ 0x5293ab9",
 
 - 过期备份（1.5.31 的 308,200,680 B）在补丁时自动刷新为 1.6.0 原版（322,088,240 B）；`agy --version` 仍输出 `1.6.0`；`ag-patcher status --target cli` → `patched / patched`；`agdeck patch status` → `cli patched patched`。
 - 回归：`cargo test -p patcher-core` 13 项全过（新增 `cli_x64_v160_orchestrator_gates_roundtrip`）。
+
+### 7.8 1.6.1 复验（2026-12-19）
+
+> **采样日期**：2026-12-19  
+> **目标样本**：自动更新后的 Windows x64 `agy.exe` `1.6.1`（325,098,784 B，`2026-12-19 14:30`，`agy --version` 输出 `1.6.1`；1.6.0 被重命名为 `agy.exe.1797661813507301500.old`）
+
+**版本与布局**
+- Go 工具链不变：`go1.28-20261211-RC00 cl/1042562424 +8b66a5f510`，仍带 `CN=Google LLC` Authenticode 签名；文件体积 +3,010,544 B（322,088,240 → 325,098,784 B）。
+- `pclntab` 偏移 **`0x073c7d00`**：`nfunc = 294,186`，`nfiles = 8,104`，`funcnameOffset = 0x48`，`cuOffset = 0x293b120`，`filetabOffset = 0x29f95d8`，`pctabOffset = 0x2a75fc0`，`pclnOffset = 0x3a27d80`。
+- 关键节：`.text` `raw 0x600 / RS 0x05f14400`，`.rdata` `raw 0x05f14a00 / RS 0x0a7dce00`，`.data` `raw 0x106f1800 / RS 0x0156da00`，`.pdata` `raw 0x11c5f200 / RS 0x004f2400`，`protodes` `raw 0x12157c00`，`.reloc` `raw 0x12163200`。
+
+**关键函数（file 偏移）**
+
+| 函数全名（省略 `google3/third_party/jetski/` 前缀） | file 范围 | 大小 |
+| --- | --- | ---: |
+| `cli/backend/backend.(*ServerBackend).handleAuthResult.func1` | `0x4043a40 .. 0x4044100` | 1,728 B |
+| `cli/backend/backend.IneligibilityFromResult` | `0x3fd8500 .. 0x3fd8720` | 544 B |
+| `cli/backend/backend.(*AuthStatus).EligibilityError` | `0x3fd8140 .. 0x3fd8500` | 960 B |
+| `cli/backend/backend.isTransientEligibilityErr` | `0x4026280 .. 0x4026420` | 416 B |
+| `cli/store/store.newOrchestratorRole` | `0x53c3500 .. 0x53c44a0` | 4,000 B |
+| `language_server/auth_client/authclient.(*PersonalAuthValidator).Validate` | `0x3570760 .. 0x3570b40` | 992 B（1.6.0 为 576 B） |
+
+**资格门控（全部沿用现有签名，仅偏移变化）**
+
+| 门控 | 匹配 file | 写入 file（offset） | 说明 |
+| --- | --- | --- | --- |
+| `cli_x64_padded` | `0x3fd852f` | `0x3fd8538`（9） | 字节结构与 1.6.0 相同 |
+| `cli_x64_rcx` | `0x4043c0b` | `0x4043c14`（9） | 字节结构与 1.6.0 相同 |
+| `cli_elig_err_x64` | `0x3fd8140` | `0x3fd8140`（0） | 栈帧仍为 `sub rsp, 0x78` |
+| `cli_embedded_auth_x64` | `0x35708a2` | `0x35708a2` | **栈槽漂移**：`80 78 08 00 74 47 48 8b 94 24 98 00 00 00 48 89 50 60`（`[rsp+0x88]` → `[rsp+0x98]`），disp32 通配签名继续命中，fix `c6 40 08 01 90 90` 不变 |
+
+**Orchestrator 门控（`store.newOrchestratorRole`，帧 `0x2a0`）**
+
+- 函数帧仍为 `sub rsp, 0x2a0`，循环下标 `rdi` 仍存于 `[rsp+0x188]`（`[rbp-0x118]`，`0x1453c3f89: movq %rdi, 0x188(%rsp)`）。
+- `cli_orch_head_x64_v1531`：匹配 `0x53c3572`，写入 `0x53c3579`（VA `0x1453c3f79`，`addq $0x10,%rbx` → `6a 02 59 90`）。
+- `cli_orch_seen_x64_v1531`：匹配 `0x53c36a2`，写入 `0x53c36b3`（`0f 85 c0 fe ff ff` → `0f 1f 44 00 00 90`，回跳目标 `0x1453c3f79`）。
+- `cli_orch_cmp_x64_v160`：匹配 `0x53c3903`，写入 `0x53c3925`（offset 34），原版 `84 c0 0f 84 95 fd ff ff` → `3a 85 e8 fe ff ff 74 a6`；`[rbp-0x118]` 仍为循环下标槽，`je` 目标 VA `0x1453c42d3`（`0f 84 e9 fd ff ff` = `je 0x1453c40c2`），与 1.6.0 几何一致，**1.6.0 新增的 v160 门控直接命中，无需新版本组**。
+- 内嵌 UI ZIP 的 `orchestrator role filter off` 仍由原正则处理（写入 `0x11437964`）。
+
+**实机结果（2026-12-19）**
+
+```text
+> ag-patcher patch --target cli
+applied=["eligibility screen off (x64, padded helper) @ 0x3fd8538",
+         "eligibility screen off (x64, rcx) @ 0x4043c14",
+         "eligibility error nil (x64) @ 0x3fd8140",
+         "embedded server hasValidAuth=true (x64) @ 0x35708a2"]
+
+> ag-patcher orchestrator --target cli
+applied=["orchestrator role loop 2-pass (x64, 1.5.31+) @ 0x53c3579",
+         "orchestrator role dedup bypass (x64, 1.5.31+) @ 0x53c36b3",
+         "orchestrator role partition filter (x64, 1.6.0+) @ 0x53c3925",
+         "orchestrator role filter off (embedded UI) @ 0x11437964"]
+```
+
+- 过期备份（1.6.0 的 322,088,240 B）在补丁时自动刷新为 1.6.1 原版（325,098,784 B）；`agy --version` 仍输出 `1.6.1`；`ag-patcher status --target cli` → `patched / patched`。
+- **结论**：1.6.1 仅偏移变化（`embedded_auth` 另有栈槽漂移，已由 disp32 通配覆盖），v0.2.3 的 `patcher-core` 无需改动。

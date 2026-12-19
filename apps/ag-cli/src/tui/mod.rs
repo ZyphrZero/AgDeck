@@ -2,6 +2,7 @@ pub mod render;
 pub mod state;
 
 use crate::theme::{THEME_IDS, UiStyle};
+pub use crate::tui::state::TuiRelaunchRequest;
 use crate::tui::state::{
     AccountsItem, ExitFormState, ExitsItem, HitAction, InputKind, LaunchItem, OAuthFormState,
     OAuthLoginWaitState, Overlay, PaneFocus, Section, SettingsItem, TuiState,
@@ -62,6 +63,9 @@ enum BgMessage {
         result: std::result::Result<Box<runtime_core::UpdateCheckCache>, String>,
         manual: bool,
     },
+    UpdateApplied {
+        result: std::result::Result<Box<runtime_core::UpdateApplyReport>, String>,
+    },
     PatchRefresh {
         targets: Vec<TargetInspection>,
         banner: Option<String>,
@@ -109,7 +113,17 @@ pub fn run_tui(
     i18n: I18n,
     theme_override: Option<&str>,
     style_override: Option<&str>,
-) -> Result<()> {
+) -> Result<Option<TuiRelaunchRequest>> {
+    // Consume one-shot post-update banner env var while still single-threaded at process startup.
+    let post_update_banner = std::env::var("AGDECK_POST_UPDATE_BANNER")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if post_update_banner.is_some() {
+        unsafe {
+            std::env::remove_var("AGDECK_POST_UPDATE_BANNER");
+        }
+    }
+
     // Enforce single TUI console per data directory BEFORE rebinding stdio or entering raw mode:
     // if another console is already open, focus its terminal window and exit cleanly.
     let Some(_tui_singleton) = runtime_core::acquire_tui_single_instance(&paths)? else {
@@ -125,7 +139,7 @@ pub fn run_tui(
         } else {
             eprintln!("[AgDeck] AgDeck console is already running for this data directory.");
         }
-        return Ok(());
+        return Ok(None);
     };
 
     // Rebind CONIN$/CONOUT$ if a parent launcher accidentally passed NUL/invalid stdio handles
@@ -145,6 +159,10 @@ pub fn run_tui(
         theme_override,
         style_override,
     );
+    if let Some(banner) = post_update_banner {
+        state.push_log(banner.clone());
+        state.status_banner = banner;
+    }
 
     if state.config.ui.auto_start_tray {
         match ensure_tray_started(&state.paths, state.custom_data_dir.as_deref(), true) {
@@ -198,7 +216,8 @@ pub fn run_tui(
     let (tx, rx): (Sender<BgMessage>, Receiver<BgMessage>) = mpsc::channel();
     let res = event_loop(&mut terminal, &mut state, &tx, &rx);
     let _ = terminal.show_cursor();
-    res
+    res?;
+    Ok(state.relaunch_request.take())
 }
 
 fn event_loop(
@@ -297,7 +316,7 @@ fn event_loop(
                                         (
                                             format!("发现 GitHub 新版本：{ver}"),
                                             format!(
-                                                "[OK] 发现新版本 {ver}（当前 v{}），按 O 打开 Release 页",
+                                                "[OK] 发现新版本 {ver}（当前 v{}），按 I 一键拉取更新或按 O 打开 Release 页",
                                                 runtime_core::CURRENT_VERSION
                                             ),
                                         )
@@ -305,7 +324,7 @@ fn event_loop(
                                         (
                                             format!("New GitHub Release: {ver}"),
                                             format!(
-                                                "[OK] New release {ver} available (current v{}); press O to open",
+                                                "[OK] New release {ver} available (current v{}); press I to auto-update or O to open",
                                                 runtime_core::CURRENT_VERSION
                                             ),
                                         )
@@ -390,6 +409,78 @@ fn event_loop(
                                 st.status_banner = msg;
                                 st.logs_expanded = true;
                             }
+                        }
+                    }
+                }
+                BgMessage::UpdateApplied { result } => {
+                    st.busy = false;
+                    st.busy_label.clear();
+                    let is_zh = st.is_zh();
+                    match result {
+                        Ok(rep) => {
+                            let rep = *rep;
+                            if rep.updated {
+                                let verify_note = if rep.sha256_verified {
+                                    if is_zh {
+                                        "，SHA-256 校验通过"
+                                    } else {
+                                        ", SHA-256 verified"
+                                    }
+                                } else {
+                                    ""
+                                };
+                                let banner = if is_zh {
+                                    format!(
+                                        "[OK] 已自动拉取并更新 AgDeck v{} -> {}{verify_note}",
+                                        rep.previous_version, rep.target_tag
+                                    )
+                                } else {
+                                    format!(
+                                        "[OK] Auto-updated AgDeck v{} -> {}{verify_note}",
+                                        rep.previous_version, rep.target_tag
+                                    )
+                                };
+                                for w in &rep.warnings {
+                                    st.push_log(format!("[WARN] {w}"));
+                                }
+                                st.push_log(banner.clone());
+                                st.status_banner = banner.clone();
+                                st.relaunch_request = Some(TuiRelaunchRequest {
+                                    cli_exe: rep.cli_exe,
+                                    banner,
+                                });
+                                st.should_quit = true;
+                            } else {
+                                st.update_info =
+                                    runtime_core::UpdateCheckCache::load_cached(&st.paths);
+                                let msg = if is_zh {
+                                    format!(
+                                        "[OK] 当前已是最新版本 v{}（远端最新 {}），无需替换",
+                                        rep.previous_version, rep.target_tag
+                                    )
+                                } else {
+                                    format!(
+                                        "[OK] Already on the latest version v{} (GitHub latest: {})",
+                                        rep.previous_version, rep.target_tag
+                                    )
+                                };
+                                st.push_log(msg.clone());
+                                st.status_banner = msg;
+                            }
+                        }
+                        Err(err) => {
+                            let msg = if is_zh {
+                                format!(
+                                    "[ERR] 自动拉取更新失败: {err}（可按 O 打开浏览器手动下载）"
+                                )
+                            } else {
+                                format!(
+                                    "[ERR] Auto-update failed: {err} (press O to download manually)"
+                                )
+                            };
+                            st.push_log(msg.clone());
+                            st.status_banner = msg;
+                            st.logs_expanded = true;
                         }
                     }
                 }
@@ -749,7 +840,7 @@ fn build_update_report_lines(info: &runtime_core::UpdateCheckCache, is_zh: bool)
             lines.push(format!("远端最新版本:  {lbl}"));
             if info.has_available_update() {
                 lines.push(
-                    "检测结论:      发现新版本！关闭弹窗后按 O 或点击「打开 Release 页」前往下载。"
+                    "检测结论:      发现新版本！关闭弹窗后按 I 即可自动拉取 Release 校验并替换，或按 O 打开下载页。"
                         .into(),
                 );
             } else {
@@ -773,7 +864,7 @@ fn build_update_report_lines(info: &runtime_core::UpdateCheckCache, is_zh: bool)
         } else if let Some(lbl) = info.display_latest_label() {
             lines.push(format!("Latest:        {lbl}"));
             if info.has_available_update() {
-                lines.push("Status:        New version available! Close this modal and press O to open Releases.".into());
+                lines.push("Status:        New version available! Close this modal and press I to auto-update (or O to open Releases).".into());
             } else {
                 lines.push("Status:        You are already on the latest version.".into());
             }
@@ -814,9 +905,9 @@ fn build_update_report_lines(info: &runtime_core::UpdateCheckCache, is_zh: bool)
 
     lines.push(String::new());
     lines.push(if is_zh {
-        "提示：按 C 可复制报告全文，按 Esc 关闭弹窗；也可在命令行运行 `agdeck update open` 直接打开下载页。".into()
+        "提示：按 C 可复制报告全文，按 Esc 关闭弹窗；也可在命令行运行 `agdeck update apply` 自动下载替换。".into()
     } else {
-        "Tip: Press C to copy report, Esc to close; or run `agdeck update open` to open in browser.".into()
+        "Tip: Press C to copy report, Esc to close; or run `agdeck update apply` to auto-download & install.".into()
     });
     lines
 }
@@ -2044,6 +2135,9 @@ fn handle_key(
             }
             KeyCode::Char('u') | KeyCode::Char('U') => {
                 dispatch_command(st, "update.check", tx, poll_inflight)
+            }
+            KeyCode::Char('i') | KeyCode::Char('I') => {
+                dispatch_command(st, "update.apply", tx, poll_inflight)
             }
             KeyCode::Char('o') | KeyCode::Char('O') => {
                 dispatch_command(st, "update.open", tx, poll_inflight)
@@ -3801,6 +3895,46 @@ fn dispatch_command(
             };
             return;
         }
+        "update.apply" => {
+            let detail = match st.update_info.as_ref().filter(|u| u.has_available_update()) {
+                Some(u) => {
+                    let tag = u.display_latest_label().unwrap_or_else(|| "latest".into());
+                    let asset_note = runtime_core::select_platform_release_asset(u)
+                        .ok()
+                        .map(|a| format!(" ({})", a.name))
+                        .unwrap_or_default();
+                    if is_zh {
+                        format!(
+                            "确认从 GitHub Release 自动拉取 {tag}{asset_note}，校验 SHA-256 并替换当前 AgDeck 程序（当前 v{}）？\n更新完成后将自动重启系统托盘，并将当前控制台无缝切换至新版本。",
+                            runtime_core::CURRENT_VERSION
+                        )
+                    } else {
+                        format!(
+                            "Download {tag}{asset_note} from GitHub Releases, verify SHA-256, and replace local AgDeck binaries (current v{})?\nThe system tray and this console will automatically restart into the new build.",
+                            runtime_core::CURRENT_VERSION
+                        )
+                    }
+                }
+                None => {
+                    if is_zh {
+                        format!(
+                            "确认立即检查 GitHub 最新 Release（当前 v{}），并在发现新版本时自动下载、校验 SHA-256 与替换本地程序？",
+                            runtime_core::CURRENT_VERSION
+                        )
+                    } else {
+                        format!(
+                            "Check GitHub Releases now (current v{}) and automatically download, verify SHA-256, and replace local binaries if an update is available?",
+                            runtime_core::CURRENT_VERSION
+                        )
+                    }
+                }
+            };
+            st.overlay = Overlay::Confirm {
+                detail,
+                cmd_id: cmd_id.to_string(),
+            };
+            return;
+        }
         _ => {}
     }
 
@@ -3815,6 +3949,39 @@ fn execute_confirmed_command(
 ) {
     let is_zh = st.is_zh();
     match cmd_id {
+        "update.apply" => {
+            st.busy = true;
+            st.busy_label = if is_zh {
+                "正在拉取 GitHub Release 并校验替换本地程序...".into()
+            } else {
+                "Downloading, verifying & installing GitHub Release update...".into()
+            };
+            st.status_banner = st.busy_label.clone();
+            let paths = st.paths.clone();
+            let cfg = st.config.clone();
+            let custom_data_dir = st.custom_data_dir.clone();
+            let tx_u = tx.clone();
+            std::thread::spawn(move || {
+                let opts = runtime_core::UpdateApplyOptions {
+                    force_reinstall: false,
+                    allow_cargo_dir: false,
+                    restart_tray: true,
+                    custom_data_dir,
+                    override_current_exe: None,
+                };
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime_core::apply_github_release_update(&paths, &cfg, &opts)
+                        .map(Box::new)
+                        .map_err(|e| e.to_string())
+                }));
+                let result = match res {
+                    Ok(r) => r,
+                    Err(_) => Err("GitHub Release auto-update worker panicked unexpectedly".into()),
+                };
+                let _ = tx_u.send(BgMessage::UpdateApplied { result });
+            });
+            return;
+        }
         "exit.proxy_mode" | "exit.mode.direct" | "exit.mode.fail_closed" => {
             let next = match cmd_id {
                 "exit.mode.direct" => ProxyMode::DirectLocal,
@@ -5986,6 +6153,7 @@ mod tests {
                     "https://github.com/ZyphrZero/AgDeck/releases/download/v9.9.9/AgDeck-win64.zip"
                         .into(),
                 size: 5 * 1024 * 1024,
+                sha256: None,
             }],
             has_update: true,
             no_release_yet: false,
@@ -6027,6 +6195,25 @@ mod tests {
             rendered.contains("检查 GitHub 更新"),
             "Settings action bar should render update check button; got:\n{rendered}"
         );
+        assert!(
+            rendered.contains("一键自动更新"),
+            "Settings action bar should render auto-update button; got:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("自动拉取 Release 并替换更新"),
+            "Settings list should render auto-update item; got:\n{rendered}"
+        );
+
+        // Triggering `update.apply` (e.g. pressing 'I') opens a confirmation modal first.
+        dispatch_command(&mut st, "update.apply", &tx, &inflight);
+        match &st.overlay {
+            Overlay::Confirm { detail, cmd_id } => {
+                assert_eq!(cmd_id, "update.apply");
+                assert!(detail.contains("v9.9.9"));
+            }
+            other => panic!("Expected Overlay::Confirm for update.apply, got {other:?}"),
+        }
+        st.overlay = Overlay::None;
 
         assert!(st.config.ui.auto_check_updates);
         dispatch_command(&mut st, "update.toggle_auto", &tx, &inflight);
