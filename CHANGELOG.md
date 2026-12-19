@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 ### Added
 
 - **跨平台 GitHub Release 自动拉取与事务替换自更新 (`runtime-core/updater.rs`, `ag-cli`, `ag-tray`)**：
@@ -66,7 +68,8 @@
 
 - **AgDeck 首个跨平台正式版**：提供 Windows / macOS / Linux 纯 Rust 统一工作台（`agdeck` TUI/CLI、`agdeck-tray` 原生系统托盘、`ag-patcher` 独立解限工具），集成 `direct-local` 免 TUN 直连与 `fail-closed` 多出口严格防漏路由、SSH Askpass 自动化隧道、PE64/Mach-O/ELF64 本地 OAuth 客户端自动发现、双窗额度监控、本机加密凭据库及 GitHub Release 版本更新检测。
 
-[Unreleased]: https://github.com/ZyphrZero/AgDeck/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/ZyphrZero/AgDeck/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/ZyphrZero/AgDeck/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/ZyphrZero/AgDeck/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/ZyphrZero/AgDeck/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/ZyphrZero/AgDeck/compare/v0.2.0...v0.2.1
