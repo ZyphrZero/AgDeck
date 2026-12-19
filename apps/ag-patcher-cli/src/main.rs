@@ -1,8 +1,8 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use patcher_core::{
-    TargetKind, apply_eligibility_patch, apply_orchestrator_unlock, discover_target,
-    inspect_target, restore_target_with_force,
+    TargetDiagnosis, TargetKind, apply_eligibility_patch, apply_orchestrator_unlock,
+    diagnose_target, discover_target, inspect_target, restore_target_with_force,
 };
 use std::path::PathBuf;
 
@@ -24,6 +24,13 @@ struct Cli {
 enum Commands {
     /// Inspect patch & Orchestrator status for all (or one) target
     Status {
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Deep read-only binary, Go pclntab & gate resolution diagnostics for all (or one) target
+    Diagnose {
         #[arg(long)]
         target: Option<String>,
         #[arg(long)]
@@ -103,6 +110,148 @@ fn print_report(report: &patcher_core::PatchReport) {
     );
     for w in &report.warnings {
         eprintln!("[!] {w}");
+    }
+}
+
+fn print_diagnosis(diag: &TargetDiagnosis) {
+    let p = diag
+        .path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(not found)".into());
+    let ver = diag
+        .version
+        .as_deref()
+        .map(|v| format!(" v{v}"))
+        .unwrap_or_default();
+    let size = diag
+        .file_size
+        .map(|b| format!(" ({b} B)"))
+        .unwrap_or_default();
+
+    let mut flags = Vec::new();
+    if diag.backup_exists {
+        flags.push(if diag.backup_stale {
+            "backup=STALE".to_string()
+        } else {
+            "backup=ok".to_string()
+        });
+    } else if diag.path.is_some() {
+        flags.push("backup=none".to_string());
+    }
+    if diag.had_authenticode {
+        flags.push("authenticode=yes".to_string());
+    }
+    if let Some(ls) = diag.bundled_loader_state {
+        flags.push(format!("loader={}", ls.as_str()));
+    }
+    if let Some(bs) = diag.bundled_backend_state {
+        flags.push(format!("backend={}", bs.as_str()));
+    }
+    if diag.path.is_some() {
+        flags.push(format!("{} ms", diag.elapsed_ms));
+    }
+    let flags_str = if flags.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", flags.join(", "))
+    };
+
+    println!(
+        "=== {} === elig={} orch={}{}",
+        diag.kind.display_name(),
+        diag.eligibility_state.as_str(),
+        diag.orchestrator_state.as_str(),
+        flags_str
+    );
+    println!("  path: {p}{ver}{size}");
+    if let Some(ref backend) = diag.bundled_backend_path
+        && diag.path.as_ref() != Some(backend)
+    {
+        println!("  backend: {}", backend.display());
+    }
+
+    for (idx, img) in diag.images.iter().enumerate() {
+        let exec_summary = if img.exec_sections.is_empty() {
+            "none".to_string()
+        } else {
+            img.exec_sections
+                .iter()
+                .map(|s| {
+                    let label = if s.name.is_empty() { "<exec>" } else { &s.name };
+                    format!(
+                        "{label} @ file 0x{:x}..0x{:x} (VA 0x{:x})",
+                        s.file_off,
+                        s.file_off.saturating_add(s.file_size),
+                        s.vaddr
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "  image[{idx}] ({}): {} {:?} ({} sections, slice 0x{:x}..0x{:x}, exec: {})",
+            img.role,
+            img.format,
+            img.arch,
+            img.total_sections,
+            img.slice_offset,
+            img.slice_offset.saturating_add(img.slice_size),
+            exec_summary
+        );
+        match &img.pclntab {
+            Some(p) => {
+                println!(
+                    "    pclntab: {} @ file 0x{:x} (nfunc={}, nfiles={}, text_start=0x{:x} via {}, span=0x{:x})",
+                    p.version,
+                    p.header_file_off,
+                    p.nfunc,
+                    p.nfiles,
+                    p.text_start_va,
+                    p.text_start_source,
+                    p.sentinel_end
+                );
+                for sym in &p.tracked_symbols {
+                    println!(
+                        "      sym [{}]: {} @ file 0x{:x}..0x{:x} ({} B, VA 0x{:x})",
+                        sym.role, sym.symbol, sym.file_start, sym.file_end, sym.size, sym.va_start
+                    );
+                }
+            }
+            None => println!("    pclntab: (not found)"),
+        }
+    }
+
+    if !diag.gates.is_empty() {
+        println!("  gates:");
+        for g in &diag.gates {
+            println!(
+                "    [{:<14}] [{}] {} (via {})",
+                g.state.as_str(),
+                g.category,
+                g.desc,
+                g.resolution
+            );
+            for site in &g.sites {
+                let va_str = site.va.map(|v| format!(", VA 0x{v:x}")).unwrap_or_default();
+                let fn_str = site
+                    .containing_func
+                    .as_deref()
+                    .map(|f| format!(" in {f}"))
+                    .unwrap_or_default();
+                println!(
+                    "      @ file 0x{:x}{} ({} B){}",
+                    site.file_offset, va_str, site.patch_len, fn_str
+                );
+            }
+            if let Some(ref detail) = g.detail {
+                println!("      detail: {detail}");
+            }
+        }
+    }
+
+    for note in &diag.notes {
+        println!("  note: {note}");
     }
 }
 
@@ -224,6 +373,37 @@ fn main() -> Result<()> {
                     for note in &item.notes {
                         println!("  note: {note}");
                     }
+                }
+            }
+        }
+        Commands::Diagnose { target, path } => {
+            if path.is_some()
+                && target
+                    .as_deref()
+                    .is_none_or(|t| t.trim().eq_ignore_ascii_case("all"))
+            {
+                bail!("--path requires a single --target (app | ide | cli | vscode)");
+            }
+            let list: Vec<TargetDiagnosis> = if let Some(t) = target {
+                let kinds = parse_kinds(&t)?;
+                kinds
+                    .into_iter()
+                    .map(|k| diagnose_target(k, path.as_deref()))
+                    .collect()
+            } else {
+                TargetKind::ALL
+                    .into_iter()
+                    .map(|k| diagnose_target(k, None))
+                    .collect()
+            };
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&list)?);
+            } else {
+                for (i, item) in list.iter().enumerate() {
+                    if i > 0 {
+                        println!();
+                    }
+                    print_diagnosis(item);
                 }
             }
         }

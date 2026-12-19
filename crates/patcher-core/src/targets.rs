@@ -11,12 +11,11 @@ use crate::discovery::{
     find_vscode_extension_js, get_app_version, get_ide_version, user_home_dir,
 };
 use crate::error::{PatchError, Result};
-use crate::gates::{
-    MANAGER_CLIENT_GATE_DESC, MANAGER_CLIENT_GATE_NEW, MANAGER_CLIENT_GATE_OLD,
-    cli_embedded_auth_nodes, cli_orch_nodes, cli_required_nodes, cli_required_nodes_for_arch,
-    manager_auth_gates,
+use crate::gates::{MANAGER_CLIENT_GATE_DESC, MANAGER_CLIENT_GATE_NEW, MANAGER_CLIENT_GATE_OLD};
+use crate::scan::{
+    BinaryScanContext, GateMatch, GateState, resolve_cli_embedded_auth_gates,
+    resolve_cli_orchestrator_gates, resolve_cli_required_gates, resolve_manager_auth_gate,
 };
-use crate::scan::{GateMatch, GateState, resolve_first, resolve_multi_all};
 use crate::zip_patch::{RENDERER_ROLE_DESC, apply_renderer_role_patch, renderer_role_state};
 use memchr::memmem;
 use regex::Regex;
@@ -151,7 +150,7 @@ fn legacy_part2_done_re() -> &'static Regex {
 // Low-level pure transforms (used by both inspection/patching and unit tests)
 // ---------------------------------------------------------------------------
 
-fn count_sub_outside(data: &[u8], needle: &[u8], protected: &[(usize, usize)]) -> usize {
+pub(crate) fn count_sub_outside(data: &[u8], needle: &[u8], protected: &[(usize, usize)]) -> usize {
     let finder = memmem::Finder::new(needle);
     let mut count = 0usize;
     let mut pos = 0usize;
@@ -209,8 +208,9 @@ fn combine_manager_state(auth: GateState, client: GateState) -> GateState {
 }
 
 pub fn inspect_manager_bytes(data: &[u8]) -> (GateState, GateState, Option<&'static str>) {
+    let ctx = BinaryScanContext::new(data);
     let orch = renderer_role_state(data).unwrap_or(GateState::Unknown);
-    let auth = match resolve_first(&manager_auth_gates(), data, "hasValidAuth") {
+    let auth = match resolve_manager_auth_gate(&ctx) {
         Ok(m) => m,
         Err(_) => return (GateState::Unknown, orch, None),
     };
@@ -227,7 +227,8 @@ pub fn transform_manager_eligibility(
     data: &[u8],
     force: bool,
 ) -> Result<(Vec<u8>, GateState, Vec<String>)> {
-    let auth = resolve_first(&manager_auth_gates(), data, "hasValidAuth")?;
+    let ctx = BinaryScanContext::new(data);
+    let auth = resolve_manager_auth_gate(&ctx)?;
     let prot = protected_ranges(data);
     let cstate = client_gate_state(data, &prot);
     let prev = combine_manager_state(auth.state, cstate);
@@ -240,10 +241,18 @@ pub fn transform_manager_eligibility(
     let mut applied = Vec::new();
 
     if auth.state == GateState::Unpatched || force {
-        let off = auth.offsets[0];
-        out[off..off + auth.fix.len()].copy_from_slice(auth.fix);
-        allowed.push((off, off + auth.fix.len()));
-        applied.push(format!("{} @ 0x{off:x}", auth.desc));
+        for w in &auth.writes {
+            let end = w.offset.saturating_add(w.bytes.len());
+            if end > out.len() {
+                return Err(PatchError::IntegrityViolation(format!(
+                    "{} write @ 0x{:x}..0x{:x} exceeds binary size",
+                    auth.desc, w.offset, end
+                )));
+            }
+            out[w.offset..end].copy_from_slice(&w.bytes);
+            allowed.push((w.offset, end));
+            applied.push(format!("{} @ 0x{:x}", auth.desc, w.offset));
+        }
     }
 
     let replaced = apply_client_gate(&mut out, &prot);
@@ -261,18 +270,19 @@ pub fn transform_manager_eligibility(
 }
 
 pub fn inspect_agy_bytes(data: &[u8]) -> (GateState, GateState) {
-    let elig = agy_eligibility_state(data);
-    let orch = agy_orchestrator_state(data);
+    let ctx = BinaryScanContext::new(data);
+    let elig = agy_eligibility_state_in_ctx(&ctx);
+    let orch = agy_orchestrator_state_in_ctx(&ctx);
     (elig, orch)
 }
 
-pub fn agy_eligibility_state(data: &[u8]) -> GateState {
+pub(crate) fn agy_eligibility_state_in_ctx(ctx: &BinaryScanContext<'_>) -> GateState {
     let mut states = Vec::new();
-    match resolve_multi_all(&cli_required_nodes(), data, "CLI eligibility") {
+    match resolve_cli_required_gates(ctx, None) {
         Ok(matches) => states.extend(matches.into_iter().map(|m| m.state)),
         Err(_) => return GateState::Unknown,
     }
-    match resolve_multi_all(&cli_embedded_auth_nodes(), data, "CLI embedded auth") {
+    match resolve_cli_embedded_auth_gates(ctx) {
         Ok(matches) => states.extend(matches.into_iter().map(|m| m.state)),
         Err(PatchError::GateNotFound(_)) => {}
         Err(_) => return GateState::Unknown,
@@ -286,14 +296,19 @@ pub fn agy_eligibility_state(data: &[u8]) -> GateState {
     }
 }
 
-pub fn agy_orchestrator_state(data: &[u8]) -> GateState {
+pub fn agy_eligibility_state(data: &[u8]) -> GateState {
+    let ctx = BinaryScanContext::new(data);
+    agy_eligibility_state_in_ctx(&ctx)
+}
+
+pub(crate) fn agy_orchestrator_state_in_ctx(ctx: &BinaryScanContext<'_>) -> GateState {
     let mut states = Vec::new();
-    match resolve_multi_all(&cli_orch_nodes(), data, "CLI orchestrator") {
+    match resolve_cli_orchestrator_gates(ctx) {
         Ok(matches) => states.extend(matches.into_iter().map(|m| m.state)),
-        Err(PatchError::GateNotFound(_)) => {}
+        Err((PatchError::GateNotFound(_), None)) => {}
         Err(_) => return GateState::Unknown,
     }
-    match renderer_role_state(data) {
+    match renderer_role_state(ctx.data) {
         Ok(GateState::NotApplicable) => {}
         Ok(st) => states.push(st),
         Err(_) => return GateState::Unknown,
@@ -309,34 +324,41 @@ pub fn agy_orchestrator_state(data: &[u8]) -> GateState {
     }
 }
 
-pub fn transform_agy_eligibility(
-    data: &[u8],
+pub fn agy_orchestrator_state(data: &[u8]) -> GateState {
+    let ctx = BinaryScanContext::new(data);
+    agy_orchestrator_state_in_ctx(&ctx)
+}
+
+fn transform_agy_eligibility_in_ctx(
+    ctx: &BinaryScanContext<'_>,
     force: bool,
 ) -> Result<(Vec<u8>, GateState, Vec<String>)> {
-    let mut matches = resolve_multi_all(&cli_required_nodes(), data, "CLI eligibility")?;
-    match resolve_multi_all(&cli_embedded_auth_nodes(), data, "CLI embedded auth") {
+    let mut matches = resolve_cli_required_gates(ctx, None)?;
+    match resolve_cli_embedded_auth_gates(ctx) {
         Ok(mut opt) => matches.append(&mut opt),
         Err(PatchError::GateNotFound(_)) => {}
         Err(e) => return Err(e),
     }
-    apply_gate_matches(data, &matches, force)
+    apply_gate_matches(ctx.data, &matches, force)
 }
 
-/// Read-only inspection of `~/.gemini/bin/{agy,antigravity}` (never clones 250 MB into RAM).
-/// Falls back to standalone CLI eligibility inspection for legacy `antigravity` binaries lacking `MANAGER_GATE`.
-pub fn inspect_bundled_backend_state(data: &[u8]) -> GateState {
-    match resolve_first(&manager_auth_gates(), data, "hasValidAuth") {
+pub fn transform_agy_eligibility(
+    data: &[u8],
+    force: bool,
+) -> Result<(Vec<u8>, GateState, Vec<String>)> {
+    let ctx = BinaryScanContext::new(data);
+    transform_agy_eligibility_in_ctx(&ctx, force)
+}
+
+pub(crate) fn inspect_bundled_backend_state_in_ctx(ctx: &BinaryScanContext<'_>) -> GateState {
+    match resolve_manager_auth_gate(ctx) {
         Ok(auth) => {
             let arch = if auth.desc.contains("x64") {
                 BinaryArch::X64
             } else {
                 BinaryArch::Arm64
             };
-            let Ok(cli_matches) = resolve_multi_all(
-                &cli_required_nodes_for_arch(arch),
-                data,
-                "Bundled backend CLI eligibility",
-            ) else {
+            let Ok(cli_matches) = resolve_cli_required_gates(ctx, Some(arch)) else {
                 return GateState::Unknown;
             };
             let mut states = vec![auth.state];
@@ -349,9 +371,16 @@ pub fn inspect_bundled_backend_state(data: &[u8]) -> GateState {
                 GateState::Partial
             }
         }
-        Err(PatchError::GateNotFound(_)) => agy_eligibility_state(data),
+        Err(PatchError::GateNotFound(_)) => agy_eligibility_state_in_ctx(ctx),
         Err(_) => GateState::Unknown,
     }
+}
+
+/// Read-only inspection of `~/.gemini/bin/{agy,antigravity}` (never clones 250 MB into RAM).
+/// Falls back to standalone CLI eligibility inspection for legacy `antigravity` binaries lacking `MANAGER_GATE`.
+pub fn inspect_bundled_backend_state(data: &[u8]) -> GateState {
+    let ctx = BinaryScanContext::new(data);
+    inspect_bundled_backend_state_in_ctx(&ctx)
 }
 
 /// Bundled `~/.gemini/bin/agy` backend requires BOTH `MANAGER_GATE` and matching-arch `CLI_GATE`,
@@ -360,9 +389,10 @@ pub fn transform_bundled_backend_eligibility(
     data: &[u8],
     force: bool,
 ) -> Result<(Vec<u8>, GateState, Vec<String>)> {
-    let auth = match resolve_first(&manager_auth_gates(), data, "hasValidAuth") {
+    let ctx = BinaryScanContext::new(data);
+    let auth = match resolve_manager_auth_gate(&ctx) {
         Ok(auth) => auth,
-        Err(PatchError::GateNotFound(_)) => return transform_agy_eligibility(data, force),
+        Err(PatchError::GateNotFound(_)) => return transform_agy_eligibility_in_ctx(&ctx, force),
         Err(e) => return Err(e),
     };
     let arch = if auth.desc.contains("x64") {
@@ -371,11 +401,7 @@ pub fn transform_bundled_backend_eligibility(
         BinaryArch::Arm64
     };
     let mut matches = vec![auth];
-    let mut cli_matches = resolve_multi_all(
-        &cli_required_nodes_for_arch(arch),
-        data,
-        "Bundled backend CLI eligibility",
-    )?;
+    let mut cli_matches = resolve_cli_required_gates(&ctx, Some(arch))?;
     matches.append(&mut cli_matches);
     apply_gate_matches(data, &matches, force)
 }
@@ -398,24 +424,39 @@ fn apply_gate_matches(
         return Ok((data.to_vec(), prev, Vec::new()));
     }
     let mut out = data.to_vec();
+    let prot = protected_ranges(data);
+    let mut allowed = Vec::new();
     let mut applied = Vec::new();
     for m in matches {
         if matches!(m.state, GateState::Unpatched | GateState::Partial) || force {
-            for &off in &m.offsets {
-                out[off..off + m.fix.len()].copy_from_slice(m.fix);
-                applied.push(format!("{} @ 0x{off:x}", m.desc));
+            for w in &m.writes {
+                let end = w.offset.saturating_add(w.bytes.len());
+                if end > out.len() {
+                    return Err(PatchError::IntegrityViolation(format!(
+                        "{} write @ 0x{:x}..0x{:x} exceeds binary size",
+                        m.desc, w.offset, end
+                    )));
+                }
+                out[w.offset..end].copy_from_slice(&w.bytes);
+                allowed.push((w.offset, end));
+                applied.push(format!("{} @ 0x{:x}", m.desc, w.offset));
             }
         }
     }
+    verify_protected_ranges_intact(data, &out, &prot, &allowed)?;
     Ok((out, prev, applied))
 }
 
 pub fn transform_agy_orchestrator(data: &[u8]) -> Result<(Vec<u8>, GateState, Vec<String>)> {
+    let ctx = BinaryScanContext::new(data);
     let mut matches = Vec::new();
-    match resolve_multi_all(&cli_orch_nodes(), data, "CLI orchestrator") {
+    match resolve_cli_orchestrator_gates(&ctx) {
         Ok(m) => matches = m,
-        Err(PatchError::GateNotFound(_)) => {}
-        Err(e) => return Err(e),
+        Err((PatchError::GateNotFound(_), None)) => {}
+        Err((PatchError::GateNotFound(_), Some(note))) => {
+            return Err(PatchError::UnsupportedFormat(note));
+        }
+        Err((e, _)) => return Err(e),
     }
     let ui_state = renderer_role_state(data)?;
     let mut states: Vec<GateState> = matches.iter().map(|m| m.state).collect();
@@ -435,12 +476,22 @@ pub fn transform_agy_orchestrator(data: &[u8]) -> Result<(Vec<u8>, GateState, Ve
     };
 
     let mut out = data.to_vec();
+    let prot = protected_ranges(data);
+    let mut allowed = Vec::new();
     let mut applied = Vec::new();
     for m in &matches {
         if matches!(m.state, GateState::Unpatched | GateState::Partial) {
-            for &off in &m.offsets {
-                out[off..off + m.fix.len()].copy_from_slice(m.fix);
-                applied.push(format!("{} @ 0x{off:x}", m.desc));
+            for w in &m.writes {
+                let end = w.offset.saturating_add(w.bytes.len());
+                if end > out.len() {
+                    return Err(PatchError::IntegrityViolation(format!(
+                        "{} write @ 0x{:x}..0x{:x} exceeds binary size",
+                        m.desc, w.offset, end
+                    )));
+                }
+                out[w.offset..end].copy_from_slice(&w.bytes);
+                allowed.push((w.offset, end));
+                applied.push(format!("{} @ 0x{:x}", m.desc, w.offset));
             }
         }
     }
@@ -448,9 +499,11 @@ pub fn transform_agy_orchestrator(data: &[u8]) -> Result<(Vec<u8>, GateState, Ve
         let (ui_applied, spans) = apply_renderer_role_patch(&mut out)?;
         if ui_applied {
             let off = spans.get(1).map(|(s, _)| *s).unwrap_or(0);
+            allowed.extend(spans);
             applied.push(format!("{RENDERER_ROLE_DESC} @ 0x{off:x}"));
         }
     }
+    verify_protected_ranges_intact(data, &out, &prot, &allowed)?;
     Ok((out, prev, applied))
 }
 

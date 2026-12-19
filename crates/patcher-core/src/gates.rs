@@ -1,5 +1,5 @@
 use crate::arch::BinaryArch;
-use crate::scan::{BinaryGate, GateNode};
+use crate::scan::{BinaryGate, GateNode, GateScope};
 use std::sync::OnceLock;
 
 pub const MANAGER_CLIENT_GATE_OLD: &[u8] = b"ineligible";
@@ -79,7 +79,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x80\x78\x08\x00"),
                 Some(BinaryArch::X64),
                 true,
-            ),
+            )
+            .with_scope(GateScope::PersonalAuthValidate),
             manager_arm64: BinaryGate::new(
                 r"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3]..\x36(?:....){1,2}\x03\x10\x06\xa9",
                 r"\x23\x00\x80\x52\x03\x20\x00\x39(?:....){1,2}\x03\x10\x06\xa9",
@@ -89,7 +90,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x03\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 true,
-            ),
+            )
+            .with_scope(GateScope::PersonalAuthValidate),
             manager_arm64_w4: BinaryGate::new(
                 MANAGER_AUTH_ARM64_W4_SIG,
                 MANAGER_AUTH_ARM64_W4_PATCHED,
@@ -99,7 +101,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x64\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 true,
-            ),
+            )
+            .with_scope(GateScope::PersonalAuthValidate),
             cli_x64: BinaryGate::new(
                 r"\x48\x85\xc0\x0f\x84....\x80\x78\x08\x00\x0f\x85....",
                 r"\x48\x85\xc0\x0f\x84....\x48\x85\xc0\x90\x0f\x85....",
@@ -109,7 +112,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x80\x78\x08\x00"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::CliEligibilityCheck),
             cli_x64_padded: BinaryGate::new(
                 r"\x48\x85\xc0\x0f\x84....\x80\x78\x08\x00\x0f\x1f\x40\x00\x0f\x85....\x48\x8b\x48\x50",
                 r"\x48\x85\xc0\x0f\x84....\x48\x85\xc0\x90\x0f\x1f\x40\x00\x0f\x85....\x48\x8b\x48\x50",
@@ -119,7 +123,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x80\x78\x08\x00"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::CliEligibilityCheck),
             cli_x64_rcx: BinaryGate::new(
                 r"\x48\x85\xc9\x0f\x84....\x80\x79\x08\x00\x0f\x85....\x48\x89\xc8",
                 r"\x48\x85\xc9\x0f\x84....\x48\x85\xc9\x90\x0f\x85....\x48\x89\xc8",
@@ -129,7 +134,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x80\x79\x08\x00"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::CliEligibilityCheck),
             cli_elig_err_x64: BinaryGate::new(
                 r"\x49\x3b\x66\x10\x0f\x86....\x55\x48\x89\xe5\x48\x83\xec.\x48\x85\xc0\x0f\x84....\x48\x8b\x48\x30\x90?\x48\x85\xc9\x0f\x84....",
                 r"\x31\xc0\x31\xdb\xc3\x86....\x55\x48\x89\xe5\x48\x83\xec.\x48\x85\xc0\x0f\x84....\x48\x8b\x48\x30\x90?\x48\x85\xc9\x0f\x84....",
@@ -139,7 +145,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x49\x3b\x66\x10\x0f\x86"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::AuthStatusEligibilityError),
             cli_arm64: BinaryGate::new(
                 r"...\xb5...\xb4\x01\x20\x40\x39[\x01\x21\x41\x61\x81\xa1\xc1\xe1].[\x00-\x07]\x37...[\x94-\x97](?:\xe0\x4b\x00\xf9\xe1\x33\x00\xf9\xe2\x43\x00\xf9|\xe0\x4f\x00\xf9\xe1\x33\x00\xf9\xe2\x47\x00\xf9\xe3\x2f\x00\xf9)",
                 r"...\xb5...\xb4\x21\x00\x80\x52[\x01\x21\x41\x61\x81\xa1\xc1\xe1].[\x00-\x07]\x37...[\x94-\x97](?:\xe0\x4b\x00\xf9\xe1\x33\x00\xf9\xe2\x43\x00\xf9|\xe0\x4f\x00\xf9\xe1\x33\x00\xf9\xe2\x47\x00\xf9\xe3\x2f\x00\xf9)",
@@ -149,7 +156,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x01\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::CliEligibilityCheck),
             cli_arm64_w4: BinaryGate::new(
                 r"[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x04\x20\x40\x39[\x04\x24\x44\x64\x84\xa4\xc4\xe4].[\x00-\x07]\x37\x04\x94\x44\xa9",
                 r"[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x24\x00\x80\x52[\x04\x24\x44\x64\x84\xa4\xc4\xe4].[\x00-\x07]\x37\x04\x94\x44\xa9",
@@ -159,7 +167,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x04\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::CliEligibilityCheck),
             cli_arm64_w2: BinaryGate::new(
                 r"[\x01\x21\x41\x61\x81\xa1\xc1\xe1]..\xb5[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x02\x20\x40\x39[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37...[\x94-\x97]",
                 r"[\x01\x21\x41\x61\x81\xa1\xc1\xe1]..\xb5[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x22\x00\x80\x52[\x02\x22\x42\x62\x82\xa2\xc2\xe2].[\x00-\x07]\x37...[\x94-\x97]",
@@ -169,7 +178,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x02\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::CliEligibilityCheck),
             cli_arm64_w8: BinaryGate::new(
                 r"[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x08\x20\x40\x39[\x08\x28\x48\x68\x88\xa8\xc8\xe8].[\x00-\x07]\x37\x08\xa4\x44\xa9",
                 r"[\x00\x20\x40\x60\x80\xa0\xc0\xe0]..\xb4\x28\x00\x80\x52[\x08\x28\x48\x68\x88\xa8\xc8\xe8].[\x00-\x07]\x37\x08\xa4\x44\xa9",
@@ -179,7 +189,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x08\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::CliEligibilityCheck),
             cli_elig_err_arm64: BinaryGate::new(
                 r"\x90\x0b\x40\xf9\xff\x63\x30\xeb...\x54\xfe\x0f\x18\xf8\xfd\x83\x1f\xf8\xfd\x23\x00\xd1...\xb4\x02\x0c\x43\xa9...\xb4",
                 r"\xe0\x03\x1f\xaa\xe1\x03\x1f\xaa\xc0\x03\x5f\xd6\xfe\x0f\x18\xf8\xfd\x83\x1f\xf8\xfd\x23\x00\xd1...\xb4\x02\x0c\x43\xa9...\xb4",
@@ -189,7 +200,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x90\x0b\x40\xf9\xff\x63\x30\xeb"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::AuthStatusEligibilityError),
             cli_embedded_auth_x64: BinaryGate::new(
                 MANAGER_AUTH_X64_SIG,
                 MANAGER_AUTH_X64_PATCHED,
@@ -199,7 +211,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x80\x78\x08\x00"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::PersonalAuthValidate),
             cli_embedded_auth_arm64: BinaryGate::new(
                 r"\x03\x20\x40\x39[\x03\x23\x43\x63\x83\xa3\xc3\xe3]..\x36(?:....){1,2}\x03\x10\x06\xa9",
                 r"\x23\x00\x80\x52\x03\x20\x00\x39(?:....){1,2}\x03\x10\x06\xa9",
@@ -209,7 +222,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x03\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::PersonalAuthValidate),
             cli_embedded_auth_arm64_w4: BinaryGate::new(
                 MANAGER_AUTH_ARM64_W4_SIG,
                 MANAGER_AUTH_ARM64_W4_PATCHED,
@@ -219,7 +233,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x64\x20\x40\x39"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::PersonalAuthValidate),
             cli_orch_head_x64: BinaryGate::new(
                 r"\x48\x89\xda\x31\xff\xeb\x0c\x48\x83\xc3\x10\x48\xff\xc7\x0f\x1f\x44\x00\x00\x48\x39\xf9\x0f\x8e\x09\x04\x00\x00\x48\x89\xbc\x24\xe0\x00\x00\x00",
                 r"\x48\x89\xda\x31\xff\xeb\x0c\xb9\x02\x00\x00\x00\x48\xff\xc7\x0f\x1f\x40\x00\x48\x39\xf9\x0f\x8e\x09\x04\x00\x00\x48\x89\xbc\x24\xe0\x00\x00\x00",
@@ -229,7 +244,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x48\x83\xc3\x10\x48\xff\xc7\x0f\x1f\x44\x00\x00"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_seen_x64: BinaryGate::new(
                 r"\x49\xc7\xc3\xff\xff\xff\xff\x4d\x85\xdb\x41\x0f\x9d\xc3\x45\x84\xdb\x0f\x85\xbb\xfe\xff\xff\x4c\x8b\x18\x4c\x8b\x60\x08",
                 r"\x49\xc7\xc3\xff\xff\xff\xff\x4d\x85\xdb\x41\x0f\x9d\xc3\x45\x84\xdb\x0f\x1f\x44\x00\x00\x90\x4c\x8b\x18\x4c\x8b\x60\x08",
@@ -239,7 +255,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x0f\x85\xbb\xfe\xff\xff"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_cmp_x64: BinaryGate::new(
                 r"\x48\x8b\x94\x24\xd8\x00\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x10\x48\x89\xd9\x48\x8b\x9c\x24\x68\x02\x00\x00\xe8....\x84\xc0\x0f\x84\x72\xfe\xff\xff\x48\x8b\x8c\x24\xc0\x02\x00\x00",
                 r"\x48\x8b\x94\x24\xd8\x00\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x10\x48\x89\xd9\x48\x8b\x9c\x24\x68\x02\x00\x00\xe8....\x3a\x85\x40\xfe\xff\xff\x74\x97\x48\x8b\x8c\x24\xc0\x02\x00\x00",
@@ -249,7 +266,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x84\xc0\x0f\x84\x72\xfe\xff\xff"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_head_x64_v1531: BinaryGate::new(
                 r"\x48\x89\xda\x31\xff\xeb\x07\x48\x83\xc3\x10\x48\xff\xc7\x48\x39\xf9\x0f\x8e....\x48\x89\xbc\x24....",
                 r"\x48\x89\xda\x31\xff\xeb\x07\x6a\x02\x59\x90\x48\xff\xc7\x48\x39\xf9\x0f\x8e....\x48\x89\xbc\x24....",
@@ -259,7 +277,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x48\x83\xc3\x10\x48\xff\xc7\x48\x39\xf9"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_seen_x64_v1531: BinaryGate::new(
                 r"\x49\xc7\xc3\xff\xff\xff\xff\x4d\x85\xdb\x41\x0f\x9d\xc3\x45\x84\xdb\x0f\x85....\x4c\x8b\x18\x4c\x8b\x60\x08",
                 r"\x49\xc7\xc3\xff\xff\xff\xff\x4d\x85\xdb\x41\x0f\x9d\xc3\x45\x84\xdb\x0f\x1f\x44\x00\x00\x90\x4c\x8b\x18\x4c\x8b\x60\x08",
@@ -269,7 +288,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x0f\x85"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_cmp_x64_v1531: BinaryGate::new(
                 r"\x48\x8b\x94\x24\x70\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x50\x02\x00\x00\x90\xe8....\x84\xc0\x0f\x84....\x48\x8b\x8c\x24\xa8\x02\x00\x00",
                 r"\x48\x8b\x94\x24\x70\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x50\x02\x00\x00\x90\xe8....\x3a\x85\xf0\xfe\xff\xff\x74\xa6\x48\x8b\x8c\x24\xa8\x02\x00\x00",
@@ -279,7 +299,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x84\xc0\x0f\x84"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_cmp_x64_v160: BinaryGate::new(
                 r"\x48\x8b\x94\x24\x80\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x70\x02\x00\x00\x90\xe8....\x84\xc0\x0f\x84....\x48\x8b\x8c\x24\xc0\x02\x00\x00",
                 r"\x48\x8b\x94\x24\x80\x01\x00\x00\x48\x39\xd3\x74\x04\x31\xc0\xeb\x11\x48\x89\xd9\x48\x8b\x9c\x24\x70\x02\x00\x00\x90\xe8....\x3a\x85\xe8\xfe\xff\xff\x74\xa6\x48\x8b\x8c\x24\xc0\x02\x00\x00",
@@ -289,7 +310,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x84\xc0\x0f\x84"),
                 Some(BinaryArch::X64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_head_arm64: BinaryGate::new(
                 &arm64_orch_orig_pat,
                 &arm64_orch_fix_pat,
@@ -299,7 +321,8 @@ pub fn gates() -> &'static GateSet {
                 Some(&ARM64_ORCH_HEAD_ORIG[..12]),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_cmp1_arm64: BinaryGate::new(
                 r"\xe3\x77\x40\xf9\x5f\x00\x03\xeb\xa1\xfa\xff\x54\xe1\x43\x41\xf9...[\x94-\x97]",
                 r"\xe3\x77\x40\xf9\x5f\x00\x03\xeb\xe1\xf5\xff\x54\xe1\x43\x41\xf9...[\x94-\x97]",
@@ -309,7 +332,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\xa1\xfa\xff\x54"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
             cli_orch_cmp2_arm64: BinaryGate::new(
                 r"\xe1\x43\x41\xf9...[\x94-\x97]\x40\xfa\x07\x36\xfb\x23\x0b\x91\x60\x17\x40\xa9",
                 r"\xe1\x43\x41\xf9...[\x94-\x97]\xad\xff\xff\x17\xfb\x23\x0b\x91\x60\x17\x40\xa9",
@@ -319,7 +343,8 @@ pub fn gates() -> &'static GateSet {
                 Some(b"\x40\xfa\x07\x36"),
                 Some(BinaryArch::Arm64),
                 false,
-            ),
+            )
+            .with_scope(GateScope::OrchestratorRole),
         }
     })
 }

@@ -62,6 +62,29 @@ pub fn detect_binary_arch(data: &[u8]) -> Option<BinaryArch> {
             _ => None,
         };
     }
+    if read_u32_be(data, 0) == Some(0xCAFE_BABE)
+        && let Some(nfat) = read_u32_be(data, 4).map(|v| v as usize)
+        && nfat > 0
+        && nfat <= 16
+        && 8 + nfat * 20 <= data.len()
+    {
+        let mut unified: Option<BinaryArch> = None;
+        for i in 0..nfat {
+            let fo = 8 + i * 20;
+            let cputype = read_u32_be(data, fo)?;
+            let slice_arch = match cputype {
+                0x0100_0007 => BinaryArch::X64,
+                0x0100_000C => BinaryArch::Arm64,
+                _ => continue,
+            };
+            match unified {
+                None => unified = Some(slice_arch),
+                Some(prev) if prev == slice_arch => {}
+                Some(_) => return None,
+            }
+        }
+        return unified;
+    }
     None
 }
 

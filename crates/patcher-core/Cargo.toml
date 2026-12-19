@@ -9,6 +9,7 @@ license.workspace = true
 chrono.workspace = true
 crc32fast.workspace = true
 flate2.workspace = true
+iced-x86.workspace = true
 memchr.workspace = true
 regex.workspace = true
 serde.workspace = true
