@@ -157,6 +157,9 @@ pub struct ConfigSetArgs {
     /// Override local proxy mixed port (pass 0 to restore auto-detection)
     #[arg(long)]
     pub mixed_port: Option<u16>,
+    /// Automatically reconnect active exclusive exit when tunnel drops unexpectedly
+    #[arg(long)]
+    pub auto_reconnect_exit: Option<bool>,
     /// Force HTTP/1.1 (GODEBUG=http2client=0) on launch
     #[arg(long)]
     pub force_http1: Option<bool>,

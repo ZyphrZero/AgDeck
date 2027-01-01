@@ -3,8 +3,8 @@ use crate::common::{
     TraySnapshot, ask_yes_no, build_tooltip_text, execute_background_action, format_quota_text,
     format_tray_update_confirm_prompt, load_i18n_for, open_console_tui, present_outcome,
     render_status_icon_rgba, run_background_update_check_once, sample_tray_snapshot,
-    should_run_auto_quota_refresh, should_run_auto_update_check, show_error, show_info,
-    unix_signals,
+    should_run_auto_exit_reconnect, should_run_auto_quota_refresh, should_run_auto_update_check,
+    show_error, show_info, unix_signals,
 };
 use crate::menu::{MenuRow, Selector, build_menu};
 use app_core::{AppConfig, AppPaths, SecretStore};
@@ -26,6 +26,7 @@ struct LinuxTrayRuntime {
     snapshot: Mutex<TraySnapshot>,
     handle: Mutex<Option<Handle<AgDeckLinuxTray>>>,
     refresh_in_flight: AtomicBool,
+    reconnect_in_flight: AtomicBool,
     quota_refresh_in_flight: AtomicBool,
     update_check_in_flight: AtomicBool,
     action_busy: AtomicBool,
@@ -37,6 +38,7 @@ struct WorkerGuard {
     rt: Arc<LinuxTrayRuntime>,
     clear_action_busy: bool,
     clear_refresh: bool,
+    clear_reconnect: bool,
     clear_quota_refresh: bool,
     clear_update_check: bool,
 }
@@ -48,6 +50,9 @@ impl Drop for WorkerGuard {
         }
         if self.clear_refresh {
             self.rt.refresh_in_flight.store(false, Ordering::Release);
+        }
+        if self.clear_reconnect {
+            self.rt.reconnect_in_flight.store(false, Ordering::Release);
         }
         if self.clear_quota_refresh {
             self.rt
@@ -126,6 +131,7 @@ fn linux_menu_item(row: MenuRow) -> MenuItem<AgDeckLinuxTray> {
                 TrayAction::RefreshQuotas => "view-refresh",
                 TrayAction::ExitEnable | TrayAction::ExitTakeover => "network-connect",
                 TrayAction::ExitDisable => "network-disconnect",
+                TrayAction::ToggleAutoReconnect => "view-refresh",
                 TrayAction::ToggleProxyMode => "network-transmit-receive",
                 TrayAction::UpdateApply => "software-update-available",
                 TrayAction::UpdateOpen => "document-open",
@@ -233,11 +239,12 @@ fn trigger_background_refresh(rt: &Arc<LinuxTrayRuntime>) {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
             clear_refresh: true,
+            clear_reconnect: false,
             clear_quota_refresh: false,
             clear_update_check: false,
         };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let fresh = sample_tray_snapshot(&rt.paths, true);
+            let fresh = sample_tray_snapshot(&rt.paths);
             let mut guard = rt.snapshot.lock().unwrap_or_else(|e| e.into_inner());
             *guard = fresh;
         }));
@@ -247,6 +254,46 @@ fn trigger_background_refresh(rt: &Arc<LinuxTrayRuntime>) {
         }
         if !rt.shutting_down.load(Ordering::Acquire) {
             push_snapshot_to_tray(&rt);
+            maybe_trigger_background_exit_reconnect(&rt);
+        }
+    });
+}
+
+fn maybe_trigger_background_exit_reconnect(rt: &Arc<LinuxTrayRuntime>) {
+    if rt.shutting_down.load(Ordering::Acquire) || rt.action_busy.load(Ordering::Acquire) {
+        return;
+    }
+    let snap = rt
+        .snapshot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if !should_run_auto_exit_reconnect(&rt.paths, &snap) {
+        return;
+    }
+    if rt
+        .reconnect_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let rt = Arc::clone(rt);
+    rt.active_workers.fetch_add(1, Ordering::AcqRel);
+    std::thread::spawn(move || {
+        let _guard = WorkerGuard {
+            rt: Arc::clone(&rt),
+            clear_action_busy: false,
+            clear_refresh: false,
+            clear_reconnect: true,
+            clear_quota_refresh: false,
+            clear_update_check: false,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = proxy_core::try_auto_reconnect_exit(&rt.paths, false);
+        }));
+        if !rt.shutting_down.load(Ordering::Acquire) {
+            trigger_background_refresh(&rt);
         }
     });
 }
@@ -277,6 +324,7 @@ fn maybe_trigger_background_quota_refresh(rt: &Arc<LinuxTrayRuntime>) {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
             clear_refresh: false,
+            clear_reconnect: false,
             clear_quota_refresh: true,
             clear_update_check: false,
         };
@@ -327,6 +375,7 @@ fn maybe_trigger_background_update_check(rt: &Arc<LinuxTrayRuntime>) {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
             clear_refresh: false,
+            clear_reconnect: false,
             clear_quota_refresh: false,
             clear_update_check: true,
         };
@@ -366,6 +415,7 @@ fn spawn_guarded_action(
                 rt: Arc::clone(&rt),
                 clear_action_busy: true,
                 clear_refresh: false,
+                clear_reconnect: false,
                 clear_quota_refresh: false,
                 clear_update_check: false,
             };
@@ -486,7 +536,7 @@ pub fn run_tray_loop(
     }
     unix_signals::install_shutdown_handlers();
 
-    let initial_snap = sample_tray_snapshot(&paths, false);
+    let initial_snap = sample_tray_snapshot(&paths);
     let id = format!("agdeck-tray-{:016x}", tray_instance_hash(&paths));
     let rt = Arc::new(LinuxTrayRuntime {
         paths,
@@ -494,6 +544,7 @@ pub fn run_tray_loop(
         snapshot: Mutex::new(initial_snap.clone()),
         handle: Mutex::new(None),
         refresh_in_flight: AtomicBool::new(false),
+        reconnect_in_flight: AtomicBool::new(false),
         quota_refresh_in_flight: AtomicBool::new(false),
         update_check_in_flight: AtomicBool::new(false),
         action_busy: AtomicBool::new(false),
@@ -546,6 +597,7 @@ pub fn run_tray_loop(
         if last_tick.elapsed() >= interval {
             last_tick = Instant::now();
             trigger_background_refresh(&rt);
+            maybe_trigger_background_exit_reconnect(&rt);
             maybe_trigger_background_quota_refresh(&rt);
             maybe_trigger_background_update_check(&rt);
         }

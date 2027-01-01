@@ -265,6 +265,10 @@ pub struct ProxyConfig {
     /// `NO_PROXY` so context & log uploads never consume proxy or exclusive tunnel traffic.
     #[serde(default = "default_true")]
     pub bypass_telemetry: bool,
+    /// Automatically reconnect an armed exclusive exit in the background when an unexpected
+    /// tunnel drop is detected (disarmed when explicitly disconnected or restored).
+    #[serde(default = "default_true")]
+    pub auto_reconnect_exit: bool,
 }
 
 impl Default for ProxyConfig {
@@ -282,6 +286,7 @@ impl Default for ProxyConfig {
             pin_chatgpt: true,
             pin_shared_saas: false,
             bypass_telemetry: true,
+            auto_reconnect_exit: true,
         }
     }
 }
@@ -542,6 +547,7 @@ style = "bento"
         assert!(cfg.ui.auto_start_tray);
         assert!(!cfg.proxy.pin_shared_saas);
         assert!(cfg.proxy.bypass_telemetry);
+        assert!(cfg.proxy.auto_reconnect_exit);
         assert!(cfg.targets.disable_telemetry);
         assert!(cfg.targets.turbo_auto_confirm);
     }

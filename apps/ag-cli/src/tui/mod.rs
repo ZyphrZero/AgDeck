@@ -59,6 +59,10 @@ enum BgMessage {
         cache: QuotaCacheFile,
         log_line: Option<String>,
     },
+    ExitAutoReconnected {
+        exit_name: String,
+        direct_ip: String,
+    },
     UpdateChecked {
         result: std::result::Result<Box<runtime_core::UpdateCheckCache>, String>,
         manual: bool,
@@ -228,11 +232,13 @@ fn event_loop(
 ) -> Result<()> {
     let mut last_local_poll = Instant::now();
     let mut last_remote_poll = Instant::now() - Duration::from_secs(12);
+    let mut last_reconnect_check = Instant::now();
     let mut last_quota_check = Instant::now() - Duration::from_secs(10);
     let mut last_update_check = Instant::now() - Duration::from_secs(600);
     let mut last_spinner_tick = Instant::now();
     let mut needs_redraw = true;
     let poll_inflight = Arc::new(AtomicBool::new(false));
+    let reconnect_poll_inflight = Arc::new(AtomicBool::new(false));
     let quota_poll_inflight = Arc::new(AtomicBool::new(false));
     let update_poll_inflight = Arc::new(AtomicBool::new(false));
 
@@ -296,6 +302,23 @@ fn event_loop(
                     if let Some(line) = log_line {
                         st.push_log(line);
                     }
+                }
+                BgMessage::ExitAutoReconnected {
+                    exit_name,
+                    direct_ip,
+                } => {
+                    let msg = if st.is_zh() {
+                        format!("[OK] 检测到出口「{exit_name}」断开，已自动重连 -> {direct_ip}")
+                    } else {
+                        format!("[OK] Auto-reconnected dropped exit '{exit_name}' -> {direct_ip}")
+                    };
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                    if st.live_proxy.exit_state == ExitLinkState::ProbeFailed {
+                        st.live_proxy.exit_state = ExitLinkState::Listening;
+                    }
+                    st.poll_gen = st.poll_gen.wrapping_add(1);
+                    request_status_refresh(st, tx, false, &poll_inflight);
                 }
                 BgMessage::UpdateChecked { result, manual } => {
                     if manual {
@@ -586,6 +609,45 @@ fn event_loop(
             } else if last_local_poll.elapsed() >= Duration::from_secs(2) {
                 last_local_poll = Instant::now();
                 request_status_refresh(st, tx, false, &poll_inflight);
+            }
+        }
+
+        // Background exit auto-reconnect fallback when tray is stopped or remote probe detects a
+        // zombie tunnel (`ProbeFailed`); strictly lock-deduplicated with `agdeck-tray`.
+        if !st.busy
+            && !reconnect_poll_inflight.load(Ordering::Acquire)
+            && last_reconnect_check.elapsed() >= Duration::from_secs(5)
+        {
+            last_reconnect_check = Instant::now();
+            let probe_failed = st.live_proxy.exit_state == ExitLinkState::ProbeFailed;
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            if (!st.tray_status.running || probe_failed)
+                && proxy_core::should_attempt_auto_reconnect(
+                    &st.paths,
+                    &st.config,
+                    &st.live_proxy,
+                    now_ms,
+                )
+                && reconnect_poll_inflight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let paths = st.paths.clone();
+                let tx_r = tx.clone();
+                let flag = Arc::clone(&reconnect_poll_inflight);
+                std::thread::spawn(move || {
+                    let _reset = InflightResetGuard(flag);
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        proxy_core::try_auto_reconnect_exit(&paths, probe_failed)
+                    }));
+                    drop(_reset);
+                    if let Ok(Ok(Some(rep))) = res {
+                        let _ = tx_r.send(BgMessage::ExitAutoReconnected {
+                            exit_name: rep.exit_name,
+                            direct_ip: rep.direct_ip,
+                        });
+                    }
+                });
             }
         }
 
@@ -1535,6 +1597,9 @@ fn activate_current_list_item(
                         }
                     }
                 }
+            }
+            Some(ExitsItem::AutoReconnectToggle) => {
+                dispatch_command(st, "exit.auto_reconnect", tx, poll_inflight)
             }
             Some(ExitsItem::PinGoogle) => {
                 dispatch_command(st, "exit.pin.google", tx, poll_inflight)
@@ -3436,6 +3501,31 @@ fn dispatch_command(
             st.set_section(Section::Exits);
             return;
         }
+        "exit.auto_reconnect" => {
+            match update_config_locked(st, |cfg| {
+                cfg.proxy.auto_reconnect_exit = !cfg.proxy.auto_reconnect_exit;
+                Ok(())
+            }) {
+                Ok(()) => {
+                    if st.config.proxy.auto_reconnect_exit {
+                        proxy_core::reset_auto_reconnect_backoff(&st.paths);
+                    }
+                    let s = if st.config.proxy.auto_reconnect_exit {
+                        st.i18n.text("common.enabled")
+                    } else {
+                        st.i18n.text("common.disabled")
+                    };
+                    let msg = format!("[OK] {} -> {s}", st.i18n.text("action.exit.auto_reconnect"));
+                    st.push_log(msg.clone());
+                    st.status_banner = msg;
+                }
+                Err(e) => {
+                    st.push_log(format!("[ERR] {e}"));
+                    st.status_banner = format!("[ERR] {e}");
+                }
+            }
+            return;
+        }
         "exit.add_ssh" => {
             st.overlay = Overlay::ExitForm(ExitFormState::new_ssh());
             return;
@@ -4231,6 +4321,7 @@ fn execute_confirmed_command(
                     let mut cfg = AppConfig::load_or_default(&st.paths)?;
                     let mut sec = SecretStore::load_or_default(&st.paths)?;
                     cfg.remove_exit(&e.id);
+                    proxy_core::disarm_exit_if_matching(&st.paths, &e.id);
                     sec.remove(&exit_socks_pass_key(&e.id));
                     sec.remove(&exit_ssh_pass_key(&e.id));
                     sec.save(&st.paths)?;
@@ -4430,6 +4521,14 @@ fn execute_confirmed_command(
                     let cfg = AppConfig::load_or_default(&paths)?;
                     let sec = SecretStore::load_or_default(&paths)?;
                     let r = proxy_core::install_rules_only(&cfg, &sec)?;
+                    if !cfg.active_exit().is_some_and(|e| {
+                        matches!(
+                            proxy_core::quick_exit_state(&paths, e),
+                            ExitLinkState::Listening | ExitLinkState::Connected
+                        )
+                    }) {
+                        let _ = proxy_core::set_armed_exit(&paths, None);
+                    }
                     logs.extend(r.logs);
                     Ok("[OK] 防漏规则已挂载并锁死".into())
                 })()
@@ -6442,5 +6541,47 @@ mod tests {
             st.overlay,
             Overlay::Confirm { ref cmd_id, .. } if cmd_id == "account.switch_offline"
         ));
+    }
+
+    #[test]
+    fn exit_auto_reconnect_toggle_persists_and_renders_in_exits_section() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        let cfg = AppConfig::default();
+        assert!(cfg.proxy.auto_reconnect_exit);
+        let sec = SecretStore::default();
+        let i18n = I18n::load(Some("zh-CN")).unwrap();
+        let mut st = TuiState::load(
+            paths.clone(),
+            None,
+            cfg,
+            sec,
+            i18n,
+            Some("obsidian"),
+            Some("bento"),
+        );
+        let (tx, _rx) = mpsc::channel();
+        let inflight = Arc::new(AtomicBool::new(false));
+
+        st.set_section(Section::Exits);
+        let toggle_idx = st
+            .exits_items()
+            .iter()
+            .position(|item| *item == ExitsItem::AutoReconnectToggle)
+            .expect("AutoReconnectToggle must appear in Fail-Closed exits_items");
+        st.sel_exit = toggle_idx;
+
+        let mut term = Terminal::new(TestBackend::new(120, 34)).unwrap();
+        term.draw(|f| render::draw(f, &mut st)).unwrap();
+
+        activate_current_list_item(&mut st, &tx, &inflight);
+        assert!(!st.config.proxy.auto_reconnect_exit);
+        let reloaded = AppConfig::load_or_default(&paths).unwrap();
+        assert!(!reloaded.proxy.auto_reconnect_exit);
+
+        dispatch_command(&mut st, "exit.auto_reconnect", &tx, &inflight);
+        assert!(st.config.proxy.auto_reconnect_exit);
+        let reloaded2 = AppConfig::load_or_default(&paths).unwrap();
+        assert!(reloaded2.proxy.auto_reconnect_exit);
     }
 }

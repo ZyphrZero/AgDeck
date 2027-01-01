@@ -677,6 +677,7 @@ fn main() -> Result<()> {
                     println!("client_type          = {:?}", c.proxy.client_type);
                     println!("mixed_port           = {:?}", c.proxy.mixed_port);
                     println!("active_exit_id       = {:?}", c.proxy.active_exit_id);
+                    println!("auto_reconnect_exit  = {}", c.proxy.auto_reconnect_exit);
                     println!("guard_badge          = [{}]", c.proxy.guard_badge());
                     println!("pin_shared_saas      = {}", c.proxy.pin_shared_saas);
                     println!("disable_telemetry    = {}", c.targets.disable_telemetry);
@@ -711,6 +712,7 @@ fn main() -> Result<()> {
                     proxy_mode,
                     client_type,
                     mixed_port,
+                    auto_reconnect_exit,
                     force_http1,
                     disable_telemetry,
                     bypass_telemetry,
@@ -749,6 +751,12 @@ fn main() -> Result<()> {
                 }
                 if let Some(mp) = mixed_port {
                     config.proxy.mixed_port = (mp > 0).then_some(mp);
+                }
+                if let Some(v) = auto_reconnect_exit {
+                    config.proxy.auto_reconnect_exit = v;
+                    if v {
+                        proxy_core::reset_auto_reconnect_backoff(&paths);
+                    }
                 }
                 let prev_bypass_telemetry = config.proxy.bypass_telemetry;
                 if let Some(v) = force_http1 {
@@ -897,6 +905,14 @@ fn main() -> Result<()> {
                 config = AppConfig::load_or_default(&paths)?;
                 secrets = SecretStore::load_or_default(&paths)?;
                 let rep = proxy_core::install_rules_only(&config, &secrets)?;
+                if !config.active_exit().is_some_and(|e| {
+                    matches!(
+                        proxy_core::quick_exit_state(&paths, e),
+                        proxy_core::ExitLinkState::Listening | proxy_core::ExitLinkState::Connected
+                    )
+                }) {
+                    let _ = proxy_core::set_armed_exit(&paths, None);
+                }
                 append_runtime_log(&paths, "exit rules-only");
                 emit(&rep, cli.json, |r| {
                     for l in &r.logs {
@@ -1102,6 +1118,7 @@ fn main() -> Result<()> {
                 secrets = SecretStore::load_or_default(&paths)?;
                 let removed = config.remove_exit(&id);
                 if removed {
+                    proxy_core::disarm_exit_if_matching(&paths, &id);
                     secrets.remove(&exit_socks_pass_key(&id));
                     secrets.remove(&exit_ssh_pass_key(&id));
                     secrets.save(&paths)?;

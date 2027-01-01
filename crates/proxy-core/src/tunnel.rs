@@ -28,6 +28,14 @@ pub struct TunnelState {
 struct TunnelStateStore {
     #[serde(default)]
     tunnels: Vec<TunnelState>,
+    #[serde(default)]
+    armed_tracked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    armed_exit_id: Option<String>,
+    #[serde(default)]
+    reconnect_failures: u32,
+    #[serde(default)]
+    next_reconnect_after_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,14 +416,23 @@ fn load_tunnel_store(paths: &AppPaths) -> TunnelStateStore {
     let Ok(raw) = fs::read_to_string(tunnel_state_file(paths)) else {
         return TunnelStateStore::default();
     };
-    if let Ok(store) = serde_json::from_str::<TunnelStateStore>(&raw)
-        && !store.tunnels.is_empty()
+    if let Ok(mut store) = serde_json::from_str::<TunnelStateStore>(&raw)
+        && (store.armed_tracked || !store.tunnels.is_empty())
     {
+        if !store.armed_tracked {
+            store.armed_exit_id = store.tunnels.last().map(|t| t.exit_id.clone());
+            store.armed_tracked = true;
+        }
         return store;
     }
     if let Ok(single) = serde_json::from_str::<TunnelState>(&raw) {
+        let armed = Some(single.exit_id.clone());
         return TunnelStateStore {
             tunnels: vec![single],
+            armed_tracked: true,
+            armed_exit_id: armed,
+            reconnect_failures: 0,
+            next_reconnect_after_ms: 0,
         };
     }
     TunnelStateStore::default()
@@ -423,17 +440,91 @@ fn load_tunnel_store(paths: &AppPaths) -> TunnelStateStore {
 
 fn save_tunnel_store(paths: &AppPaths, store: &TunnelStateStore) -> Result<()> {
     paths.ensure_dirs()?;
-    if store.tunnels.is_empty() {
+    if store.tunnels.is_empty() && store.armed_exit_id.is_none() {
         let _ = fs::remove_file(tunnel_state_file(paths));
         return Ok(());
     }
+    let mut persisted = store.clone();
+    persisted.armed_tracked = true;
     let json =
-        serde_json::to_string_pretty(store).map_err(|e| ProxyError::Tunnel(e.to_string()))?;
+        serde_json::to_string_pretty(&persisted).map_err(|e| ProxyError::Tunnel(e.to_string()))?;
     app_core::paths::atomic_write_bytes(&tunnel_state_file(paths), json.as_bytes(), false)?;
     Ok(())
 }
 
-fn record_tunnel_state(paths: &AppPaths, st: TunnelState) -> Result<()> {
+/// Capped exponential backoff delay (in milliseconds) after consecutive auto-reconnect failures.
+pub fn auto_reconnect_backoff_ms(failures: u32) -> i64 {
+    match failures {
+        0 | 1 => 5_000,
+        2 => 10_000,
+        3 => 20_000,
+        4 => 40_000,
+        _ => 60_000,
+    }
+}
+
+/// Record or clear the exit profile ID that should be automatically reconnected if dropped.
+pub fn set_armed_exit(paths: &AppPaths, exit_id: Option<&str>) -> Result<()> {
+    let mut store = load_tunnel_store(paths);
+    store.armed_tracked = true;
+    store.armed_exit_id = exit_id.map(str::to_string);
+    store.reconnect_failures = 0;
+    store.next_reconnect_after_ms = 0;
+    save_tunnel_store(paths, &store)
+}
+
+/// Disarm auto-reconnect when the currently armed exit profile is removed.
+pub fn disarm_exit_if_matching(paths: &AppPaths, exit_id: &str) {
+    let mut store = load_tunnel_store(paths);
+    if store
+        .armed_exit_id
+        .as_deref()
+        .is_some_and(|cur| cur.eq_ignore_ascii_case(exit_id))
+    {
+        store.armed_tracked = true;
+        store.armed_exit_id = None;
+        store.reconnect_failures = 0;
+        store.next_reconnect_after_ms = 0;
+        let _ = save_tunnel_store(paths, &store);
+    }
+}
+
+/// Clear any pending auto-reconnect backoff so re-enabling the toggle can retry promptly.
+pub fn reset_auto_reconnect_backoff(paths: &AppPaths) {
+    let mut store = load_tunnel_store(paths);
+    if store.reconnect_failures != 0 || store.next_reconnect_after_ms != 0 {
+        store.reconnect_failures = 0;
+        store.next_reconnect_after_ms = 0;
+        let _ = save_tunnel_store(paths, &store);
+    }
+}
+
+pub(crate) fn is_exit_armed_and_due(paths: &AppPaths, exit_id: &str, now_ms: i64) -> bool {
+    let store = load_tunnel_store(paths);
+    store
+        .armed_exit_id
+        .as_deref()
+        .is_some_and(|cur| cur.eq_ignore_ascii_case(exit_id))
+        && now_ms >= store.next_reconnect_after_ms
+}
+
+pub(crate) fn record_reconnect_failure(paths: &AppPaths, exit_id: &str, now_ms: i64) -> (u32, i64) {
+    let mut store = load_tunnel_store(paths);
+    if !store
+        .armed_exit_id
+        .as_deref()
+        .is_some_and(|cur| cur.eq_ignore_ascii_case(exit_id))
+    {
+        return (0, 0);
+    }
+    store.reconnect_failures = store.reconnect_failures.saturating_add(1);
+    let delay_ms = auto_reconnect_backoff_ms(store.reconnect_failures);
+    store.next_reconnect_after_ms = now_ms.saturating_add(delay_ms);
+    let _ = save_tunnel_store(paths, &store);
+    (store.reconnect_failures, delay_ms)
+}
+
+pub(crate) fn record_tunnel_state(paths: &AppPaths, st: TunnelState) -> Result<()> {
     let mut store = load_tunnel_store(paths);
     store
         .tunnels

@@ -2,7 +2,6 @@ use app_core::{
     AccountQuotaSnapshot, AccountStore, AppConfig, AppPaths, I18n, ProxyMode, QuotaAccountStatus,
     QuotaCacheFile, SecretStore,
 };
-use patcher_core::{PatchCache, TargetKind};
 use proxy_core::{ExitLinkState, ProxyLiveSnapshot, RouteState};
 use runtime_core::{
     CURRENT_VERSION, SwitchOptions, UpdateCheckCache, check_github_release_update,
@@ -37,7 +36,6 @@ pub struct TraySnapshot {
     pub quotas: QuotaCacheFile,
     pub proxy: ProxyLiveSnapshot,
     pub active_email: String,
-    pub patch_alerts: usize,
     pub health: TrayHealth,
     pub update_info: Option<UpdateCheckCache>,
 }
@@ -56,6 +54,7 @@ pub enum TrayAction {
     ExitEnable,
     ExitDisable,
     ExitTakeover,
+    ToggleAutoReconnect,
     ToggleProxyMode,
     RefreshQuotas,
     LaunchApp,
@@ -76,6 +75,7 @@ impl TrayAction {
             Self::ExitEnable => "exit_enable".into(),
             Self::ExitDisable => "exit_disable".into(),
             Self::ExitTakeover => "exit_takeover".into(),
+            Self::ToggleAutoReconnect => "toggle_auto_reconnect".into(),
             Self::ToggleProxyMode => "toggle_mode".into(),
             Self::RefreshQuotas => "refresh_quotas".into(),
             Self::LaunchApp => "launch_app".into(),
@@ -96,6 +96,7 @@ impl TrayAction {
             "exit_enable" => Some(Self::ExitEnable),
             "exit_disable" => Some(Self::ExitDisable),
             "exit_takeover" => Some(Self::ExitTakeover),
+            "toggle_auto_reconnect" => Some(Self::ToggleAutoReconnect),
             "toggle_mode" => Some(Self::ToggleProxyMode),
             "refresh_quotas" => Some(Self::RefreshQuotas),
             "launch_app" => Some(Self::LaunchApp),
@@ -174,31 +175,12 @@ pub fn load_i18n_for(config: Option<&AppConfig>) -> I18n {
     I18n::load(lang).unwrap_or_else(|_| I18n::load(Some("zh-CN")).expect("builtin zh-CN locale"))
 }
 
-fn non_empty(s: &str) -> Option<&str> {
-    let t = s.trim();
-    (!t.is_empty()).then_some(t)
-}
-
-fn target_patch_overrides(cfg: &AppConfig) -> [(TargetKind, Option<&str>); 4] {
-    [
-        (TargetKind::App, non_empty(&cfg.targets.antigravity_app_exe)),
-        (TargetKind::Ide, non_empty(&cfg.targets.antigravity_ide_exe)),
-        (TargetKind::Cli, non_empty(&cfg.targets.agy_exe)),
-        (
-            TargetKind::VsCode,
-            non_empty(&cfg.targets.vscode_extension_js),
-        ),
-    ]
-}
-
-pub fn compute_health(proxy: &ProxyLiveSnapshot, patch_alerts: usize) -> TrayHealth {
+pub fn compute_health(proxy: &ProxyLiveSnapshot) -> TrayHealth {
     if proxy.proxy_mode == ProxyMode::DirectLocal {
-        return if !proxy.mixed_port_open {
-            TrayHealth::Gray
-        } else if patch_alerts == 0 {
+        return if proxy.mixed_port_open {
             TrayHealth::Green
         } else {
-            TrayHealth::Yellow
+            TrayHealth::Gray
         };
     }
     if proxy.client.route_state != RouteState::On {
@@ -208,14 +190,14 @@ pub fn compute_health(proxy: &ProxyLiveSnapshot, patch_alerts: usize) -> TrayHea
         proxy.exit_state,
         ExitLinkState::Connected | ExitLinkState::Listening
     );
-    if proxy.mixed_port_open && exit_ok && patch_alerts == 0 {
+    if proxy.mixed_port_open && exit_ok {
         TrayHealth::Green
     } else {
         TrayHealth::Yellow
     }
 }
 
-pub fn sample_tray_snapshot(paths: &AppPaths, include_patches: bool) -> TraySnapshot {
+pub fn sample_tray_snapshot(paths: &AppPaths) -> TraySnapshot {
     let cfg = AppConfig::load_or_default(paths).unwrap_or_default();
     let sec = SecretStore::load_or_default(paths).unwrap_or_default();
     let accounts = account_core::load_vault(paths).unwrap_or_default();
@@ -226,16 +208,7 @@ pub fn sample_tray_snapshot(paths: &AppPaths, include_patches: bool) -> TraySnap
         .map(|account| account.email.clone())
         .or_else(account_core::read_active_email)
         .unwrap_or_else(|| "-".into());
-    let patch_alerts = if include_patches {
-        let cache_file = paths.patch_cache_file();
-        let mut cache = PatchCache::load_or_default(&cache_file);
-        let list = cache.inspect_all(&target_patch_overrides(&cfg), false);
-        cache.save(&cache_file);
-        list.iter().filter(|t| t.needs_eligibility_patch()).count()
-    } else {
-        0
-    };
-    let health = compute_health(&proxy, patch_alerts);
+    let health = compute_health(&proxy);
     let update_info = UpdateCheckCache::load_cached(paths);
     TraySnapshot {
         cfg,
@@ -243,7 +216,6 @@ pub fn sample_tray_snapshot(paths: &AppPaths, include_patches: bool) -> TraySnap
         quotas,
         proxy,
         active_email,
-        patch_alerts,
         health,
         update_info,
     }
@@ -552,6 +524,11 @@ pub fn should_run_auto_quota_refresh(snap: &TraySnapshot) -> bool {
     !snap.quotas.is_batch_fresh(interval, now_ms)
 }
 
+pub fn should_run_auto_exit_reconnect(paths: &AppPaths, snap: &TraySnapshot) -> bool {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    proxy_core::should_attempt_auto_reconnect(paths, &snap.cfg, &snap.proxy, now_ms)
+}
+
 pub fn should_run_auto_update_check(snap: &TraySnapshot) -> bool {
     if !snap.cfg.ui.auto_check_updates {
         return false;
@@ -840,6 +817,34 @@ pub fn execute_background_action(
                 }
                 Err(e) => TrayOutcome::Error("AgDeck".into(), e.to_string()),
             }
+        }
+        TrayAction::ToggleAutoReconnect => {
+            let _lock = match app_core::acquire_process_lock(&paths) {
+                Ok(l) => l,
+                Err(e) => return TrayOutcome::Error("AgDeck".into(), e.to_string()),
+            };
+            let mut cfg = match AppConfig::load_or_default(&paths) {
+                Ok(c) => c,
+                Err(e) => {
+                    return TrayOutcome::Error(
+                        "AgDeck".into(),
+                        format!("Failed to load config: {e}"),
+                    );
+                }
+            };
+            let next = !cfg.proxy.auto_reconnect_exit;
+            cfg.proxy.auto_reconnect_exit = next;
+            if let Err(e) = cfg.save(&paths) {
+                return TrayOutcome::Error("AgDeck".into(), format!("Save config: {e}"));
+            }
+            if next {
+                proxy_core::reset_auto_reconnect_backoff(&paths);
+            }
+            app_core::append_runtime_log(
+                &paths,
+                &format!("INFO tray toggled auto_reconnect_exit -> {next}"),
+            );
+            TrayOutcome::None
         }
         TrayAction::ToggleProxyMode => {
             let _lock = match app_core::acquire_process_lock(&paths) {
@@ -1585,6 +1590,7 @@ mod tests {
             TrayAction::ExitEnable,
             TrayAction::ExitDisable,
             TrayAction::ExitTakeover,
+            TrayAction::ToggleAutoReconnect,
             TrayAction::ToggleProxyMode,
             TrayAction::RefreshQuotas,
             TrayAction::LaunchApp,
@@ -1624,5 +1630,58 @@ mod tests {
         let tripped_line = format_quota_text(&tripped_row);
         assert!(tripped_line.contains("0%"));
         assert!(tripped_line.contains("CAP"));
+    }
+
+    #[test]
+    fn compute_health_reflects_only_exit_connection() {
+        let mut proxy = ProxyLiveSnapshot {
+            proxy_mode: ProxyMode::FailClosed,
+            client: proxy_core::ClientContext {
+                kind: proxy_core::ActiveClientKind::FlClash,
+                exe_path: None,
+                data_dir: Default::default(),
+                live_config_path: Default::default(),
+                mixed_port: 7890,
+                mixed_port_auto: false,
+                both_running: false,
+                is_running: true,
+                route_state: RouteState::On,
+            },
+            active_exit: None,
+            exit_state: ExitLinkState::Listening,
+            port_occupiers: Vec::new(),
+            mixed_port_open: true,
+            route_matches_active_exit: true,
+            guard_badge: "GCP".into(),
+            direct_ip: None,
+        };
+        assert_eq!(compute_health(&proxy), TrayHealth::Green);
+
+        proxy.exit_state = ExitLinkState::Connected;
+        assert_eq!(compute_health(&proxy), TrayHealth::Green);
+
+        for broken in [
+            ExitLinkState::Disconnected,
+            ExitLinkState::ProbeFailed,
+            ExitLinkState::PortOccupied,
+            ExitLinkState::Unconfigured,
+        ] {
+            proxy.exit_state = broken;
+            assert_eq!(compute_health(&proxy), TrayHealth::Yellow);
+        }
+
+        proxy.exit_state = ExitLinkState::Connected;
+        proxy.mixed_port_open = false;
+        assert_eq!(compute_health(&proxy), TrayHealth::Yellow);
+
+        proxy.mixed_port_open = true;
+        proxy.client.route_state = RouteState::Off;
+        assert_eq!(compute_health(&proxy), TrayHealth::Gray);
+
+        proxy.proxy_mode = ProxyMode::DirectLocal;
+        proxy.mixed_port_open = true;
+        assert_eq!(compute_health(&proxy), TrayHealth::Green);
+        proxy.mixed_port_open = false;
+        assert_eq!(compute_health(&proxy), TrayHealth::Gray);
     }
 }

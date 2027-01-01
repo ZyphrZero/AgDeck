@@ -3,8 +3,8 @@ use crate::common::{
     TrayRecordCleanup, TraySnapshot, ask_yes_no, build_tooltip_text, execute_background_action,
     format_quota_text, format_tray_update_confirm_prompt, load_i18n_for, open_console_tui,
     present_outcome, render_status_icon_rgba, run_background_update_check_once,
-    sample_tray_snapshot, should_run_auto_quota_refresh, should_run_auto_update_check, show_error,
-    show_info, unix_signals,
+    sample_tray_snapshot, should_run_auto_exit_reconnect, should_run_auto_quota_refresh,
+    should_run_auto_update_check, show_error, show_info, unix_signals,
 };
 use crate::menu::{MenuRow, Selector, build_menu};
 use app_core::{AppConfig, AppPaths, SecretStore};
@@ -68,6 +68,7 @@ struct MacTrayRuntime {
     custom_data_dir: Option<PathBuf>,
     snapshot: Mutex<TraySnapshot>,
     refresh: Mutex<RefreshState>,
+    reconnect_in_flight: AtomicBool,
     quota_refresh_in_flight: AtomicBool,
     update_check_in_flight: AtomicBool,
     action_busy: AtomicBool,
@@ -79,6 +80,7 @@ struct MacTrayRuntime {
 struct WorkerGuard {
     rt: Arc<MacTrayRuntime>,
     clear_action_busy: bool,
+    clear_reconnect: bool,
     clear_quota_refresh: bool,
     clear_update_check: bool,
 }
@@ -87,6 +89,9 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if self.clear_action_busy {
             self.rt.action_busy.store(false, Ordering::Release);
+        }
+        if self.clear_reconnect {
+            self.rt.reconnect_in_flight.store(false, Ordering::Release);
         }
         if self.clear_quota_refresh {
             self.rt
@@ -116,6 +121,7 @@ fn action_symbol(action: TrayAction) -> &'static str {
         TrayAction::ExitEnable => "link",
         TrayAction::ExitTakeover => "arrow.triangle.swap",
         TrayAction::ExitDisable => "minus.circle",
+        TrayAction::ToggleAutoReconnect => "arrow.triangle.2.circlepath",
         TrayAction::ToggleProxyMode => "arrow.left.arrow.right",
         TrayAction::UpdateApply => "arrow.down.circle.fill",
         TrayAction::UpdateOpen => "arrow.up.right.square",
@@ -214,7 +220,16 @@ fn build_macos_menu(rows: &[MenuRow]) -> Result<Menu, Box<dyn std::error::Error>
                     Selector::Exit => "network",
                 }
             }
-            MenuRow::Choice(..) => unreachable!("choices belong in a selector"),
+            MenuRow::Choice(action, text, selected) => {
+                menu.append(&IconMenuItem::with_id_and_native_icon(
+                    action.to_menu_id(),
+                    escape(text),
+                    true,
+                    selected.then_some(NativeIcon::MenuOnState),
+                    None,
+                ))?;
+                continue;
+            }
         };
         if objc2::available!(macos = 11.0) {
             let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -248,12 +263,13 @@ fn trigger_background_refresh(rt: &Arc<MacTrayRuntime>, after_change: bool) {
         let _guard = WorkerGuard {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
+            clear_reconnect: false,
             clear_quota_refresh: false,
             clear_update_check: false,
         };
         while !rt.shutting_down.load(Ordering::Acquire) {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                sample_tray_snapshot(&rt.paths, true)
+                sample_tray_snapshot(&rt.paths)
             }));
             let mut refresh = rt.refresh.lock().unwrap_or_else(|err| err.into_inner());
             if !refresh.finish_sample() {
@@ -266,7 +282,46 @@ fn trigger_background_refresh(rt: &Arc<MacTrayRuntime>, after_change: bool) {
             *rt.snapshot.lock().unwrap_or_else(|err| err.into_inner()) = fresh;
             drop(refresh);
             let _ = rt.proxy.send_event(MacUserEvent::RefreshUi);
+            maybe_trigger_background_exit_reconnect(&rt);
             break;
+        }
+    });
+}
+
+fn maybe_trigger_background_exit_reconnect(rt: &Arc<MacTrayRuntime>) {
+    if rt.shutting_down.load(Ordering::Acquire) || rt.action_busy.load(Ordering::Acquire) {
+        return;
+    }
+    let snap = rt
+        .snapshot
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if !should_run_auto_exit_reconnect(&rt.paths, &snap) {
+        return;
+    }
+    if rt
+        .reconnect_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let rt = Arc::clone(rt);
+    rt.active_workers.fetch_add(1, Ordering::AcqRel);
+    std::thread::spawn(move || {
+        let _guard = WorkerGuard {
+            rt: Arc::clone(&rt),
+            clear_action_busy: false,
+            clear_reconnect: true,
+            clear_quota_refresh: false,
+            clear_update_check: false,
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = proxy_core::try_auto_reconnect_exit(&rt.paths, false);
+        }));
+        if !rt.shutting_down.load(Ordering::Acquire) {
+            trigger_background_refresh(&rt, true);
         }
     });
 }
@@ -296,6 +351,7 @@ fn maybe_trigger_background_quota_refresh(rt: &Arc<MacTrayRuntime>) {
         let _guard = WorkerGuard {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
+            clear_reconnect: false,
             clear_quota_refresh: true,
             clear_update_check: false,
         };
@@ -345,6 +401,7 @@ fn maybe_trigger_background_update_check(rt: &Arc<MacTrayRuntime>) {
         let _guard = WorkerGuard {
             rt: Arc::clone(&rt),
             clear_action_busy: false,
+            clear_reconnect: false,
             clear_quota_refresh: false,
             clear_update_check: true,
         };
@@ -383,6 +440,7 @@ fn spawn_guarded_action(
             let _guard = WorkerGuard {
                 rt: Arc::clone(&rt),
                 clear_action_busy: true,
+                clear_reconnect: false,
                 clear_quota_refresh: false,
                 clear_update_check: false,
             };
@@ -538,12 +596,13 @@ pub fn run_tray_loop(
         let _ = menu_proxy.send_event(MacUserEvent::Menu(ev));
     })));
 
-    let initial_snap = sample_tray_snapshot(&paths, false);
+    let initial_snap = sample_tray_snapshot(&paths);
     let rt = Arc::new(MacTrayRuntime {
         paths,
         custom_data_dir,
         snapshot: Mutex::new(initial_snap),
         refresh: Mutex::new(RefreshState::default()),
+        reconnect_in_flight: AtomicBool::new(false),
         quota_refresh_in_flight: AtomicBool::new(false),
         update_check_in_flight: AtomicBool::new(false),
         action_busy: AtomicBool::new(false),
@@ -571,6 +630,7 @@ pub fn run_tray_loop(
             if last_tick.elapsed() >= interval {
                 last_tick = Instant::now();
                 trigger_background_refresh(&ticker_rt, false);
+                maybe_trigger_background_exit_reconnect(&ticker_rt);
                 maybe_trigger_background_quota_refresh(&ticker_rt);
                 maybe_trigger_background_update_check(&ticker_rt);
             }

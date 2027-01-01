@@ -28,8 +28,9 @@ pub use routing::{
     render_routing_script,
 };
 pub use tunnel::{
-    ExitLinkState, PortOccupier, ensure_ssh_keypair, inspect_port_occupiers,
-    push_ssh_pubkey_interactive, push_ssh_pubkey_with_password, quick_exit_state,
+    ExitLinkState, PortOccupier, auto_reconnect_backoff_ms, disarm_exit_if_matching,
+    ensure_ssh_keypair, inspect_port_occupiers, push_ssh_pubkey_interactive,
+    push_ssh_pubkey_with_password, quick_exit_state, reset_auto_reconnect_backoff, set_armed_exit,
     stop_external_ssh_on_port, test_ssh_key_login, validate_exit_preconditions,
 };
 
@@ -65,6 +66,14 @@ pub struct ExitActionReport {
     pub exit_id: Option<String>,
     pub direct_ip: Option<String>,
     pub probe: Option<ProbeSummary>,
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoReconnectReport {
+    pub exit_id: String,
+    pub exit_name: String,
+    pub direct_ip: String,
     pub logs: Vec<String>,
 }
 
@@ -227,11 +236,16 @@ pub fn enable_exit_flow(
         if exit.mode == ExitMode::Ssh {
             let _ = tunnel::stop_ssh_tunnel(paths, exit.local_port);
         }
+        if exit_override.is_none() {
+            let _ = tunnel::set_armed_exit(paths, None);
+        }
         return Err(ProxyError::Probe(format!(
             "FAIL-CLOSED LEAK DETECTED (aborting enable): {}",
             probe.warnings.join(" | ")
         )));
     }
+
+    let _ = tunnel::set_armed_exit(paths, Some(&exit.id));
 
     Ok(ExitActionReport {
         action: "enable".into(),
@@ -279,6 +293,7 @@ pub fn takeover_external_ssh_and_enable_exit_flow(
 /// Disconnect the exclusive exit while strictly keeping Fail-Closed rules locked.
 pub fn disable_exit_flow(paths: &AppPaths, config: &AppConfig) -> Result<ExitActionReport> {
     let _lock = acquire_process_lock(paths)?;
+    let _ = tunnel::set_armed_exit(paths, None);
     let mut logs = Vec::new();
     let ctx = resolve_client_context(&config.proxy);
     let rule_note = if ctx.route_state == RouteState::On {
@@ -373,6 +388,7 @@ pub fn install_rules_only(config: &AppConfig, secrets: &SecretStore) -> Result<E
 /// Stop the exit tunnel AND remove Fail-Closed rules, restoring all client subscriptions.
 pub fn restore_all_flow(paths: &AppPaths, config: &AppConfig) -> Result<ExitActionReport> {
     let _lock = acquire_process_lock(paths)?;
+    let _ = tunnel::set_armed_exit(paths, None);
     let mut logs = Vec::new();
     match tunnel::stop_all_managed_tunnels(paths, None) {
         Ok(ports) => {
@@ -399,6 +415,154 @@ pub fn restore_all_flow(paths: &AppPaths, config: &AppConfig) -> Result<ExitActi
         probe: None,
         logs,
     })
+}
+
+/// Fast read-only predicate determining whether an unexpectedly dropped armed exit should be
+/// automatically reconnected in the background at `now_ms`.
+pub fn should_attempt_auto_reconnect(
+    paths: &AppPaths,
+    config: &AppConfig,
+    snap: &ProxyLiveSnapshot,
+    now_ms: i64,
+) -> bool {
+    if config.proxy.mode != ProxyMode::FailClosed || !config.proxy.auto_reconnect_exit {
+        return false;
+    }
+    if !config.proxy.pin_google && !config.proxy.pin_claude && !config.proxy.pin_chatgpt {
+        return false;
+    }
+    if snap.client.both_running && config.proxy.client_type == ClientType::Auto {
+        return false;
+    }
+    if !snap.mixed_port_open
+        || snap.client.route_state != RouteState::On
+        || !snap.route_matches_active_exit
+    {
+        return false;
+    }
+    let Some(ref exit) = snap.active_exit else {
+        return false;
+    };
+    if !exit.is_configured() {
+        return false;
+    }
+    let needs_heal = match exit.mode {
+        ExitMode::Ssh => matches!(
+            snap.exit_state,
+            ExitLinkState::Disconnected | ExitLinkState::ProbeFailed
+        ),
+        ExitMode::Socks5 => snap.exit_state == ExitLinkState::ProbeFailed,
+    };
+    if !needs_heal {
+        return false;
+    }
+    tunnel::is_exit_armed_and_due(paths, &exit.id, now_ms)
+}
+
+/// Attempt a silent, lock-deduplicated background reconnect of the armed active exit without
+/// restarting an already-healthy proxy client GUI. Returns `Ok(None)` when skipped or already up.
+pub fn try_auto_reconnect_exit(
+    paths: &AppPaths,
+    force_probe_check: bool,
+) -> Result<Option<AutoReconnectReport>> {
+    let Some(_lock) = app_core::try_acquire_process_lock(paths)? else {
+        return Ok(None);
+    };
+    let config = AppConfig::load_or_default(paths)?;
+    let secrets = SecretStore::load_or_default(paths)?;
+    let mut snap = sample_live_status(paths, &config, &secrets, false);
+    if force_probe_check
+        && matches!(
+            snap.exit_state,
+            ExitLinkState::Listening | ExitLinkState::Connected
+        )
+    {
+        snap.exit_state = ExitLinkState::ProbeFailed;
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if !should_attempt_auto_reconnect(paths, &config, &snap, now_ms) {
+        return Ok(None);
+    }
+    let exit = snap
+        .active_exit
+        .as_ref()
+        .expect("active_exit checked by should_attempt_auto_reconnect");
+
+    let attempt = (|| -> Result<AutoReconnectReport> {
+        let socks_pass = secrets.get(&exit_socks_pass_key(&exit.id));
+        let ssh_pass = secrets.get(&exit_ssh_pass_key(&exit.id));
+        validate_exit_preconditions(exit, ssh_pass.is_some_and(|s| !s.is_empty()))?;
+        check_dual_client_hazard(&snap.client, &config.proxy)?;
+
+        let mut logs = Vec::new();
+        for old_port in tunnel::stop_mismatched_managed_tunnels(paths, Some(exit))? {
+            logs.push(format!(
+                "Stopped mismatched managed SSH tunnel on 127.0.0.1:{old_port}"
+            ));
+        }
+        let (direct_ip, mut tunnel_logs) =
+            tunnel::start_and_verify_exit(paths, exit, socks_pass, ssh_pass)?;
+        logs.append(&mut tunnel_logs);
+
+        let probe = run_concurrent_probes(exit, socks_pass, &config.proxy, snap.client.mixed_port);
+        if probe.confirmed_leak {
+            if exit.mode == ExitMode::Ssh {
+                let _ = tunnel::stop_ssh_tunnel(paths, exit.local_port);
+            }
+            let _ = tunnel::set_armed_exit(paths, None);
+            return Err(ProxyError::Probe(format!(
+                "FAIL-CLOSED LEAK DETECTED during auto-reconnect (disarmed): {}",
+                probe.warnings.join(" | ")
+            )));
+        }
+
+        let _ = tunnel::set_armed_exit(paths, Some(&exit.id));
+        Ok(AutoReconnectReport {
+            exit_id: exit.id.clone(),
+            exit_name: exit.name.clone(),
+            direct_ip,
+            logs,
+        })
+    })();
+
+    match attempt {
+        Ok(rep) => {
+            app_core::append_runtime_log(
+                paths,
+                &format!(
+                    "INFO auto-reconnected exit '{}' -> {}",
+                    rep.exit_name, rep.direct_ip
+                ),
+            );
+            Ok(Some(rep))
+        }
+        Err(err) => {
+            let (failures, delay_ms) = tunnel::record_reconnect_failure(
+                paths,
+                &exit.id,
+                chrono::Utc::now().timestamp_millis(),
+            );
+            if failures > 0 {
+                app_core::append_runtime_log(
+                    paths,
+                    &format!(
+                        "WARN auto-reconnect exit '{}' failed (attempt #{failures}, retry in {}s): {err}",
+                        exit.name,
+                        delay_ms / 1000
+                    ),
+                );
+            } else {
+                app_core::append_runtime_log(
+                    paths,
+                    &format!(
+                        "WARN auto-reconnect exit '{}' aborted and disarmed: {err}",
+                        exit.name
+                    ),
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 fn install_route_for_client(
@@ -676,5 +840,213 @@ rules:
                 .iter()
                 .any(|a| a == "PreferredAuthentications=publickey,password,keyboard-interactive")
         );
+    }
+
+    fn sample_fail_closed_snapshot(
+        exit: Option<ExitProfile>,
+        exit_state: ExitLinkState,
+    ) -> ProxyLiveSnapshot {
+        ProxyLiveSnapshot {
+            proxy_mode: ProxyMode::FailClosed,
+            client: ClientContext {
+                kind: ActiveClientKind::FlClash,
+                exe_path: None,
+                data_dir: Default::default(),
+                live_config_path: Default::default(),
+                mixed_port: 7890,
+                mixed_port_auto: false,
+                both_running: false,
+                is_running: true,
+                route_state: RouteState::On,
+            },
+            active_exit: exit,
+            exit_state,
+            port_occupiers: Vec::new(),
+            mixed_port_open: true,
+            route_matches_active_exit: true,
+            guard_badge: "GCP".into(),
+            direct_ip: None,
+        }
+    }
+
+    #[test]
+    fn tunnel_state_store_migrates_legacy_preserves_armed_and_backs_off() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let free_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        // 1. Legacy v0.3.0 TunnelStateStore JSON (no armed_tracked field) migrates armed_exit_id.
+        let legacy_store = format!(
+            r#"{{
+  "tunnels": [
+    {{
+      "pid": 999999,
+      "creation_ticks": 12345,
+      "exit_id": "vps-la",
+      "host": "198.51.100.1",
+      "port": 22,
+      "user": "root",
+      "local_port": {free_port}
+    }}
+  ]
+}}"#
+        );
+        fs::write(tunnel::tunnel_state_file(&paths), legacy_store).unwrap();
+        assert!(tunnel::is_exit_armed_and_due(&paths, "vps-la", 1_000));
+        assert!(!tunnel::is_exit_armed_and_due(&paths, "other-exit", 1_000));
+
+        // 2. Stopping a stale/dead PID preserves armed_exit_id so subsequent retries keep working.
+        let _ = tunnel::stop_ssh_tunnel(&paths, free_port).unwrap();
+        assert!(tunnel::is_exit_armed_and_due(&paths, "vps-la", 1_000));
+
+        // 3. Failure backoff progresses 5s -> 10s -> 20s -> 40s -> 60s cap.
+        assert_eq!(auto_reconnect_backoff_ms(1), 5_000);
+        assert_eq!(auto_reconnect_backoff_ms(2), 10_000);
+        assert_eq!(auto_reconnect_backoff_ms(3), 20_000);
+        assert_eq!(auto_reconnect_backoff_ms(4), 40_000);
+        assert_eq!(auto_reconnect_backoff_ms(5), 60_000);
+        assert_eq!(auto_reconnect_backoff_ms(99), 60_000);
+
+        let (n1, d1) = tunnel::record_reconnect_failure(&paths, "vps-la", 10_000);
+        assert_eq!((n1, d1), (1, 5_000));
+        assert!(!tunnel::is_exit_armed_and_due(&paths, "vps-la", 14_999));
+        assert!(tunnel::is_exit_armed_and_due(&paths, "vps-la", 15_000));
+
+        let (n2, d2) = tunnel::record_reconnect_failure(&paths, "vps-la", 15_000);
+        assert_eq!((n2, d2), (2, 10_000));
+        assert!(!tunnel::is_exit_armed_and_due(&paths, "vps-la", 24_999));
+        assert!(tunnel::is_exit_armed_and_due(&paths, "vps-la", 25_000));
+
+        // Resetting backoff makes retry due immediately while keeping armed state intact.
+        reset_auto_reconnect_backoff(&paths);
+        assert!(tunnel::is_exit_armed_and_due(&paths, "vps-la", 15_001));
+
+        // 4. Disarming matching exit clears armed state and deletes tunnel-state.json when empty.
+        disarm_exit_if_matching(&paths, "other");
+        assert!(tunnel::is_exit_armed_and_due(&paths, "vps-la", 15_001));
+        disarm_exit_if_matching(&paths, "VPS-LA");
+        assert!(!tunnel::is_exit_armed_and_due(&paths, "vps-la", 99_999));
+        assert!(!tunnel::tunnel_state_file(&paths).exists());
+
+        // 5. Legacy single-object TunnelState JSON also migrates cleanly.
+        let legacy_single = r#"{
+  "pid": 888888,
+  "creation_ticks": 42,
+  "exit_id": "vps-sg",
+  "host": "198.51.100.2",
+  "port": 22,
+  "user": "root",
+  "local_port": 17892
+}"#;
+        fs::write(tunnel::tunnel_state_file(&paths), legacy_single).unwrap();
+        assert!(tunnel::is_exit_armed_and_due(&paths, "vps-sg", 1_000));
+    }
+
+    #[test]
+    fn auto_reconnect_predicate_guards_manual_disconnect_port_occupied_and_modes() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths::from_root(tmp.path().join("data"));
+        paths.ensure_dirs().unwrap();
+
+        let mut ssh_exit = ExitProfile::default_ssh("vps-1", "VPS 1");
+        ssh_exit.host = "198.51.100.10".into();
+        ssh_exit.local_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut cfg = AppConfig::default();
+        cfg.upsert_exit(ssh_exit.clone());
+
+        let snap_down =
+            sample_fail_closed_snapshot(Some(ssh_exit.clone()), ExitLinkState::Disconnected);
+
+        // Not armed yet -> must NOT auto-reconnect.
+        assert!(!should_attempt_auto_reconnect(
+            &paths, &cfg, &snap_down, 1_000
+        ));
+
+        // Armed + auto_reconnect_exit=true + Disconnected -> SHOULD auto-reconnect.
+        set_armed_exit(&paths, Some("vps-1")).unwrap();
+        assert!(should_attempt_auto_reconnect(
+            &paths, &cfg, &snap_down, 1_000
+        ));
+
+        // Toggle off -> must NOT auto-reconnect.
+        cfg.proxy.auto_reconnect_exit = false;
+        assert!(!should_attempt_auto_reconnect(
+            &paths, &cfg, &snap_down, 1_000
+        ));
+        cfg.proxy.auto_reconnect_exit = true;
+
+        // DirectLocal mode -> must NOT auto-reconnect.
+        cfg.proxy.mode = ProxyMode::DirectLocal;
+        assert!(!should_attempt_auto_reconnect(
+            &paths, &cfg, &snap_down, 1_000
+        ));
+        cfg.proxy.mode = ProxyMode::FailClosed;
+
+        // PortOccupied (unmanaged external process) -> MUST NEVER auto-reconnect / kill.
+        let snap_occupied =
+            sample_fail_closed_snapshot(Some(ssh_exit.clone()), ExitLinkState::PortOccupied);
+        assert!(!should_attempt_auto_reconnect(
+            &paths,
+            &cfg,
+            &snap_occupied,
+            1_000
+        ));
+
+        // Listening / Connected -> already up, no reconnect needed.
+        let snap_ok = sample_fail_closed_snapshot(Some(ssh_exit.clone()), ExitLinkState::Listening);
+        assert!(!should_attempt_auto_reconnect(
+            &paths, &cfg, &snap_ok, 1_000
+        ));
+
+        // ProbeFailed on SSH -> SHOULD auto-reconnect.
+        let snap_probe_fail =
+            sample_fail_closed_snapshot(Some(ssh_exit.clone()), ExitLinkState::ProbeFailed);
+        assert!(should_attempt_auto_reconnect(
+            &paths,
+            &cfg,
+            &snap_probe_fail,
+            1_000
+        ));
+
+        // Proxy client offline or Fail-Closed route unlocked -> must NOT auto-reconnect.
+        let mut snap_no_port = snap_down.clone();
+        snap_no_port.mixed_port_open = false;
+        assert!(!should_attempt_auto_reconnect(
+            &paths,
+            &cfg,
+            &snap_no_port,
+            1_000
+        ));
+
+        let mut snap_unlocked = snap_down.clone();
+        snap_unlocked.client.route_state = RouteState::Off;
+        assert!(!should_attempt_auto_reconnect(
+            &paths,
+            &cfg,
+            &snap_unlocked,
+            1_000
+        ));
+
+        let mut snap_mismatch = snap_down.clone();
+        snap_mismatch.route_matches_active_exit = false;
+        assert!(!should_attempt_auto_reconnect(
+            &paths,
+            &cfg,
+            &snap_mismatch,
+            1_000
+        ));
+
+        // Explicit manual disable_exit_flow disarms auto-reconnect cleanly.
+        disable_exit_flow(&paths, &cfg).unwrap();
+        assert!(!should_attempt_auto_reconnect(
+            &paths, &cfg, &snap_down, 1_000
+        ));
     }
 }

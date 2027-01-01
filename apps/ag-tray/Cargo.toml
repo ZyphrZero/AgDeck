@@ -16,7 +16,6 @@ account-core.workspace = true
 app-core.workspace = true
 chrono.workspace = true
 clap.workspace = true
-patcher-core.workspace = true
 proxy-core.workspace = true
 runtime-core.workspace = true
 

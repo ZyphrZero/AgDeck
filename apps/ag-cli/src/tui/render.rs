@@ -1425,6 +1425,36 @@ fn render_exits(frame: &mut Frame<'_>, area: Rect, st: &mut TuiState) {
                     row_style: style,
                 });
             }
+            ExitsItem::AutoReconnectToggle => {
+                rows.push(GroupedRow::Spacer);
+                rows.push(GroupedRow::Header(
+                    if is_zh {
+                        "通道守护设置（点击或回车切换）"
+                    } else {
+                        "Tunnel Watchdog (Click/Enter)"
+                    }
+                    .into(),
+                ));
+                let enabled = st.config.proxy.auto_reconnect_exit;
+                let pill = if enabled {
+                    format!("[{}]", st.i18n.text("common.enabled"))
+                } else {
+                    format!("[{}]", st.i18n.text("common.disabled"))
+                };
+                let col = if enabled { p.success } else { p.text3 };
+                rows.push(GroupedRow::Item {
+                    select_idx: idx,
+                    selected: sel,
+                    spans: vec![
+                        Span::raw(format!(
+                            "{ptr} {}  ",
+                            pad_width(st.i18n.text("action.exit.auto_reconnect"), 28)
+                        )),
+                        Span::styled(pill, Style::default().fg(col)),
+                    ],
+                    row_style: Style::default().fg(p.text1),
+                });
+            }
             ExitsItem::PinGoogle
             | ExitsItem::PinClaude
             | ExitsItem::PinChatGpt
@@ -1932,6 +1962,16 @@ fn build_exit_detail_lines<'a>(st: &TuiState, selected: Option<&ExitsItem>) -> V
             }
             vec![]
         }
+        Some(ExitsItem::AutoReconnectToggle) => plain_help_lines(
+            p,
+            st.i18n.text("action.exit.auto_reconnect"),
+            if is_zh {
+                "开启后，当已开启的专属出口（如 SSH 隧道）因网络波动、休眠唤醒或超时意外断开时，后台会在保持防漏锁死的前提下自动静默重连（5s~60s 指数退避）。手动点击「断开出口」或「全部恢复」后不会自动重连。"
+            } else {
+                "Silently reconnects an active exclusive exit (e.g. SSH tunnel) with 5s–60s exponential backoff when dropped unexpectedly, while keeping Fail-Closed rules locked. Paused after manual Disconnect or Restore All."
+            },
+            "config.proxy.auto_reconnect_exit  |  CLI: agdeck config set --auto-reconnect-exit true|false",
+        ),
         Some(ExitsItem::PinGoogle) => plain_help_lines(
             p,
             st.i18n.text("action.exit.pin_google"),
@@ -3658,9 +3698,9 @@ fn build_settings_detail_lines<'a>(st: &TuiState, item: SettingsItem) -> Vec<Lin
             p,
             st.i18n.text("action.tray.toggle_running"),
             if is_zh {
-                "在 Windows 任务栏右下角常驻 AgDeck 托盘图标（绿环=防漏已锁且出口/补丁正常，黄环=有提醒或未连通，灰环=防漏未锁）。\n右键托盘图标可直接开关出口、切换出口、快速切号与免 TUN 启动 Antigravity；双击图标随时重新打开本控制台。"
+                "在 Windows 任务栏右下角常驻 AgDeck 托盘图标（仅检测出口连接：绿环=出口已连通，黄环=出口断开或异常，灰环=未启用/防漏未锁）。\n右键托盘图标可直接开关出口、切换出口、开启断开自动重连、快速切号与免 TUN 启动 Antigravity；双击图标随时重新打开本控制台。"
             } else {
-                "Runs the resident Windows taskbar tray icon (Green=healthy, Amber=attention, Gray=unlocked). Right-click for exits, Antigravity account switch & TUN-free launch; double-click to reopen console."
+                "Runs the resident Windows taskbar tray icon (tracks exit connection only: Green=exit connected, Amber=exit disconnected, Gray=inactive/unlocked). Right-click for exits, auto-reconnect, account switch & TUN-free launch; double-click to reopen console."
             },
             &exe_desc,
         ),

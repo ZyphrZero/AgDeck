@@ -357,6 +357,7 @@ pub enum ExitsItem {
     ModeDirectLocal,
     ModeFailClosed,
     ExitProfile(usize),
+    AutoReconnectToggle,
     PinGoogle,
     PinClaude,
     PinChatGpt,
@@ -515,6 +516,11 @@ pub fn builtin_commands() -> Vec<PaletteCommand> {
         PaletteCommand {
             id: "exit.disable",
             label_key: "action.exit.disable",
+            section: Section::Exits,
+        },
+        PaletteCommand {
+            id: "exit.auto_reconnect",
+            label_key: "action.exit.auto_reconnect",
             section: Section::Exits,
         },
         PaletteCommand {
@@ -1784,6 +1790,7 @@ impl TuiState {
         for i in 0..self.config.exits.len() {
             items.push(ExitsItem::ExitProfile(i));
         }
+        items.push(ExitsItem::AutoReconnectToggle);
         items.push(ExitsItem::PinGoogle);
         items.push(ExitsItem::PinClaude);
         items.push(ExitsItem::PinChatGpt);

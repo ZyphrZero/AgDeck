@@ -170,6 +170,11 @@ fn connection_rows(rows: &mut Vec<MenuRow>, snap: &TraySnapshot, i18n: &I18n) {
         TrayAction::ExitDisable,
         i18n.text("tray.exit_disable").into(),
     ));
+    rows.push(MenuRow::Choice(
+        TrayAction::ToggleAutoReconnect,
+        i18n.text("tray.auto_reconnect").into(),
+        snap.cfg.proxy.auto_reconnect_exit,
+    ));
     rows.push(MenuRow::Action(
         TrayAction::ToggleProxyMode,
         i18n.text("tray.switch_to_direct").into(),
@@ -179,12 +184,6 @@ fn connection_rows(rows: &mut Vec<MenuRow>, snap: &TraySnapshot, i18n: &I18n) {
 pub fn build_menu(snap: &TraySnapshot, busy: bool, now: i64) -> Vec<MenuRow> {
     let i18n = load_i18n_for(Some(&snap.cfg));
     let mut rows = vec![MenuRow::Header(status_header(snap, &i18n, busy))];
-    if snap.patch_alerts > 0 {
-        rows.push(MenuRow::Note(i18n.format(
-            "status.patch_alert",
-            &[("count", &snap.patch_alerts.to_string())],
-        )));
-    }
     rows.extend([
         MenuRow::Action(TrayAction::OpenTui, i18n.text("tray.open_tui").into()),
         MenuRow::Action(TrayAction::LaunchApp, i18n.text("tray.launch_app").into()),
@@ -259,7 +258,6 @@ mod tests {
                 direct_ip: None,
             },
             active_email: "-".into(),
-            patch_alerts: 0,
             health: TrayHealth::Yellow,
             update_info: None,
         }
@@ -394,5 +392,38 @@ mod tests {
             r,
             MenuRow::Action(TrayAction::UpdateOpen, lbl) if lbl.contains("v9.9.9")
         )));
+    }
+
+    #[test]
+    fn auto_reconnect_toggle_appears_only_in_fail_closed_and_menu_omits_patch_notes() {
+        let mut snap = snapshot();
+        snap.cfg.proxy.auto_reconnect_exit = true;
+        let rows_on = build_menu(&snap, false, 0);
+        assert!(
+            rows_on
+                .iter()
+                .any(|r| matches!(r, MenuRow::Choice(TrayAction::ToggleAutoReconnect, _, true)))
+        );
+        assert!(
+            !rows_on
+                .iter()
+                .any(|r| matches!(r, MenuRow::Note(text) if text.contains("解锁登录资格")))
+        );
+
+        snap.cfg.proxy.auto_reconnect_exit = false;
+        let rows_off = build_menu(&snap, false, 0);
+        assert!(rows_off.iter().any(|r| matches!(
+            r,
+            MenuRow::Choice(TrayAction::ToggleAutoReconnect, _, false)
+        )));
+
+        snap.cfg.proxy.mode = ProxyMode::DirectLocal;
+        snap.proxy.proxy_mode = ProxyMode::DirectLocal;
+        let rows_direct = build_menu(&snap, false, 0);
+        assert!(
+            !rows_direct
+                .iter()
+                .any(|r| matches!(r, MenuRow::Choice(TrayAction::ToggleAutoReconnect, ..)))
+        );
     }
 }
