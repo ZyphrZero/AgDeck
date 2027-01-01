@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-01
+
+### Added
+
+- **专属出口断开自动重连选项 (`app-core`, `proxy-core`, `ag-tray`, `ag-cli`)**：
+  - 在 `ProxyConfig` 中新增 `auto_reconnect_exit`（默认开启），并在 `tunnel-state.json` 中持久化已激活出口的守护状态与指数退避计数（`5s -> 10s -> 20s -> 40s -> 60s`）；
+  - 当已开启的专属出口因网络波动、休眠唤醒或超时意外断开时，后台通过进程锁去重执行静默重连与防漏校验；手动执行「断开出口」「离线仅锁防漏」或「全部恢复」时自动解除守护，绝不与手动断连冲突，亦不强杀 `PortOccupied` 外部进程；
+  - 在系统托盘右键菜单、TUI `[1] 出口与防漏` 列表 / `/` 命令面板及 CLI（`agdeck config set --auto-reconnect-exit true|false`）三处提供统一开关。
+
+### Changed
+
+- **任务栏托盘图标仅检测出口连接 (`ag-tray`, `ag-cli`)**：
+  - 移除 `ag-tray` 对 `patcher-core` 的依赖及周期性地区解锁补丁巡检，托盘图标颜色与右键菜单不再体现地区解锁/补丁告警，仅准确反映出口连接状态（绿=已连通、黄=出口断开/异常、灰=未启用/防漏未锁）。
+
 ## [0.3.0] - 2026-12-19
 
 ### Added
@@ -68,7 +82,8 @@
 
 - **AgDeck 首个跨平台正式版**：提供 Windows / macOS / Linux 纯 Rust 统一工作台（`agdeck` TUI/CLI、`agdeck-tray` 原生系统托盘、`ag-patcher` 独立解限工具），集成 `direct-local` 免 TUN 直连与 `fail-closed` 多出口严格防漏路由、SSH Askpass 自动化隧道、PE64/Mach-O/ELF64 本地 OAuth 客户端自动发现、双窗额度监控、本机加密凭据库及 GitHub Release 版本更新检测。
 
-[Unreleased]: https://github.com/ZyphrZero/AgDeck/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/ZyphrZero/AgDeck/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/ZyphrZero/AgDeck/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/ZyphrZero/AgDeck/compare/v0.2.3...v0.3.0
 [0.2.3]: https://github.com/ZyphrZero/AgDeck/compare/v0.2.2...v0.2.3
 [0.2.2]: https://github.com/ZyphrZero/AgDeck/compare/v0.2.1...v0.2.2
